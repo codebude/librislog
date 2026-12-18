@@ -20,7 +20,8 @@
     "owned": "Im Besitz",
     "borrowed": "Geliehen",
     "digital_access": "Digital verfügbar",
-    "to_acquire": "Muss noch beschafft werden"
+    "to_acquire": "Muss noch beschafft werden",
+    "not_owned_anymore": "Nicht mehr im Besitz"
   },
   "email": {
     "passwordResetSubject": "Passwort zurücksetzen – LibrisLog",

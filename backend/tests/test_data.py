@@ -24,7 +24,7 @@ def _parse_sse(text: str) -> list[dict[str, str | int | bool | None]]:
 def test_data_export_zip_contains_manifest_and_books_json(client: TestClient) -> None:
     create_resp = client.post(
         "/api/books",
-        json={"title": "Dune", "author": "Frank Herbert", "page_count": 412, "reading_status": "read", "medium": "Print"},
+        json={"title": "Dune", "author": "Frank Herbert", "page_count": 412, "reading_status": "read", "medium": "Print", "acquisition_status": "not_owned_anymore"},
     )
     assert create_resp.status_code == 201
 
@@ -47,12 +47,13 @@ def test_data_export_zip_contains_manifest_and_books_json(client: TestClient) ->
         books = json.loads(zf.read("books.json"))
         assert books[0]["title"] == "Dune"
         assert books[0]["medium"] == "Print"
+        assert books[0]["acquisition_status"] == "not_owned_anymore"
 
 
 def test_data_export_csv_format(client: TestClient) -> None:
     create_resp = client.post(
         "/api/books",
-        json={"title": "Dune", "author": "Frank Herbert", "page_count": 412, "reading_status": "read", "medium": "Audiobook"},
+        json={"title": "Dune", "author": "Frank Herbert", "page_count": 412, "reading_status": "read", "medium": "Audiobook", "acquisition_status": "not_owned_anymore"},
     )
     assert create_resp.status_code == 201
 
@@ -72,6 +73,7 @@ def test_data_export_csv_format(client: TestClient) -> None:
         assert "medium" in books_csv.splitlines()[0]
         assert "Audiobook" in books_csv
         assert "Dune" in books_csv
+        assert "not_owned_anymore" in books_csv
 
 
 def test_data_export_with_covers(client: TestClient, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:

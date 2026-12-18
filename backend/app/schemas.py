@@ -332,6 +332,7 @@ class AcquisitionStatusDistribution(SQLModel):
     borrowed: int
     digital_access: int
     to_acquire: int
+    not_owned_anymore: int
 
 
 class MediumDistribution(SQLModel):

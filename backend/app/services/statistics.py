@@ -627,6 +627,7 @@ def compute_statistics(
         borrowed=acquisition_counts.get(AcquisitionStatus.borrowed, 0),
         digital_access=acquisition_counts.get(AcquisitionStatus.digital_access, 0),
         to_acquire=acquisition_counts.get(AcquisitionStatus.to_acquire, 0),
+        not_owned_anymore=acquisition_counts.get(AcquisitionStatus.not_owned_anymore, 0),
     )
 
     medium_distribution = [

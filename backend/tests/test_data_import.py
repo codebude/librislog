@@ -858,7 +858,7 @@ async def test_execute_import_full_library_json_round_trip(
         blurb="A desert planet, a young duke, and a spice that grants prescience.",
         rating=5,
         reading_status=ReadingStatus.read,
-        acquisition_status=AcquisitionStatus.owned,
+        acquisition_status=AcquisitionStatus.not_owned_anymore,
         date_added=datetime(2024, 12, 1, 8, 0, tzinfo=timezone.utc),
         date_started=datetime(2025, 1, 10, 9, 30, tzinfo=timezone.utc),
         date_finished=datetime(2025, 1, 20, 21, 45, tzinfo=timezone.utc),
@@ -1321,6 +1321,15 @@ def test_cleanup_temp_files_oserror_on_unlink(monkeypatch: MonkeyPatch, tmp_path
 
 
 # ── _parse_acquisition_status ─────────────────────────────────────────────────
+
+def test_parse_acquisition_status_accepts_not_owned_anymore() -> None:
+    assert di._parse_acquisition_status("not_owned_anymore") == AcquisitionStatus.not_owned_anymore
+    assert di._parse_acquisition_status("Not owned anymore") == AcquisitionStatus.not_owned_anymore
+    assert di._parse_acquisition_status("not-owned-anymore") == AcquisitionStatus.not_owned_anymore
+    with pytest.raises(ValueError, match="not_owned_anymore") as excinfo:
+        di._parse_acquisition_status("sold")
+    assert "owned, borrowed, digital_access, to_acquire, not_owned_anymore" in str(excinfo.value)
+
 
 def test_parse_acquisition_status_missing_value() -> None:
     with pytest.raises(ValueError, match="Missing required field 'acquisition_status'"):

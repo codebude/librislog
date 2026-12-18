@@ -109,12 +109,19 @@ def test_possession_condition_accepts_enum_values() -> None:
     assert _possession_condition("digital_access") is not None
     assert _possession_condition("to acquire") is not None
     assert _possession_condition("owned") is not None
+    assert _possession_condition("not_owned_anymore") is not None
+    assert _possession_condition("not owned anymore") is not None
+    assert _possession_condition("Nicht mehr im Besitz") is not None
+    assert _possession_condition("不再拥有") is not None
 
 
 def test_possession_condition_rejects_unknown_value() -> None:
     from app.services.search import _possession_condition
 
     assert _possession_condition("not-a-status") is None
+    # No informal aliases: only the enum key, its spaced form, and localized labels match.
+    assert _possession_condition("sold") is None
+    assert _possession_condition("not owned") is None
 
 
 def test_medium_condition_accepts_display_and_key_values() -> None:
