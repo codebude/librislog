@@ -154,11 +154,16 @@
 
 	async function fetchBooks() {
 		const version = ++requestVersion;
+		// A load-more started under the previous version is now stale and its
+		// finally block will not clear loadingMore (version guard), so reset it
+		// here. The stale finally must stay guarded: clearing there could
+		// clobber a newer load-more that legitimately started after this reset.
+		loadingMore = false;
 		loading = true;
 		try {
 			const response = await api.books.list({
 				status: activeStatus === 'all' ? undefined : activeStatus,
-				acquisition_status: activeStatus === 'want_to_read' && acquisitionFilter ? acquisitionFilter : undefined,
+				acquisition_status: acquisitionFilter || undefined,
 				medium: mediumFilter || undefined,
 				q: searchQuery || undefined,
 				smart_sort: smartSort,
@@ -182,7 +187,11 @@
 				toasts.add(message, 'error');
 			}
 		} finally {
-			loading = false;
+			// Guarded like loadMoreBooks: a stale fetch finishing late must not
+			// clear the loading state of the newer fetch still in flight.
+			if (version === requestVersion) {
+				loading = false;
+			}
 		}
 	}
 
@@ -193,7 +202,7 @@
 		try {
 			const response = await api.books.list({
 				status: activeStatus === 'all' ? undefined : activeStatus,
-				acquisition_status: activeStatus === 'want_to_read' && acquisitionFilter ? acquisitionFilter : undefined,
+				acquisition_status: acquisitionFilter || undefined,
 				medium: mediumFilter || undefined,
 				q: searchQuery || undefined,
 				smart_sort: smartSort,
@@ -256,7 +265,12 @@
 
 	function handleSave(updated: Book) {
 		selectedBook = updated;
-		if (activeStatus !== 'all' && updated.reading_status !== activeStatus) {
+		const possessionMismatch =
+			acquisitionFilter !== '' && updated.acquisition_status !== acquisitionFilter;
+		if (
+			(activeStatus !== 'all' && updated.reading_status !== activeStatus) ||
+			possessionMismatch
+		) {
 			detailOpen = false;
 			drawerOpen = false;
 			books = books.filter((b) => b.id !== updated.id);
@@ -278,7 +292,10 @@
 	}
 
 	function handleAdded(book: Book) {
-		if (activeStatus === 'all' || book.reading_status === activeStatus) {
+		const matchesStatus = activeStatus === 'all' || book.reading_status === activeStatus;
+		const matchesPossession =
+			acquisitionFilter === '' || book.acquisition_status === acquisitionFilter;
+		if (matchesStatus && matchesPossession) {
 			books = [book, ...books];
 		}
 		addBookOpen = false;
@@ -330,18 +347,17 @@
 			</button>
 		{/each}
 	</div>
-	{#if activeStatus === 'want_to_read'}
-		<label class="flex items-center gap-2 text-sm">
-			<span>{$_('book.acquisitionStatus')}</span>
-			<select class="select select-bordered select-sm pr-8 min-w-fit" name="acquisition_filter" bind:value={acquisitionFilter}>
-				<option value="">{$_('common.all')}</option>
-				<option value="owned">{$_('acquisition.owned')}</option>
-				<option value="borrowed">{$_('acquisition.borrowed')}</option>
-				<option value="digital_access">{$_('acquisition.digital_access')}</option>
-				<option value="to_acquire">{$_('acquisition.to_acquire')}</option>
-			</select>
-		</label>
-	{/if}
+	<label class="flex items-center gap-2 text-sm">
+		<span>{$_('book.acquisitionStatus')}</span>
+		<select class="select select-bordered select-sm pr-8 min-w-fit" name="acquisition_filter" bind:value={acquisitionFilter}>
+			<option value="">{$_('common.all')}</option>
+			<option value="owned">{$_('acquisition.owned')}</option>
+			<option value="borrowed">{$_('acquisition.borrowed')}</option>
+			<option value="digital_access">{$_('acquisition.digital_access')}</option>
+			<option value="to_acquire">{$_('acquisition.to_acquire')}</option>
+			<option value="not_owned_anymore">{$_('acquisition.not_owned_anymore')}</option>
+		</select>
+	</label>
 	<label class="flex items-center gap-2 text-sm">
 		<span>{$_('book.medium')}</span>
 		<select class="select select-bordered select-sm pr-8 min-w-fit" name="medium_filter" bind:value={mediumFilter}>
