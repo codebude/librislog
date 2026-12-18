@@ -442,4 +442,48 @@ describe('TagInput (list mode)', () => {
 		expect(screen.queryByText('Frank Herbert')).not.toBeInTheDocument();
 		expect(screen.getByText('Brian Herbert')).toBeInTheDocument();
 	});
+
+	it('points aria-controls at its own listbox when open', async () => {
+		const fetchSuggestions = vi.fn(async () => ['fantasy', 'fiction']);
+		const { container } = render(TagInput, { props: { value: '', fetchSuggestions } });
+
+		const input = screen.getByRole('textbox');
+		await fireEvent.input(input, { target: { value: 'f' } });
+		await vi.advanceTimersByTimeAsync(300);
+		await waitFor(() => expect(screen.getByRole('listbox')).toBeInTheDocument());
+
+		const listbox = screen.getByRole('listbox');
+		expect(listbox.id).toMatch(/^tag-suggestion-list-.+/);
+		const combobox = container.querySelector('[role="combobox"]');
+		expect(combobox?.getAttribute('aria-controls')).toBe(listbox.id);
+		expect(document.getElementById(listbox.id)).toBe(listbox);
+	});
+
+	it('uses distinct listbox ids when multiple instances are open', async () => {
+		const fetchSuggestions = vi.fn(async () => ['fantasy', 'fiction']);
+		const first = render(TagInput, { props: { value: '', fetchSuggestions } });
+		const second = render(TagInput, { props: { value: '', fetchSuggestions } });
+
+		const inputs = screen.getAllByRole('textbox');
+		await fireEvent.input(inputs[0], { target: { value: 'f' } });
+		await fireEvent.input(inputs[1], { target: { value: 'fi' } });
+		await vi.advanceTimersByTimeAsync(300);
+		await waitFor(() => expect(screen.getAllByRole('listbox')).toHaveLength(2));
+
+		const firstListbox = first.container.querySelector('[role="listbox"]');
+		const secondListbox = second.container.querySelector('[role="listbox"]');
+		expect(firstListbox?.id).toMatch(/^tag-suggestion-list-.+/);
+		expect(secondListbox?.id).toMatch(/^tag-suggestion-list-.+/);
+		expect(secondListbox?.id).not.toBe(firstListbox?.id);
+
+		for (const [testRender, listbox] of [
+			[first, firstListbox],
+			[second, secondListbox]
+		] as const) {
+			expect(listbox).not.toBeNull();
+			const combobox = testRender.container.querySelector('[role="combobox"]');
+			expect(combobox?.getAttribute('aria-controls')).toBe(listbox!.id);
+			expect(document.getElementById(listbox!.id)).toBe(listbox);
+		}
+	});
 });
