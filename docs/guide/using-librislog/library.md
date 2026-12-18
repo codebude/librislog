@@ -17,7 +17,7 @@ Each status has its own tab in the library view, making it easy to browse your c
 
 ## Possession
 
-Possession is separate from reading status. Choose whether a book is owned, borrowed, available digitally, or still needs to be acquired. In the Want to Read view, books that still need to be acquired show a shopping-cart indicator. Use the possession filter to narrow the list without changing its newest-first order.
+Possession is separate from reading status. Choose whether a book is owned, borrowed, available digitally, still needs to be acquired, or not owned anymore (for example, you read it and later sold, gifted, or donated it). In the Want to Read view, books that still need to be acquired show a shopping-cart indicator. Use the possession filter, available on every tab, to narrow the list without changing its newest-first order.
 
 Each book can also have an optional medium: Print, eBook, Audiobook, Comic / Graphic Novel, or Magazine / Newspaper. Use the medium filter to narrow the library, or search with `medium:audiobook`. A missing medium is valid when it is not known yet.
 

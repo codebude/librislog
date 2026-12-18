@@ -1,6 +1,6 @@
 # Database Layout
 
-> _Auto-generated from SQLModel metadata on 2026-10-30._
+> _Auto-generated from SQLModel metadata on 2026-12-18._
 
 This page documents the LibrisLog database schema. It is intended for
 developers who need to understand the data model, write queries, or extend
@@ -505,6 +505,7 @@ index on ``is_current`` and by the service layer).
 | `borrowed` | Borrowed |
 | `digital_access` | Digital Access |
 | `to_acquire` | To Acquire |
+| `not_owned_anymore` | Not Owned Anymore |
 
 ### `AvatarSource`
 
