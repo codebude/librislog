@@ -178,4 +178,39 @@ describe('BookCard', () => {
 		const progress = document.querySelector('.bg-primary.rounded-full');
 		expect(progress).toHaveAttribute('style', expect.stringContaining('width: 100%'));
 	});
+
+	it('shows each card rating when multiple rated books are rendered without crypto.randomUUID', () => {
+		const originalCrypto = globalThis.crypto;
+		const mockCrypto = { getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto) };
+		Object.defineProperty(globalThis, 'crypto', {
+			value: mockCrypto,
+			writable: true,
+			configurable: true
+		});
+		try {
+			const first = render(BookCard, {
+				props: { book: mockBook({ id: 1, title: 'Alpha', rating: 2 }), onClick: vi.fn() }
+			});
+			const second = render(BookCard, {
+				props: { book: mockBook({ id: 2, title: 'Bravo', rating: 5 }), onClick: vi.fn() }
+			});
+
+			const firstRadios = first.container.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+			const secondRadios = second.container.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+			expect(firstRadios).toHaveLength(5);
+			expect(secondRadios).toHaveLength(5);
+			// Regression for issue #140: cards must not share a radio group name,
+			// otherwise the browser only keeps the last card's rating checked.
+			expect(firstRadios[0].name).not.toBe(secondRadios[0].name);
+			expect(firstRadios[0]).not.toBeChecked();
+			expect(firstRadios[1]).toBeChecked();
+			expect(secondRadios[4]).toBeChecked();
+		} finally {
+			Object.defineProperty(globalThis, 'crypto', {
+				value: originalCrypto,
+				writable: true,
+				configurable: true
+			});
+		}
+	});
 });

@@ -16,6 +16,7 @@ LibrisLog v1.13.0 adds the four Catppuccin color flavors (Latte, Frappé, Macchi
 
 | Version | Date | Type |
 |---|---|---|
+| [Unreleased](#unreleased-rating-display-and-accessibility-fixes) | Unreleased | In development |
 | [v1.13.0](#v1-13-0-catppuccin-themes-picker-and-collapsible-sidebar) | 2026-11-05 | Feature release |
 | [v1.12.1](#v1-12-1-dst-chart-timezone-fixes) | 2026-11-03 | Maintenance |
 | [v1.12.0](#v1-12-0-mass-tag-editor-profile-pictures-authentication-methods) | 2026-11-02 | Feature release |
@@ -37,6 +38,20 @@ LibrisLog v1.13.0 adds the four Catppuccin color flavors (Latte, Frappé, Macchi
 | [v1.1.1](#v1-1-1-maintenance) | 2026-06-01 | Maintenance |
 | [v1.1.0](#v1-1-0-polish-missing-covers) | 2026-05-31 | Feature release |
 | [v1.0.0](#v1-0-0-initial-release) | 2026-05-28 | Initial release |
+
+---
+
+## Unreleased: Rating Display and Accessibility Fixes
+
+<Badge type="warning" text="In development" />
+
+**Summary:** Corrects book ratings on plain HTTP installations, where only one book at a time showed its filled stars, and fixes the ARIA wiring of the tag and suggestion comboboxes so each field references its own suggestion list.
+
+**Bug fixes**
+- ⭐ **Book ratings are displayed on every card again on plain HTTP installations.** On installations served over plain HTTP, where `crypto.randomUUID` is unavailable, only one book in the library showed its rating, typically the last book in the list, and changing the sort order moved the visible rating to another book. Installations where `crypto.randomUUID` is available, such as HTTPS deployments, were not affected because each rating already had its own radio group name there. On plain HTTP, every star rating shared the same radio group name, so the browser kept only one rating checked across the whole page. Each rating now gets a unique per-instance group name regardless of the connection type, so all rated books show their stars consistently across refreshes, sorting, and the grid and list views. Fixes #140.
+- ♿ **Combobox suggestions are wired to the correct listbox.** The tag and suggestion inputs referenced one shared static listbox ID: the tag input's `aria-controls` pointed at a list that had no such ID, and with several such fields on one form (for example the add book dialog) a field could reference a sibling field's suggestion list. Each instance now owns a unique listbox ID and references only its own list, so assistive tech follows the suggestions of the field being edited.
+
+**Breaking changes:** None. Both fixes are frontend-only with no API, configuration, or database changes, so existing installations keep working unchanged after upgrading.
 
 ---
 

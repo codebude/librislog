@@ -228,4 +228,59 @@ describe('SuggestionInput', () => {
 
 		spy.mockRestore();
 	});
+
+	it('points aria-controls at its own listbox when open', async () => {
+		const fetchSuggestions = vi.fn(async () => ['Alice', 'Bob']);
+		const { container } = render(SuggestionInput, { props: { value: '', fetchSuggestions } });
+
+		const input = screen.getByRole('searchbox');
+		await fireEvent.input(input, { target: { value: 'Al' } });
+		await vi.advanceTimersByTimeAsync(300);
+		await waitFor(() => expect(screen.getByRole('listbox')).toBeInTheDocument());
+
+		const listbox = screen.getByRole('listbox');
+		expect(listbox.id).toMatch(/^suggestion-list-.+/);
+		// Both the combobox wrapper and the input must reference this instance's listbox.
+		const controllers = container.querySelectorAll('[aria-controls]');
+		expect(controllers).toHaveLength(2);
+		for (const controller of controllers) {
+			expect(controller.getAttribute('aria-controls')).toBe(listbox.id);
+			expect(document.getElementById(listbox.id)).toBe(listbox);
+		}
+	});
+
+	it('uses distinct listbox ids when multiple instances are open', async () => {
+		const fetchSuggestions = vi.fn(async () => ['Alice', 'Bob']);
+		const first = render(SuggestionInput, {
+			props: { value: '', fetchSuggestions, ariaLabel: 'Author' }
+		});
+		const second = render(SuggestionInput, {
+			props: { value: '', fetchSuggestions, ariaLabel: 'Publisher' }
+		});
+
+		const inputs = screen.getAllByRole('searchbox');
+		await fireEvent.input(inputs[0], { target: { value: 'Al' } });
+		await fireEvent.input(inputs[1], { target: { value: 'Bo' } });
+		await vi.advanceTimersByTimeAsync(300);
+		await waitFor(() => expect(screen.getAllByRole('listbox')).toHaveLength(2));
+
+		const firstListbox = first.container.querySelector('[role="listbox"]');
+		const secondListbox = second.container.querySelector('[role="listbox"]');
+		expect(firstListbox?.id).toMatch(/^suggestion-list-.+/);
+		expect(secondListbox?.id).toMatch(/^suggestion-list-.+/);
+		expect(secondListbox?.id).not.toBe(firstListbox?.id);
+
+		for (const [testRender, listbox] of [
+			[first, firstListbox],
+			[second, secondListbox]
+		] as const) {
+			expect(listbox).not.toBeNull();
+			const controllers = testRender.container.querySelectorAll('[aria-controls]');
+			expect(controllers).toHaveLength(2);
+			for (const controller of controllers) {
+				expect(controller.getAttribute('aria-controls')).toBe(listbox!.id);
+				expect(document.getElementById(listbox!.id)).toBe(listbox);
+			}
+		}
+	});
 });

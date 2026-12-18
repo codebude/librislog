@@ -1,23 +1,14 @@
 <script lang="ts">
 	import { _ } from '#lib/i18n/index.js';
 
-	let fallbackGroupCounter = 0;
-
-	function createInputGroupName(): string {
-		if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-			return `rating-${crypto.randomUUID()}`;
-		}
-		fallbackGroupCounter += 1;
-		return `rating-${fallbackGroupCounter}`;
-	}
-
 	let { value = $bindable(null), readonly = false, onChange }: {
 		value?: number | null;
 		readonly?: boolean;
 		onChange?: (rating: number) => void;
 	} = $props();
 
-	const inputGroupName = createInputGroupName();
+	const uid = $props.id();
+	const inputGroupName = `rating-${uid}`;
 </script>
 
 <div class="rating rating-sm" title={!readonly ? $_('common.clickToRate') : undefined}>
