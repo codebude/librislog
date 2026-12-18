@@ -209,7 +209,8 @@
 			{ label: $_('acquisition.owned'), value: stats.acquisition_status_distribution.owned, className: 'bg-primary' },
 			{ label: $_('acquisition.borrowed'), value: stats.acquisition_status_distribution.borrowed, className: 'bg-secondary' },
 			{ label: $_('acquisition.digital_access'), value: stats.acquisition_status_distribution.digital_access, className: 'bg-info' },
-			{ label: $_('acquisition.to_acquire'), value: stats.acquisition_status_distribution.to_acquire, className: 'bg-warning' }
+			{ label: $_('acquisition.to_acquire'), value: stats.acquisition_status_distribution.to_acquire, className: 'bg-warning' },
+			{ label: $_('acquisition.not_owned_anymore'), value: stats.acquisition_status_distribution.not_owned_anymore, className: 'bg-neutral' }
 		].filter((item) => item.value > 0);
 	});
 

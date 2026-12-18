@@ -298,6 +298,16 @@ describe('AddBookModal', () => {
 		});
 	});
 
+	it('offers the not_owned_anymore possession option', () => {
+		// happy-dom cannot drive bind:value to a non-first option; submitting a
+		// selected not_owned_anymore value is covered by Playwright test 3.5 in
+		// e2e/specs/03-library-browsing.spec.ts.
+		render(AddBookModal, { props: { open: true } });
+
+		const possessionSelect = screen.getByRole('combobox', { name: /Possession/ }) as HTMLSelectElement;
+		expect(possessionSelect.querySelector('option[value="not_owned_anymore"]')).not.toBeNull();
+	});
+
 	it('sets default status from prop', () => {
 		render(AddBookModal, {
 			props: { open: true, defaultStatus: 'currently_reading' }

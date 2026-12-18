@@ -26,7 +26,7 @@ function createMockStats(overrides?: Partial<StatisticsResponse>): StatisticsRes
 		most_popular_language_count: 3,
 		language_distribution: [{ language: 'EN', count: 3 }],
 		status_distribution: { want_to_read: 1, currently_reading: 0, read: 2, did_not_finish: 0 },
-		acquisition_status_distribution: { owned: 2, borrowed: 1, digital_access: 0, to_acquire: 1 },
+		acquisition_status_distribution: { owned: 2, borrowed: 1, digital_access: 0, to_acquire: 1, not_owned_anymore: 3 },
 		medium_distribution: [],
 		page_buckets: { pages_to_read: 100, pages_read: 200, pages_wasted: 0 },
 		pages_read_per_month: [],
@@ -69,6 +69,7 @@ describe('StatisticsPage', () => {
 		expect(screen.getByText('Owned: 2')).toBeInTheDocument();
 		expect(screen.getByText('Borrowed: 1')).toBeInTheDocument();
 		expect(screen.getByText('Needs to be acquired: 1')).toBeInTheDocument();
+		expect(screen.getByText('Not owned anymore: 3')).toBeInTheDocument();
 		expect(screen.queryByText('Digital access: 0')).not.toBeInTheDocument();
 	});
 
@@ -94,7 +95,7 @@ describe('StatisticsPage', () => {
 		mockStatisticsGet.mockResolvedValue(
 			createMockStats({
 				status_distribution: { want_to_read: 1, currently_reading: 0, read: 0, did_not_finish: 0 },
-				acquisition_status_distribution: { owned: 0, borrowed: 0, digital_access: 0, to_acquire: 0 },
+				acquisition_status_distribution: { owned: 0, borrowed: 0, digital_access: 0, to_acquire: 0, not_owned_anymore: 0 },
 			})
 		);
 
@@ -105,5 +106,6 @@ describe('StatisticsPage', () => {
 		});
 
 		expect(screen.queryByText('Owned: 0')).not.toBeInTheDocument();
+		expect(screen.queryByText('Not owned anymore: 0')).not.toBeInTheDocument();
 	});
 });

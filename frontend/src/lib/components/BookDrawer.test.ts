@@ -117,6 +117,28 @@ describe('BookDrawer', () => {
 		expect(titleInput.value).toBe('Test Book');
 	});
 
+	it('shows and saves not_owned_anymore possession for a read book', async () => {
+		const soldBook = { ...mockBook, reading_status: 'read' as const, acquisition_status: 'not_owned_anymore' as const };
+		mockBooksUpdate.mockResolvedValue({ ...soldBook, title: 'Updated Title' });
+		const onSave = vi.fn();
+
+		render(BookDrawer, { props: { book: soldBook, open: true, onSave } });
+
+		const possessionSelect = screen.getByLabelText(/Possession/) as HTMLSelectElement;
+		expect(possessionSelect.value).toBe('not_owned_anymore');
+
+		const titleInput = screen.getByLabelText(/Title/);
+		await fireEvent.input(titleInput, { target: { value: 'Updated Title' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		await waitFor(() => {
+			expect(mockBooksUpdate).toHaveBeenCalledWith(
+				1,
+				expect.objectContaining({ acquisition_status: 'not_owned_anymore', title: 'Updated Title' })
+			);
+		});
+	});
+
 	it('has save button', () => {
 		render(BookDrawer, { props: { book: mockBook, open: true } });
 		expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument();

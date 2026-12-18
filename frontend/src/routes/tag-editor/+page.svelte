@@ -356,6 +356,7 @@
 						<option value="borrowed">{$_('acquisition.borrowed')}</option>
 						<option value="digital_access">{$_('acquisition.digital_access')}</option>
 						<option value="to_acquire">{$_('acquisition.to_acquire')}</option>
+						<option value="not_owned_anymore">{$_('acquisition.not_owned_anymore')}</option>
 					</select>
 
 					<select

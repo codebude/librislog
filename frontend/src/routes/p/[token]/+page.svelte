@@ -212,7 +212,8 @@
 				[$_('acquisition.owned'), 'bg-primary'],
 				[$_('acquisition.borrowed'), 'bg-secondary'],
 				[$_('acquisition.digital_access'), 'bg-info'],
-				[$_('acquisition.to_acquire'), 'bg-warning']
+				[$_('acquisition.to_acquire'), 'bg-warning'],
+				[$_('acquisition.not_owned_anymore'), 'bg-neutral']
 			],
 			page_buckets: [
 				[$_('statistics.pagesToRead'), 'bg-info'],
@@ -235,7 +236,7 @@
 			return (mappings.acquisition_status_distribution as [string, string][])
 				.map(([label, className], idx) => ({
 					label,
-					value: direct[['owned', 'borrowed', 'digital_access', 'to_acquire'][idx]],
+					value: direct[['owned', 'borrowed', 'digital_access', 'to_acquire', 'not_owned_anymore'][idx]],
 					className
 				}))
 				.filter((row) => row.value > 0);

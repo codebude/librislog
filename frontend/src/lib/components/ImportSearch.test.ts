@@ -749,10 +749,12 @@ describe('ImportSearch', () => {
 			});
 			await fireEvent.click(screen.getByRole('button', { name: /^Hardcover/ }));
 
-			// Set acquisition status to enable the Add to Basket button.
-			// happy-dom's :checked fallback always resolves to the first
-			// non-disabled option (here 'owned'), so we trigger that path.
-			// Select metadata override is verified via E2E tests.
+			// Set acquisition status to enable the Add to Basket button. This
+			// test only needs some possession value, not a specific one, and
+			// happy-dom's select fallback resolves to the first non-disabled
+			// option ('owned') because it cannot drive bind:value to an
+			// arbitrary option. Non-default possession wiring is covered by
+			// the bindable-prop test below instead.
 			const acquisitionSelect = screen.getByRole('combobox', { name: /Possession/i });
 			await fireEvent.change(acquisitionSelect, { target: { value: 'owned' } });
 
@@ -782,6 +784,41 @@ describe('ImportSearch', () => {
 				expect(screen.getByText('Dune')).toBeInTheDocument();
 			});
 			expect(screen.getByRole('button', { name: 'Add to Basket' })).toBeDisabled();
+		});
+
+		it('adds a candidate to the basket with the preset not_owned_anymore possession', async () => {
+			const dune = candidate(1, 'Dune', {
+				isbn: '9780441013593',
+				authors: ['Frank Herbert'],
+				source: 'open_library'
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([dune]));
+
+			// acquisitionStatus is $bindable, so preset it directly: happy-dom
+			// cannot drive a select's bind:value to a non-first option, but a
+			// preset value exercises the same state the basket handler reads.
+			render(ImportSearch, {
+				props: { basket: [], onAddToBasket, acquisitionStatus: 'not_owned_anymore' }
+			});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			const acquisitionSelect = screen.getByRole('combobox', { name: /Possession/i }) as HTMLSelectElement;
+			expect(acquisitionSelect.querySelector('option[value="not_owned_anymore"]')).not.toBeNull();
+			expect(acquisitionSelect.value).toBe('not_owned_anymore');
+
+			const addButton = screen.getByRole('button', { name: 'Add to Basket' });
+			expect(addButton).not.toBeDisabled();
+			await fireEvent.click(addButton);
+
+			await waitFor(() => {
+				expect(onAddToBasket).toHaveBeenCalledTimes(1);
+			});
+			const item = onAddToBasket.mock.calls[0][0] as BasketItem;
+			expect(item.candidate.title).toBe('Dune');
+			expect(item.acquisitionStatus).toBe('not_owned_anymore');
 		});
 
 		it('uses defaultStatus prop for reading status', async () => {
