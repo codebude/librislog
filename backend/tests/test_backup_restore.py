@@ -34,11 +34,21 @@ def _cleanup_lock() -> Generator[None, None, None]:
 
 @pytest.fixture()
 def tmp_db_path(tmp_path: Path) -> str:
-    """Create a real SQLite database file and return its path."""
+    """Create a real SQLite database file and return its path.
+
+    Mirrors the migrated schema relevant to restore: a ``book`` table for
+    the restored-books count and an (empty) ``user`` table with the
+    ``credentials_version`` column the post-restore session invalidation
+    requires.
+    """
     db_path = tmp_path / "test.db"
     conn = sqlite3.connect(str(db_path))
     conn.execute("CREATE TABLE book (id INTEGER PRIMARY KEY, title TEXT)")
     conn.execute("INSERT INTO book (title) VALUES ('Test Book')")
+    conn.execute(
+        "CREATE TABLE user (id INTEGER PRIMARY KEY, "
+        "credentials_version INTEGER NOT NULL DEFAULT 0)"
+    )
     conn.commit()
     conn.close()
     return str(db_path)
@@ -799,3 +809,834 @@ def test_stamp_alembic_head_if_fresh_skips_when_version_table_has_rows(
 
     br._stamp_alembic_head_if_fresh()
     assert stamp_called is False
+
+
+# ── Restore invalidates pre-restore browser sessions ───────────────────────────
+#
+# Regression coverage for the session-identity defect: a browser session
+# issued before a restore snapshots (user_id, credentials_version). If the
+# restored database contains a different account with the same id and
+# version, the old session must not silently authenticate as that account.
+# Restoring therefore bumps every restored user's credentials_version,
+# which invalidates all pre-restore sessions persistently.
+
+def _make_user_db(
+    path: Path, users: list[tuple[int, str, str] | tuple[int, str, str, int]]
+) -> None:
+    """Create a real app database file with the given (id, email, password[, version]) users."""
+    from sqlmodel import Session as SqlSession
+    from sqlmodel import SQLModel, create_engine
+
+    from app.auth import get_password_hash
+    from app.models import User, UserRole
+
+    engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with SqlSession(engine) as session:
+        for entry in users:
+            user_id, email, password = entry[0], entry[1], entry[2]
+            version = entry[3] if len(entry) > 3 else 0
+            session.add(
+                User(
+                    id=user_id,
+                    firstname="Test",
+                    lastname="User",
+                    email=email,
+                    role=UserRole.admin,
+                    hashed_password=get_password_hash(password),
+                    credentials_version=version,
+                )
+            )
+        session.commit()
+    engine.dispose()
+
+
+def _backup_zip_bytes(db_path: Path) -> bytes:
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.write(str(db_path), "database.db")
+        zf.writestr("metadata.json", json.dumps({"app_version": "1.0.0"}))
+    return buf.getvalue()
+
+
+def _session_request(user_id: int, credentials_version: int, csrf: str = "csrf-token"):
+    from starlette.requests import Request
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "headers": [],
+        "session": {
+            "user_id": user_id,
+            "credentials_version": credentials_version,
+            "csrf_token": csrf,
+        },
+    }
+    return Request(scope)
+
+
+def test_restore_invalidates_pre_restore_sessions(
+    tmp_path: Path, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch
+) -> None:
+    """A pre-restore session cannot become a different restored account.
+
+    Covers: same-id/same-version identity switch, invalidation of more than
+    one session (second user and a second browser for the same user),
+    persistence in the restored DB file across a fresh engine, and that the
+    restored account can still log in explicitly with its own credentials.
+    """
+    from fastapi import HTTPException
+    from sqlmodel import Session as SqlSession
+    from sqlmodel import create_engine
+
+    from app.auth import require_user, verify_password
+    from app.models import User
+
+    current_db = tmp_path / "current.db"
+    restored_src = tmp_path / "restored-source.db"
+    _make_user_db(current_db, [(1, "current@example.com", "current-pass")])
+    _make_user_db(
+        restored_src,
+        [
+            (1, "restored@example.com", "restored-pass"),
+            (2, "second@example.com", "second-pass"),
+        ],
+    )
+    backup_zip = _backup_zip_bytes(restored_src)
+
+    def _engine_for(path: Path):
+        return create_engine(
+            f"sqlite:///{path}", connect_args={"check_same_thread": False}
+        )
+
+    # Sanity: before the restore, a session for user 1 authenticates as the
+    # current account.
+    engine = _engine_for(current_db)
+    with SqlSession(engine) as session:
+        user = require_user(
+            request=_session_request(1, 0),
+            x_api_key=None,
+            x_csrf_token=None,
+            session=session,
+        )
+        assert user.email == "current@example.com"
+    engine.dispose()
+
+    monkeypatch.setattr(br.engine, "dispose", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    result = br.restore_backup(
+        backup_zip_bytes=backup_zip,
+        database_url=f"sqlite:///{current_db}",
+        data_dir=backup_dirs["data_dir"],
+        covers_dir=backup_dirs["covers_dir"],
+        import_temp_dir=backup_dirs["import_temp_dir"],
+    )
+    assert result["restored_books"] == 0
+
+    # Fresh engine against the restored file: invalidation is persisted in
+    # the database itself, not an in-memory flag.
+    engine = _engine_for(current_db)
+    try:
+        with SqlSession(engine) as session:
+            restored = session.get(User, 1)
+            assert restored is not None
+            assert restored.email == "restored@example.com"
+            assert restored.credentials_version == 1
+
+            # The pre-restore session (same id, old version) must not silently
+            # authenticate as the different restored account.
+            stale_request = _session_request(1, 0)
+            with pytest.raises(HTTPException) as exc_info:
+                require_user(
+                    request=stale_request,
+                    x_api_key=None,
+                    x_csrf_token=None,
+                    session=session,
+                )
+            assert exc_info.value.status_code == 401
+            assert stale_request.session == {}
+
+            # A second browser session for the same pre-restore account is
+            # invalidated too, not only the restoring browser.
+            with pytest.raises(HTTPException):
+                require_user(
+                    request=_session_request(1, 0, csrf="other-browser"),
+                    x_api_key=None,
+                    x_csrf_token=None,
+                    session=session,
+                )
+
+            # Sessions for other restored users are invalidated as well.
+            with pytest.raises(HTTPException):
+                require_user(
+                    request=_session_request(2, 0),
+                    x_api_key=None,
+                    x_csrf_token=None,
+                    session=session,
+                )
+
+            # The restored account can still explicit-login: its restored
+            # password verifies and a fresh session carrying the current
+            # credentials_version authenticates as the restored user. (The
+            # login endpoint stamps exactly this version into the session.)
+            assert verify_password("restored-pass", restored.hashed_password)
+            logged_in = require_user(
+                request=_session_request(1, restored.credentials_version),
+                x_api_key=None,
+                x_csrf_token=None,
+                session=session,
+            )
+            assert logged_in.email == "restored@example.com"
+    finally:
+        engine.dispose()
+
+    # Persistence at the file level, independent of any engine lifecycle.
+    conn = sqlite3.connect(str(current_db))
+    try:
+        versions = conn.execute(
+            "SELECT credentials_version FROM user ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert versions == [(1,), (1,)]
+
+
+def test_failed_restore_does_not_invalidate_sessions(
+    tmp_path: Path, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch
+) -> None:
+    """A restore that fails and rolls back leaves sessions valid."""
+    from sqlmodel import Session as SqlSession
+    from sqlmodel import create_engine
+
+    from app.auth import require_user
+
+    current_db = tmp_path / "current.db"
+    restored_src = tmp_path / "restored-source.db"
+    _make_user_db(current_db, [(1, "current@example.com", "current-pass")])
+    _make_user_db(restored_src, [(1, "restored@example.com", "restored-pass")])
+    backup_zip = _backup_zip_bytes(restored_src)
+
+    monkeypatch.setattr(br.engine, "dispose", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+
+    original_read = zipfile.ZipFile.read
+
+    def _bad_read(self: zipfile.ZipFile, name: str, pwd: bytes | None = None) -> bytes:
+        if name == "database.db":
+            raise zipfile.BadZipFile("corrupt")
+        return original_read(self, name, pwd)
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", _bad_read)
+
+    with pytest.raises(RuntimeError, match="Restore failed and was rolled back"):
+        br.restore_backup(
+            backup_zip_bytes=backup_zip,
+            database_url=f"sqlite:///{current_db}",
+            data_dir=backup_dirs["data_dir"],
+            covers_dir=backup_dirs["covers_dir"],
+            import_temp_dir=backup_dirs["import_temp_dir"],
+        )
+
+    # The rolled-back database still carries the original account/version,
+    # and the pre-restore session still authenticates as that account.
+    engine = create_engine(
+        f"sqlite:///{current_db}", connect_args={"check_same_thread": False}
+    )
+    try:
+        with SqlSession(engine) as session:
+            user = require_user(
+                request=_session_request(1, 0),
+                x_api_key=None,
+                x_csrf_token=None,
+                session=session,
+            )
+            assert user.email == "current@example.com"
+            assert user.credentials_version == 0
+    finally:
+        engine.dispose()
+
+
+def _run_restore(
+    backup_zip: bytes,
+    current_db: Path,
+    backup_dirs: dict[str, str],
+    monkeypatch: MonkeyPatch,
+) -> dict[str, Any]:
+    """Run a restore with engine recreation stubbed out (file-level restore)."""
+    monkeypatch.setattr(br.engine, "dispose", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    return br.restore_backup(
+        backup_zip_bytes=backup_zip,
+        database_url=f"sqlite:///{current_db}",
+        data_dir=backup_dirs["data_dir"],
+        covers_dir=backup_dirs["covers_dir"],
+        import_temp_dir=backup_dirs["import_temp_dir"],
+    )
+
+
+def _fresh_user(db_path: Path, user_id: int):
+    from sqlmodel import Session as SqlSession
+    from sqlmodel import create_engine
+
+    from app.models import User
+
+    engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"check_same_thread": False}
+    )
+    try:
+        with SqlSession(engine) as session:
+            user = session.get(User, user_id)
+            assert user is not None
+            session.expunge(user)
+            return user
+    finally:
+        engine.dispose()
+
+
+def _assert_session_rejected(db_path: Path, user_id: int, version: int) -> None:
+    from fastapi import HTTPException
+    from sqlmodel import Session as SqlSession
+    from sqlmodel import create_engine
+
+    from app.auth import require_user
+
+    engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"check_same_thread": False}
+    )
+    try:
+        with SqlSession(engine) as session:
+            with pytest.raises(HTTPException) as exc_info:
+                require_user(
+                    request=_session_request(user_id, version),
+                    x_api_key=None,
+                    x_csrf_token=None,
+                    session=session,
+                )
+            assert exc_info.value.status_code == 401
+    finally:
+        engine.dispose()
+
+
+def _assert_session_accepted(db_path: Path, user_id: int, version: int, email: str) -> None:
+    from sqlmodel import Session as SqlSession
+    from sqlmodel import create_engine
+
+    from app.auth import require_user
+
+    engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"check_same_thread": False}
+    )
+    try:
+        with SqlSession(engine) as session:
+            user = require_user(
+                request=_session_request(user_id, version),
+                x_api_key=None,
+                x_csrf_token=None,
+                session=session,
+            )
+            assert user.email == email
+    finally:
+        engine.dispose()
+
+
+def test_restore_high_water_prevents_version_collision(
+    tmp_path: Path, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch
+) -> None:
+    """Pre-restore version 1 colliding with restored version 0 bumped to 1.
+
+    With a naive restored+1 bump the stale cookie (version 1) would
+    authenticate as the restored user. The high-water target must be
+    strictly greater than both maximums, so the stale session is rejected
+    while an explicit login at the new version works.
+    """
+    current_db = tmp_path / "current.db"
+    restored_src = tmp_path / "restored-source.db"
+    # Current account advanced to version 1 (e.g. a password reset) while the
+    # backup still carries version 0 for the same numeric user id.
+    _make_user_db(current_db, [(1, "current@example.com", "current-pass", 1)])
+    _make_user_db(restored_src, [(1, "restored@example.com", "restored-pass", 0)])
+    backup_zip = _backup_zip_bytes(restored_src)
+
+    _run_restore(backup_zip, current_db, backup_dirs, monkeypatch)
+
+    restored = _fresh_user(current_db, 1)
+    assert restored.email == "restored@example.com"
+    # Behavioral high-water properties, not an exact-value coincidence.
+    assert restored.credentials_version > 1  # above the stale cookie version
+    assert restored.credentials_version > 0  # above the restored maximum
+
+    _assert_session_rejected(current_db, 1, 1)
+    _assert_session_accepted(current_db, 1, restored.credentials_version, "restored@example.com")
+
+
+def test_repeated_restore_of_same_backup_stays_monotonic(
+    tmp_path: Path, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch
+) -> None:
+    """Restoring the same backup twice must invalidate intervening sessions."""
+    current_db = tmp_path / "current.db"
+    restored_src = tmp_path / "restored-source.db"
+    _make_user_db(current_db, [(1, "current@example.com", "current-pass")])
+    _make_user_db(restored_src, [(1, "restored@example.com", "restored-pass")])
+    backup_zip = _backup_zip_bytes(restored_src)
+
+    _run_restore(backup_zip, current_db, backup_dirs, monkeypatch)
+    first_version = _fresh_user(current_db, 1).credentials_version
+    _assert_session_accepted(current_db, 1, first_version, "restored@example.com")
+
+    # Second restore of the identical backup: floors at the first restore's
+    # high-water, so the intervening session (first_version) is rejected and
+    # the version strictly increases.
+    _run_restore(backup_zip, current_db, backup_dirs, monkeypatch)
+    second_version = _fresh_user(current_db, 1).credentials_version
+    assert second_version > first_version
+    _assert_session_rejected(current_db, 1, first_version)
+    _assert_session_accepted(current_db, 1, second_version, "restored@example.com")
+
+
+@pytest.mark.parametrize("schema_kind", ["no_user_table", "no_credentials_column"])
+def test_restore_missing_credentials_schema_fails_and_rolls_back(
+    tmp_path: Path,
+    backup_dirs: dict[str, str],
+    monkeypatch: MonkeyPatch,
+    schema_kind: str,
+) -> None:
+    """Post-migration schema missing user/version must fail closed + roll back.
+
+    The real restore path migrates before invalidation, so a restored DB
+    still lacking the user table or the credentials_version column means
+    session invalidation cannot be guaranteed: the restore must fail and
+    the safety backup must be restored, leaving sessions valid.
+    """
+    current_db = tmp_path / "current.db"
+    _make_user_db(current_db, [(1, "current@example.com", "current-pass")])
+
+    # Build the schema-broken restored source by hand (book table presence
+    # keeps the integrity check passing, so failure lands at invalidation).
+    broken_src = tmp_path / "broken-source.db"
+    conn = sqlite3.connect(str(broken_src))
+    conn.execute("CREATE TABLE book (id INTEGER PRIMARY KEY, title TEXT)")
+    if schema_kind == "no_credentials_column":
+        conn.execute(
+            "CREATE TABLE user (id INTEGER PRIMARY KEY, email TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO user (id, email) VALUES (1, 'restored@example.com')"
+        )
+    conn.commit()
+    conn.close()
+    backup_zip = _backup_zip_bytes(broken_src)
+
+    # Represent the post-migration engine swap faithfully enough that the
+    # failure is raised by the schema guard itself, not by a stub.
+    monkeypatch.setattr(br.engine, "dispose", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    with pytest.raises(RuntimeError, match="Restore failed and was rolled back"):
+        br.restore_backup(
+            backup_zip_bytes=backup_zip,
+            database_url=f"sqlite:///{current_db}",
+            data_dir=backup_dirs["data_dir"],
+            covers_dir=backup_dirs["covers_dir"],
+            import_temp_dir=backup_dirs["import_temp_dir"],
+        )
+
+    # Rolled back: original account and version intact, session still valid.
+    remaining = _fresh_user(current_db, 1)
+    assert remaining.email == "current@example.com"
+    assert remaining.credentials_version == 0
+    _assert_session_accepted(current_db, 1, 0, "current@example.com")
+
+
+def test_late_invalidation_failure_rolls_back_and_disposes_engine(
+    tmp_path: Path, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch
+) -> None:
+    """Failure after engine recreation: safety DB restored, engine cleaned up.
+
+    Simulates invalidation raising after `_recreate_engine` installed the
+    restored engine. Rollback must dispose that current engine before
+    copying the safety DB back, restore the original account/version, and
+    leave the pre-restore session valid.
+    """
+    import app.database as db_mod
+    from sqlmodel import create_engine as _create_engine
+
+    current_db = tmp_path / "current.db"
+    restored_src = tmp_path / "restored-source.db"
+    _make_user_db(current_db, [(1, "current@example.com", "current-pass")])
+    _make_user_db(restored_src, [(1, "restored@example.com", "restored-pass")])
+    backup_zip = _backup_zip_bytes(restored_src)
+
+    original_engine = db_mod.engine
+    installed_engines: list[Any] = []
+    dispose_calls: dict[int, int] = {}
+
+    def _fake_recreate_engine() -> None:
+        """Install a fresh tracked engine, like the real _recreate_engine."""
+        new_engine = _create_engine(
+            f"sqlite:///{current_db}", connect_args={"check_same_thread": False}
+        )
+        real_dispose = new_engine.dispose
+
+        def _tracking_dispose(*args: Any, **kwargs: Any) -> None:
+            dispose_calls[id(new_engine)] = dispose_calls.get(id(new_engine), 0) + 1
+            return real_dispose(*args, **kwargs)
+
+        new_engine.dispose = _tracking_dispose  # type: ignore[method-assign]
+        installed_engines.append(new_engine)
+        db_mod.engine = new_engine
+
+    def _boom(database_url: str, high_water_floor: int) -> int:
+        raise RuntimeError("invalidation boom")
+
+    monkeypatch.setattr(br, "_recreate_engine", _fake_recreate_engine)
+    monkeypatch.setattr(br, "_invalidate_restored_user_sessions", _boom)
+
+    # Record the restored engine's dispose count at the moment rollback
+    # starts copying files back: disposal must already have happened by
+    # then, not merely happen at some point during the rollback.
+    rollback_events: list[tuple[str, int]] = []
+    real_rollback = br._rollback_safety_backup
+
+    def _tracking_rollback(safety_dir: str, database_url: str, data_dir: str) -> None:
+        first_engine = installed_engines[0] if installed_engines else None
+        rollback_events.append(
+            ("rollback_start", dispose_calls.get(id(first_engine), 0))
+        )
+        return real_rollback(safety_dir, database_url, data_dir)
+
+    monkeypatch.setattr(br, "_rollback_safety_backup", _tracking_rollback)
+    try:
+        with pytest.raises(RuntimeError, match="Restore failed and was rolled back"):
+            br.restore_backup(
+                backup_zip_bytes=backup_zip,
+                database_url=f"sqlite:///{current_db}",
+                data_dir=backup_dirs["data_dir"],
+                covers_dir=backup_dirs["covers_dir"],
+                import_temp_dir=backup_dirs["import_temp_dir"],
+            )
+
+        # The engine installed for the restored DB was disposed BEFORE the
+        # rollback started copying the safety file back (ordering), and at
+        # some point during the whole failed restore.
+        assert len(installed_engines) >= 1
+        assert dispose_calls.get(id(installed_engines[0]), 0) >= 1
+        assert rollback_events, "rollback was not invoked"
+        assert rollback_events[0][1] >= 1, (
+            "current engine must be disposed before _rollback_safety_backup copies files"
+        )
+
+        # Safety database restored: original account/version, session valid.
+        remaining = _fresh_user(current_db, 1)
+        assert remaining.email == "current@example.com"
+        assert remaining.credentials_version == 0
+        _assert_session_accepted(current_db, 1, 0, "current@example.com")
+    finally:
+        for eng in installed_engines:
+            try:
+                eng.dispose()
+            except Exception:
+                pass
+        db_mod.engine = original_engine
+
+
+def _open_wal_connection(db_path: Path) -> sqlite3.Connection:
+    """Open a live WAL-mode connection and forbid auto-checkpointing.
+
+    Production enables WAL (see app/database.py), so committed state can
+    exist only in the -wal file. Keeping this connection open with
+    autocheckpoint off reproduces that production condition faithfully.
+    """
+    conn = sqlite3.connect(str(db_path), timeout=30)
+    mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+    assert mode == "wal"
+    conn.execute("PRAGMA wal_autocheckpoint = 0")
+    return conn
+
+
+def test_restore_wal_collision_uses_live_high_water(
+    tmp_path: Path, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch
+) -> None:
+    """WAL-committed pre-restore version must floor the restored target.
+
+    Live DB is at credentials_version 1, committed only in WAL (no
+    checkpoint, connection held open). The backup restores version 0.
+    The final restored version must be strictly greater than the live
+    pre-restore version 1, and the stale v1 session must be rejected.
+    Reading the floor from a main-file-only copy would see version 0 and
+    target 1, colliding with the stale cookie.
+    """
+    current_db = tmp_path / "current.db"
+    restored_src = tmp_path / "restored-source.db"
+    _make_user_db(current_db, [(1, "current@example.com", "current-pass", 0)])
+    _make_user_db(restored_src, [(1, "restored@example.com", "restored-pass", 0)])
+    backup_zip = _backup_zip_bytes(restored_src)
+
+    live = _open_wal_connection(current_db)
+    try:
+        live.execute('UPDATE "user" SET credentials_version = 1 WHERE id = 1')
+        live.commit()
+        # Deliberately no checkpoint and no close: version 1 exists only
+        # in the WAL until this connection closes.
+
+        _run_restore(backup_zip, current_db, backup_dirs, monkeypatch)
+
+        restored = _fresh_user(current_db, 1)
+        assert restored.email == "restored@example.com"
+        assert restored.credentials_version > 1
+        assert restored.credentials_version > 0
+        _assert_session_rejected(current_db, 1, 1)
+        _assert_session_accepted(
+            current_db, 1, restored.credentials_version, "restored@example.com"
+        )
+    finally:
+        live.close()
+
+
+def test_failed_restore_preserves_wal_committed_state(
+    tmp_path: Path, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch
+) -> None:
+    """Rolled-back restore must preserve WAL-committed version/session.
+
+    The safety snapshot is taken while version 1 exists only in WAL. When
+    the restore then fails and rolls back, the snapshot copied back must
+    carry version 1 (online backup), so the pre-restore session at
+    version 1 remains valid. A main-file-only copy snapshot would roll
+    back to version 0 and silently invalidate that session.
+    """
+    current_db = tmp_path / "current.db"
+    restored_src = tmp_path / "restored-source.db"
+    _make_user_db(current_db, [(1, "current@example.com", "current-pass", 0)])
+    _make_user_db(restored_src, [(1, "restored@example.com", "restored-pass", 0)])
+    backup_zip = _backup_zip_bytes(restored_src)
+
+    live = _open_wal_connection(current_db)
+    try:
+        live.execute('UPDATE "user" SET credentials_version = 1 WHERE id = 1')
+        live.commit()
+
+        monkeypatch.setattr(br.engine, "dispose", lambda: None)
+        monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+        original_read = zipfile.ZipFile.read
+
+        def _bad_read(self: zipfile.ZipFile, name: str, pwd: bytes | None = None) -> bytes:
+            if name == "database.db":
+                raise zipfile.BadZipFile("corrupt")
+            return original_read(self, name, pwd)
+
+        monkeypatch.setattr(zipfile.ZipFile, "read", _bad_read)
+
+        # Capture what the safety snapshot actually contains at rollback
+        # time, before the live connection is closed (closing it would
+        # checkpoint its WAL and mask a stale main-file-only snapshot).
+        snapshot_versions: list[int] = []
+        real_rollback = br._rollback_safety_backup
+
+        def _capturing_rollback(safety_dir: str, database_url: str, data_dir: str) -> None:
+            snap = sqlite3.connect(os.path.join(safety_dir, "database.db"))
+            try:
+                snapshot_versions.append(
+                    snap.execute(
+                        'SELECT credentials_version FROM "user" WHERE id = 1'
+                    ).fetchone()[0]
+                )
+            finally:
+                snap.close()
+            return real_rollback(safety_dir, database_url, data_dir)
+
+        monkeypatch.setattr(br, "_rollback_safety_backup", _capturing_rollback)
+        with pytest.raises(RuntimeError, match="Restore failed and was rolled back"):
+            br.restore_backup(
+                backup_zip_bytes=backup_zip,
+                database_url=f"sqlite:///{current_db}",
+                data_dir=backup_dirs["data_dir"],
+                covers_dir=backup_dirs["covers_dir"],
+                import_temp_dir=backup_dirs["import_temp_dir"],
+            )
+
+    finally:
+        # Close only after the rolled-back restore has finished: closing
+        # earlier would checkpoint the WAL into the main file and hide the
+        # very state this test is about.
+        live.close()
+
+    # The safety snapshot taken before the failed restore captured the
+    # WAL-only committed version 1.
+    assert snapshot_versions == [1]
+
+    remaining = _fresh_user(current_db, 1)
+    assert remaining.email == "current@example.com"
+    assert remaining.credentials_version == 1
+    _assert_session_accepted(current_db, 1, 1, "current@example.com")
+
+
+def test_restore_blocks_concurrent_password_reset_until_complete(
+    tmp_path: Path, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch
+) -> None:
+    """H2 race: a password reset during restore cannot escape the floor.
+
+    The restore is paused deterministically after the credential lock is
+    held (inside the high-water read wrapper). A real `reset_password`
+    call from another thread must block on the shared lock until the
+    restore finishes, then proceed only against the restored DB's valid
+    semantics (here: its pre-restore token no longer matches, so it is
+    rejected). Without the shared lock the reset would commit version 1
+    during the window and the restored target (also 1) would collide.
+    """
+    import threading
+
+    from fastapi import HTTPException
+    from sqlmodel import Session as SqlSession
+    from sqlmodel import create_engine
+
+    from app.auth import CREDENTIALS_VERSION_LOCK, generate_password_reset_token, verify_password
+    from app.routers.auth import reset_password
+    from app.schemas import ResetPasswordRequest
+
+    current_db = tmp_path / "current.db"
+    restored_src = tmp_path / "restored-source.db"
+    _make_user_db(current_db, [(1, "same@example.com", "current-pass", 0)])
+    _make_user_db(restored_src, [(1, "same@example.com", "restored-pass", 0)])
+    backup_zip = _backup_zip_bytes(restored_src)
+    token = generate_password_reset_token("same@example.com", 0)
+
+    lock_held = threading.Event()
+    release_restore = threading.Event()
+    real_read = br._read_credentials_version_high_water
+
+    def _pausing_read(db_path: str) -> int:
+        value = real_read(db_path)
+        lock_held.set()
+        release_restore.wait(timeout=30)
+        return value
+
+    monkeypatch.setattr(br, "_read_credentials_version_high_water", _pausing_read)
+    monkeypatch.setattr(br.engine, "dispose", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+
+    restore_outcome: dict[str, Any] = {}
+
+    def _do_restore() -> None:
+        try:
+            restore_outcome["value"] = br.restore_backup(
+                backup_zip_bytes=backup_zip,
+                database_url=f"sqlite:///{current_db}",
+                data_dir=backup_dirs["data_dir"],
+                covers_dir=backup_dirs["covers_dir"],
+                import_temp_dir=backup_dirs["import_temp_dir"],
+            )
+        except BaseException as exc:  # noqa: BLE001 - captured for assertion below
+            restore_outcome["error"] = exc
+
+    restore_thread = threading.Thread(target=_do_restore, daemon=True)
+    restore_thread.start()
+    assert lock_held.wait(timeout=10), "restore never reached the paused high-water read"
+    assert CREDENTIALS_VERSION_LOCK.locked()
+
+    # The worker's engine is created now but opens no connection until the
+    # reset's locked lookup runs, mirroring a request arriving mid-restore.
+    worker_engine = create_engine(
+        f"sqlite:///{current_db}", connect_args={"check_same_thread": False}
+    )
+    reset_attempted = threading.Event()
+    reset_done = threading.Event()
+    reset_outcome: dict[str, Any] = {}
+
+    def _do_reset() -> None:
+        reset_attempted.set()
+        try:
+            with SqlSession(worker_engine) as session:
+                reset_password(
+                    body=ResetPasswordRequest(token=token, password="Reset-pass1"),
+                    session=session,
+                )
+            reset_outcome["result"] = "ok"
+        except BaseException as exc:  # noqa: BLE001 - captured for assertion below
+            reset_outcome["error"] = exc
+        finally:
+            reset_done.set()
+            worker_engine.dispose()
+
+    reset_thread = threading.Thread(target=_do_reset, daemon=True)
+    reset_thread.start()
+    try:
+        assert reset_attempted.wait(timeout=10), "reset thread never attempted the reset"
+        # Blocked on the shared credential lock: it cannot commit during
+        # the restore window.
+        assert not reset_done.wait(timeout=1.0), (
+            "password reset completed while restore held the credential lock"
+        )
+        assert CREDENTIALS_VERSION_LOCK.locked()
+    finally:
+        release_restore.set()
+
+    restore_thread.join(timeout=30)
+    reset_thread.join(timeout=30)
+    assert not restore_thread.is_alive(), "restore thread hung (possible deadlock)"
+    assert not reset_thread.is_alive(), "reset thread hung (possible deadlock)"
+    assert "error" not in restore_outcome, restore_outcome.get("error")
+
+    # After the restore, the blocked reset proceeds against the restored
+    # DB: its token was issued at version 0 but the restored account now
+    # sits at the high-water target, so the reset is rejected and the
+    # restored password/version are unchanged by it.
+    assert isinstance(reset_outcome.get("error"), HTTPException)
+    assert reset_outcome["error"].status_code == 400
+
+    restored = _fresh_user(current_db, 1)
+    assert restored.credentials_version > 0
+    assert verify_password("restored-pass", restored.hashed_password)
+    _assert_session_rejected(current_db, 1, 0)
+    _assert_session_accepted(
+        current_db, 1, restored.credentials_version, "same@example.com"
+    )
+
+
+def test_restore_high_water_comes_from_live_db_not_safety_snapshot(
+    tmp_path: Path, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch
+) -> None:
+    """L1: floor must come from the live DB, not the safety snapshot.
+
+    The safety snapshot is deliberately replaced with a stale main-file
+    copy (the old copy2 behavior, version 0) while the live WAL database
+    sits at version 1. With the live read the target exceeds 1 and the
+    stale v1 session is rejected; reading the floor from the safety copy
+    would target 1 and let that session authenticate as the restored user.
+    (Snapshot WAL-consistency itself is covered by
+    test_failed_restore_preserves_wal_committed_state.)
+    """
+    current_db = tmp_path / "current.db"
+    restored_src = tmp_path / "restored-source.db"
+    _make_user_db(current_db, [(1, "current@example.com", "current-pass", 0)])
+    _make_user_db(restored_src, [(1, "restored@example.com", "restored-pass", 0)])
+    backup_zip = _backup_zip_bytes(restored_src)
+
+    real_save = br._save_safety_backup
+
+    def _stale_snapshot_save(database_url: str, data_dir: str) -> str:
+        import shutil
+
+        safety = real_save(database_url, data_dir)
+        shutil.copy2(
+            br._extract_db_path(database_url),
+            os.path.join(safety, "database.db"),
+        )
+        return safety
+
+    monkeypatch.setattr(br, "_save_safety_backup", _stale_snapshot_save)
+
+    live = _open_wal_connection(current_db)
+    try:
+        live.execute('UPDATE "user" SET credentials_version = 1 WHERE id = 1')
+        live.commit()
+
+        _run_restore(backup_zip, current_db, backup_dirs, monkeypatch)
+
+        restored = _fresh_user(current_db, 1)
+        assert restored.email == "restored@example.com"
+        assert restored.credentials_version > 1
+        _assert_session_rejected(current_db, 1, 1)
+        _assert_session_accepted(
+            current_db, 1, restored.credentials_version, "restored@example.com"
+        )
+    finally:
+        live.close()

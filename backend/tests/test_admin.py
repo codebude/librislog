@@ -386,3 +386,159 @@ def test_admin_restore_concurrent_lock(client: TestClient, monkeypatch: MonkeyPa
     )
     assert resp.status_code == 409
     assert "already in progress" in resp.json()["detail"]
+
+
+def _login_browser_admin(
+    client: TestClient, email: str = "test@example.com", password: str = "test-password"
+) -> str:
+    """Log in over a browser session; return its CSRF token."""
+    client.headers.pop("X-API-Key", None)
+    login_resp = client.post(
+        "/api/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert login_resp.status_code == 200
+    csrf_resp = client.get("/api/auth/csrf")
+    assert csrf_resp.status_code == 200
+    return csrf_resp.json()["csrf_token"]
+
+
+def test_admin_restore_success_clears_browser_session(
+    client: TestClient, monkeypatch: MonkeyPatch
+) -> None:
+    """After a successful restore, the restoring browser must log in again."""
+    import app.routers.admin as admin_module
+
+    csrf_token = _login_browser_admin(client)
+    assert client.get("/api/auth/me").status_code == 200
+
+    monkeypatch.setattr(admin_module, "validate_backup_zip", lambda contents: {"valid": True})
+    monkeypatch.setattr(
+        admin_module,
+        "restore_backup",
+        lambda **kwargs: {"restored_books": 1, "restored_covers": 0, "restored_avatars": 0},
+    )
+
+    resp = client.post(
+        "/api/admin/restore",
+        files={"file": ("backup.zip", b"x", "application/zip")},
+        headers={"X-CSRF-Token": csrf_token},
+    )
+    assert resp.status_code == 200
+
+    # The session cookie was cleared by the restore response, so the next
+    # request is unauthenticated and interactive login is required. (The
+    # persistent credentials_version bump in the restored DB additionally
+    # invalidates every other pre-restore session; see test_backup_restore.)
+    assert client.get("/api/auth/me").status_code == 401
+
+
+def test_admin_restore_failure_keeps_browser_session(
+    client: TestClient, monkeypatch: MonkeyPatch
+) -> None:
+    """A failed restore must not invalidate the current browser session."""
+    import app.routers.admin as admin_module
+
+    csrf_token = _login_browser_admin(client)
+    assert client.get("/api/auth/me").status_code == 200
+
+    def fake_restore(**kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(admin_module, "validate_backup_zip", lambda contents: {"valid": True})
+    monkeypatch.setattr(admin_module, "restore_backup", fake_restore)
+
+    resp = client.post(
+        "/api/admin/restore",
+        files={"file": ("backup.zip", b"x", "application/zip")},
+        headers={"X-CSRF-Token": csrf_token},
+    )
+    assert resp.status_code == 500
+    assert client.get("/api/auth/me").status_code == 200
+
+
+def test_admin_restore_then_login_with_restored_credentials(
+    admin_client_with_file_db: tuple[TestClient, str], tmp_path: Path
+) -> None:
+    """Real restore flow: browser is signed out, restored account can log in.
+
+    Exercises the persistent credentials_version invalidation plus the
+    actual POST /api/auth/login endpoint against the restored database
+    (not a manually constructed session).
+    """
+    client, db_path = admin_client_with_file_db
+
+    # Build a backup whose admin account differs from the fixture's current
+    # admin but shares numeric user id 1 (and version 0).
+    restored_db = tmp_path / "restored-source.db"
+    restored_engine = create_engine(
+        f"sqlite:///{restored_db}", connect_args={"check_same_thread": False}
+    )
+    SQLModel.metadata.create_all(restored_engine)
+    with Session(restored_engine) as session:
+        restored_admin = User(
+            id=1,
+            firstname="Restored",
+            lastname="Admin",
+            email="restored-admin@example.com",
+            role=UserRole.admin,
+            hashed_password=get_password_hash("restored-pass"),
+            credentials_version=0,
+        )
+        session.add(restored_admin)
+        session.add(UserSettings(user_id=1, language="en"))
+        session.add(Book(user_id=1, title="Restored Book", reading_status="want_to_read"))
+        session.commit()
+    restored_engine.dispose()
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.write(str(restored_db), "database.db")
+        zf.writestr("metadata.json", json.dumps({"app_version": "1.0.0"}))
+        zf.writestr("data/", "")
+
+    # Sign in as the current admin over a real browser session and restore.
+    csrf_token = _login_browser_admin(
+        client, email="admin@example.com", password="admin-pass"
+    )
+    assert client.get("/api/auth/me").status_code == 200
+    restore_resp = client.post(
+        "/api/admin/restore",
+        files={"file": ("backup.zip", buf.getvalue(), "application/zip")},
+        headers={"X-CSRF-Token": csrf_token},
+    )
+    assert restore_resp.status_code == 200
+    assert restore_resp.json()["restored_books"] == 1
+
+    # The fixture's session override still points at the pre-restore pooled
+    # engine. Production swaps app.database.engine in _recreate_engine, so
+    # rebind the override to a fresh engine on the restored file to mirror
+    # the post-restore application state.
+    fresh_engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"check_same_thread": False}
+    )
+
+    def override_get_session() -> Generator[Session, None, None]:
+        with Session(fresh_engine) as fresh_session:
+            yield fresh_session
+
+    app.dependency_overrides[get_session] = override_get_session
+    try:
+        # The restoring browser is signed out (cookie cleared and the
+        # restored credentials_version no longer matches any old session).
+        assert client.get("/api/auth/me").status_code == 401
+
+        # Explicit login with the restored credentials works through the
+        # real endpoint and authenticates as the restored account.
+        login_resp = client.post(
+            "/api/auth/login",
+            json={"email": "restored-admin@example.com", "password": "restored-pass"},
+        )
+        assert login_resp.status_code == 200
+        assert login_resp.json()["user"]["email"] == "restored-admin@example.com"
+
+        me_resp = client.get("/api/auth/me")
+        assert me_resp.status_code == 200
+        assert me_resp.json()["email"] == "restored-admin@example.com"
+    finally:
+        fresh_engine.dispose()
