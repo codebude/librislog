@@ -247,7 +247,7 @@
 	}
 
 	async function saveProgress() {
-		if (!book || !book.page_count || currentPage === latestDbPage) return;
+		if (!book || !book.page_count || !Number.isInteger(currentPage) || currentPage === latestDbPage) return;
 		try {
 			const entry = await api.books.progress.create(book.id, currentPage);
 			latestDbPage = currentPage;
@@ -262,8 +262,21 @@
 		}
 	}
 
-	function handlePageBlur() {
+	function handlePageBlur(event: Event) {
+		// The numeric text is transient while typing (see handlePageInput):
+		// restore the last committed value in the DOM, then save only if a
+		// valid committed change is pending.
+		(event.currentTarget as HTMLInputElement).value = String(currentPage);
 		void saveProgress();
+	}
+
+	// Select the whole current-page value whenever the input receives
+	// focus or is clicked, so typing immediately replaces it instead of
+	// appending to the existing number. Pointer-up is included because a
+	// click first collapses the selection to the caret position, and the
+	// click handler then re-selects after that placement.
+	function selectAllPageInput(event: Event) {
+		(event.currentTarget as HTMLInputElement).select();
 	}
 
 	function handlePageInput(event: Event) {
@@ -703,12 +716,16 @@
 					<div class="flex items-center justify-between mt-2">
 						<div class="flex items-center gap-2">
 							<input
-								type="number"
+								type="text"
+								inputmode="numeric"
+								pattern="[0-9]*"
 								name="current-page"
 								class="input input-bordered input-sm w-20 text-center"
-								bind:value={currentPage}
-								min="0"
-								max={book.page_count}
+								value={currentPage}
+								aria-label={$_('book.currentPage')}
+								onfocus={selectAllPageInput}
+								onpointerup={selectAllPageInput}
+								onclick={selectAllPageInput}
 								oninput={handlePageInput}
 								onblur={handlePageBlur}
 							/>

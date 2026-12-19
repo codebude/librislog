@@ -271,6 +271,60 @@ describe('BookDetailDialog', () => {
 		expect(screen.queryByText('Test Book')).not.toBeInTheDocument();
 	});
 
+	it('selects the whole current-page value on focus and click', async () => {
+		mockProgressList.mockResolvedValue([
+			{ id: 1, book_id: 1, page: 150, created_at: '2024-03-01T00:00:00Z', updated_at: '2024-03-01T00:00:00Z' }
+		]);
+		render(BookDetailDialog, { props: { book: mockBook, open: true } });
+		await waitFor(() => expect(mockProgressList).toHaveBeenCalled());
+
+		const input = document.querySelector('input[name="current-page"]') as HTMLInputElement;
+		await waitFor(() => {
+			expect(input.value).toBe('150');
+		});
+
+		await fireEvent.focus(input);
+		expect(input.selectionStart).toBe(0);
+		expect(input.selectionEnd).toBe(3);
+
+		// A click first collapses the selection to a caret; the click handler
+		// re-selects the whole contents so typing replaces the value.
+		input.setSelectionRange(2, 2);
+		await fireEvent.click(input);
+		expect(input.selectionStart).toBe(0);
+		expect(input.selectionEnd).toBe(3);
+	});
+
+	it('does not commit empty or alphabetic current-page input and restores it on blur', async () => {
+		mockProgressList.mockResolvedValue([
+			{ id: 1, book_id: 1, page: 150, created_at: '2024-03-01T00:00:00Z', updated_at: '2024-03-01T00:00:00Z' }
+		]);
+		render(BookDetailDialog, { props: { book: mockBook, open: true } });
+		await waitFor(() => expect(mockProgressList).toHaveBeenCalled());
+
+		const input = document.querySelector('input[name="current-page"]') as HTMLInputElement;
+		const slider = document.querySelector('input[name="progress-range"]') as HTMLInputElement;
+		await waitFor(() => {
+			expect(input.value).toBe('150');
+		});
+
+		// Alphabetic text stays transient in the DOM only: the committed
+		// value and the slider are unchanged, and blur restores the display
+		// without creating a progress entry.
+		await fireEvent.input(input, { target: { value: 'abc' } });
+		expect(slider.value).toBe('150');
+		await fireEvent.blur(input);
+		expect(input.value).toBe('150');
+		expect(mockProgressCreate).not.toHaveBeenCalled();
+
+		// Empty behaves the same way.
+		await fireEvent.input(input, { target: { value: '' } });
+		expect(slider.value).toBe('150');
+		await fireEvent.blur(input);
+		expect(input.value).toBe('150');
+		expect(mockProgressCreate).not.toHaveBeenCalled();
+	});
+
 	it('clamps current page input while typing', async () => {
 		mockProgressList.mockResolvedValue([]);
 		render(BookDetailDialog, { props: { book: mockBook, open: true } });

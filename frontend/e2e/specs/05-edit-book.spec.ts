@@ -125,4 +125,42 @@ test.describe('Edit Book', () => {
 		// Authors are returned sorted alphabetically: Brian Herbert, Frank Herbert.
 		await expect(page.getByText(/Brian Herbert; Frank Herbert/i)).toBeVisible({ timeout: 5000 });
 	});
+
+	test('5.5 current-page input selects its contents on click and focus', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await page.waitForTimeout(1000);
+		await library.switchTab('currently reading');
+		await page.waitForTimeout(500);
+
+		const cards = library.getBookCards();
+		await expect(cards.first()).toBeVisible({ timeout: 5000 });
+		await cards.first().click();
+		await page.waitForSelector('[role="dialog"]', { timeout: 5000 });
+
+		const input = page.locator('input[name="current-page"]');
+		await expect(input).toBeVisible({ timeout: 5000 });
+		await input.fill('42');
+		await input.press('Tab');
+		await page.waitForTimeout(500);
+
+		const selectionOf = () =>
+			page.evaluate(() => {
+				const el = document.querySelector('input[name="current-page"]') as HTMLInputElement;
+				return { start: el.selectionStart, end: el.selectionEnd, value: el.value };
+			});
+
+		// Click (mouse down/up places a caret first) re-selects everything.
+		await input.click();
+		expect(await selectionOf()).toEqual({ start: 0, end: 2, value: '42' });
+
+		// Typing immediately replaces the selected contents.
+		await page.keyboard.type('7');
+		expect(await selectionOf()).toMatchObject({ value: '7' });
+
+		// Keyboard focus (Tab back into the field) also selects everything.
+		await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+		await input.focus();
+		expect(await selectionOf()).toEqual({ start: 0, end: 1, value: '7' });
+	});
 });
