@@ -16,7 +16,7 @@ LibrisLog v1.13.0 adds the four Catppuccin color flavors (Latte, Frappé, Macchi
 
 | Version | Date | Type |
 |---|---|---|
-| [Unreleased](#unreleased-not-owned-anymore-possession-rating-and-accessibility-fixes-restore-sign-out) | Unreleased | In development |
+| [Unreleased](#unreleased-not-owned-anymore-possession-rating-and-accessibility-fixes-restore-sign-out-quick-mark-as-read) | Unreleased | In development |
 | [v1.13.0](#v1-13-0-catppuccin-themes-picker-and-collapsible-sidebar) | 2026-11-05 | Feature release |
 | [v1.12.1](#v1-12-1-dst-chart-timezone-fixes) | 2026-11-03 | Maintenance |
 | [v1.12.0](#v1-12-0-mass-tag-editor-profile-pictures-authentication-methods) | 2026-11-02 | Feature release |
@@ -41,14 +41,15 @@ LibrisLog v1.13.0 adds the four Catppuccin color flavors (Latte, Frappé, Macchi
 
 ---
 
-## Unreleased: Not Owned Anymore Possession, Rating and Accessibility Fixes, Restore Sign-Out
+## Unreleased: Not Owned Anymore Possession, Rating and Accessibility Fixes, Restore Sign-Out, Quick Mark-as-Read
 
 <Badge type="warning" text="In development" />
 
-**Summary:** Adds a "Not owned anymore" possession state for books you read and later sold, gifted, or donated, shows the library possession filter on every tab, invalidates all browser sessions after a backup restore so nobody stays signed in as a restored account, corrects book ratings on plain HTTP installations, where only one book at a time showed its filled stars, and fixes the ARIA wiring of the tag and suggestion comboboxes so each field references its own suggestion list.
+**Summary:** Adds a "Not owned anymore" possession state for books you read and later sold, gifted, or donated, shows the library possession filter on every tab, adds a quick Mark as read action to library book cards, invalidates all browser sessions after a backup restore so nobody stays signed in as a restored account, corrects book ratings on plain HTTP installations, where only one book at a time showed its filled stars, and fixes the ARIA wiring of the tag and suggestion comboboxes so each field references its own suggestion list.
 
 **New features**
 - 📦 **"Not owned anymore" possession state.** Books can now be marked as formerly owned but sold, gifted, donated, or otherwise no longer in your possession, with the new state available in every possession selector (manual entry, candidate import, edit drawer, library and tag editor filters), in `possession:not_owned_anymore` searches including localized labels, in the ownership statistics (including public profiles), and in CSV and Excel import plus CSV and JSON export. The possession filter in the library is now available on all tabs, not only Want to Read, so read books can be filtered by possession too. Existing books keep their current possession, and the default for new books stays "Owned". Details such as a disposal date or reason can be kept in the book notes. Fixes #136.
+- ✅ **Quick "Mark as read" on library book cards.** Books that are Want to Read or Currently Reading now have a small overflow menu on their card in the library. Choosing "Mark as read" marks the book as read and, when its page count is known and progress is incomplete, logs the final page as progress, all without opening the book first. Books without a page count are marked as read with their progress left unchanged, and a conflicting finish date opens the book's detail view instead of being changed (or, when another book is already open, leaves it untouched and shows a persistent message with a Details action). Already-read and did-not-finish books do not offer the action. The current-page field in the detail view now selects its contents on click or focus, so typing replaces the number directly. Fixes #142.
 
 **Bug fixes**
 - 🔒 **Backup restores now invalidate all browser sessions.** Previously, a browser session opened before a restore could silently stay signed in as a different restored account when the numeric user ID and credentials version happened to match. A successful restore now invalidates every existing browser session, including the admin who performed it, so password and OIDC users must authenticate again. API keys are unaffected, and trusted proxy authentication remains active and may automatically recreate a browser session for the forwarded identity on the next request. A failed restore that rolls back does not affect existing sessions.

@@ -15,6 +15,8 @@ Books are categorized into four statuses:
 
 Each status has its own tab in the library view, making it easy to browse your collection by reading state. A fifth **All Books** tab shows every book regardless of status; like the other tabs it supports search and sorting (smart sort is disabled there, since it's based on per-status defaults).
 
+Books that are **Want to Read** or **Currently Reading** also have a small overflow menu (⋮) on their card in the library. Choosing **Mark as read** there sets the reading status to Read and, when the page count is known and progress is incomplete, logs the final page as progress in one step. Books without a page count are simply marked as read and their progress is left unchanged. If the book already has a finish date that conflicts, nothing is changed by the quick action: when no other book is open, its detail view opens so you can resolve it there, and when another book's detail or edit view is already open, that view stays untouched and a persistent message offers a Details action to switch to the conflicted book. Books that are already Read or Did Not Finish do not offer the action.
+
 ## Possession
 
 Possession is separate from reading status. Choose whether a book is owned, borrowed, available digitally, still needs to be acquired, or not owned anymore (for example, you read it and later sold, gifted, or donated it). In the Want to Read view, books that still need to be acquired show a shopping-cart indicator. Use the possession filter, available on every tab, to narrow the list without changing its newest-first order.
