@@ -236,7 +236,179 @@ test.describe('Library Browsing', () => {
 
 		const afterEdit = await page.request.get('/api/books?q=1984');
 		expect((await afterEdit.json()).books[0].acquisition_status).toBe('owned');
-		await expect(page.getByText('1984')).not.toBeVisible();
+		await expect(page.locator('button.card').filter({ hasText: '1984' })).toHaveCount(0);
+	});
+
+	test('3.10 quick mark as read from the card overflow menu (mouse and keyboard)', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await page.waitForTimeout(1000);
+
+		// Seeded Want to Read books expose the overflow menu; activating the
+		// item marks the book read without opening the detail dialog.
+		const duneTrigger = page.getByLabel('Actions for Dune');
+		await expect(duneTrigger).toBeVisible();
+		await expect(duneTrigger).toHaveAttribute('aria-haspopup', 'menu');
+		await duneTrigger.click();
+		const markItem = page.getByRole('menuitem', { name: 'Mark as read' });
+		await expect(markItem).toBeVisible();
+		await expect(page.locator('[role="dialog"]')).toHaveCount(0);
+
+		// Menu geometry: balanced vertical padding around the entry and the
+		// icon/text centered within it (measured in the real browser).
+		const geom = await page.evaluate(() => {
+			const menu = document.querySelector('[role="menu"]') as HTMLElement;
+			const item = menu.querySelector('[role="menuitem"]') as HTMLElement;
+			const m = menu.getBoundingClientRect();
+			const i = item.getBoundingClientRect();
+			const icon = item.querySelector('svg')!.getBoundingClientRect();
+			const textNode = [...item.childNodes].find((n) => n.nodeType === Node.TEXT_NODE);
+			const range = document.createRange();
+			range.selectNodeContents(textNode!);
+			const text = range.getBoundingClientRect();
+			return {
+				gapTop: i.top - m.top,
+				gapBottom: m.bottom - i.bottom,
+				itemCenterY: (i.top + i.bottom) / 2,
+				iconCenterY: (icon.top + icon.bottom) / 2,
+				textCenterY: (text.top + text.bottom) / 2,
+				menuRect: { x: m.x, y: m.y, width: m.width, height: m.height }
+			};
+		});
+		console.log('MENU_GEOMETRY', JSON.stringify(geom));
+		expect(Math.abs(geom.gapTop - geom.gapBottom)).toBeLessThanOrEqual(2);
+		expect(Math.abs(geom.iconCenterY - geom.itemCenterY)).toBeLessThanOrEqual(2);
+		expect(Math.abs(geom.textCenterY - geom.itemCenterY)).toBeLessThanOrEqual(2);
+		await page.screenshot({
+			path: 'test-results/quick-read-menu.png',
+			clip: {
+				x: Math.max(0, geom.menuRect.x - 16),
+				y: Math.max(0, geom.menuRect.y - 16),
+				width: geom.menuRect.width + 32,
+				height: geom.menuRect.height + 32
+			}
+		});
+		await markItem.click();
+
+		await expect(page.getByText(/Marked "Dune" as read/)).toBeVisible({ timeout: 5000 });
+		await expect(page.locator('button.card').filter({ hasText: 'Dune' })).toHaveCount(0);
+
+		// Backend state: transitioned to read and logged at 100%.
+		const searchResp = await page.request.get('/api/books?q=Dune');
+		const dune = (await searchResp.json()).books[0];
+		expect(dune.reading_status).toBe('read');
+		const progressResp = await page.request.get(`/api/books/${dune.id}/progress`);
+		const entries = await progressResp.json();
+		expect(entries[0].page).toBe(dune.page_count);
+
+		// Persistence: after reload the book is still gone from Want to Read
+		// and present on the Read tab.
+		await page.reload();
+		await page.waitForTimeout(1000);
+		await expect(page.locator('button.card').filter({ hasText: 'Dune' })).toHaveCount(0);
+		await library.switchTab('read');
+		await page.waitForTimeout(500);
+		await expect(page.locator('button.card').filter({ hasText: 'Dune' })).toBeVisible();
+
+		// Keyboard flow on another Want to Read book: focus trigger, Enter
+		// opens and focuses the item, Escape closes and refocuses trigger.
+		await library.switchTab('want to read');
+		await page.waitForTimeout(500);
+		const neuroTrigger = page.getByLabel('Actions for Neuromancer');
+		await neuroTrigger.focus();
+		await page.keyboard.press('Enter');
+		const neuroItem = page.getByRole('menuitem', { name: 'Mark as read' });
+		await expect(neuroItem).toBeVisible();
+		await expect(neuroItem).toBeFocused();
+		await page.keyboard.press('Escape');
+		await expect(neuroItem).toBeHidden();
+		await expect(neuroTrigger).toBeFocused();
+
+		// Batch-processing focus flow: marking Neuromancer read via keyboard
+		// removes its card from this tab, and focus deterministically lands
+		// on the next eligible card's overflow trigger (The Great Gatsby is
+		// the next Want to Read book in DOM order; Dune is already read).
+		await page.keyboard.press('Enter');
+		await expect(neuroItem).toBeVisible();
+		await expect(neuroItem).toBeFocused();
+		await page.keyboard.press('Enter');
+		await expect.poll(
+			async () =>
+				page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? null)
+		).toBe('Actions for The Great Gatsby');
+		const neuroResp = await page.request.get('/api/books?q=Neuromancer');
+		expect((await neuroResp.json()).books[0].reading_status).toBe('read');
+
+		// Bottom-row flip: with the next eligible trigger scrolled to the
+		// viewport bottom, its menu must open upward within the viewport.
+		const gatsbyTrigger = page.getByLabel('Actions for The Great Gatsby');
+		// Shrink the viewport so the trigger's natural position (y=240) is
+		// near the bottom edge: a downward menu would overflow, so it must
+		// flip upward. In-page click avoids Playwright re-scrolling the
+		// trigger to center before dispatching.
+		await page.setViewportSize({ width: 1280, height: 300 });
+		await page.waitForTimeout(300);
+		await gatsbyTrigger.evaluate((el) => (el as HTMLElement).click());
+		await expect(page.getByRole('menuitem', { name: 'Mark as read' })).toBeVisible();
+		const flipGeom = await page.evaluate(() => {
+			const trigger = document.querySelector(
+				'[aria-label="Actions for The Great Gatsby"]'
+			) as HTMLElement;
+			const menu = document.querySelector('[role="menu"]') as HTMLElement;
+			const t = trigger.getBoundingClientRect();
+			const m = menu.getBoundingClientRect();
+			return { triggerTop: t.top, menuTop: m.top, menuBottom: m.bottom, vh: window.innerHeight };
+		});
+		console.log('MENU_FLIP_GEOMETRY', JSON.stringify(flipGeom));
+		expect(flipGeom.menuBottom).toBeLessThanOrEqual(flipGeom.triggerTop + 1);
+		expect(flipGeom.menuTop).toBeGreaterThanOrEqual(0);
+		await page.keyboard.press('Escape');
+		await page.setViewportSize({ width: 1280, height: 800 });
+
+		// Dashboard cards are unchanged: no overflow menu there.
+		await page.goto('/dashboard');
+		await page.waitForTimeout(1000);
+		await expect(page.getByLabel(/Actions for/)).toHaveCount(0);
+	});
+
+	test('3.11 quick mark as read works in a touch mobile context', async ({ page, browser }) => {
+		const context = await browser.newContext({
+			hasTouch: true,
+			isMobile: true,
+			viewport: { width: 390, height: 844 }
+		});
+		const mobilePage = await context.newPage();
+		try {
+			await loginViaUi(mobilePage, SEED_USER.email, SEED_USER.password);
+			await mobilePage.goto('/library');
+			await mobilePage.waitForTimeout(1000);
+
+			const trigger = mobilePage.getByLabel('Actions for Dune');
+			await expect(trigger).toBeVisible();
+			const box = await trigger.boundingBox();
+			expect(box?.width ?? 0).toBeGreaterThanOrEqual(40);
+
+			await trigger.tap();
+			const item = mobilePage.getByRole('menuitem', { name: 'Mark as read' });
+			await expect(item).toBeVisible();
+			const edgeGeom = await mobilePage.evaluate(() => {
+				const menu = document.querySelector('[role="menu"]') as HTMLElement;
+				const m = menu.getBoundingClientRect();
+				return { left: m.left, right: m.right, innerWidth: window.innerWidth };
+			});
+			console.log('MENU_EDGE_GEOMETRY', JSON.stringify(edgeGeom));
+			expect(edgeGeom.right).toBeLessThanOrEqual(edgeGeom.innerWidth + 1);
+			expect(edgeGeom.left).toBeGreaterThanOrEqual(0);
+			await item.tap();
+
+			await expect(mobilePage.locator('button.card').filter({ hasText: 'Dune' })).toHaveCount(0, { timeout: 10000 });
+			const searchResp = await mobilePage.request.get('/api/books?q=Dune');
+			expect((await searchResp.json()).books[0].reading_status).toBe('read');
+		} finally {
+			await context.close();
+		}
+		// Keep the main page fixture referenced for the shared auth setup.
+		expect(page).toBeTruthy();
 	});
 
 	test('3.9 tag editor possession filter offers and applies not owned anymore', async ({ page }) => {

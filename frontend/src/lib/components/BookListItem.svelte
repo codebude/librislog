@@ -2,17 +2,22 @@
 	import type { Book } from '#lib/types.js';
 	import { _ } from '#lib/i18n/index.js';
 	import StarRating from './StarRating.svelte';
+	import BookCardMenu from './BookCardMenu.svelte';
 	import { ShoppingCart } from '@lucide/svelte';
 	import { formatAuthors } from '#lib/utils/authors.js';
 
 	let {
 		book,
 		onClick,
-		currentPage = 0
+		currentPage = 0,
+		onMarkRead,
+		markReadPending = false
 	}: {
 		book: Book;
 		onClick: (book: Book) => void;
 		currentPage?: number;
+		onMarkRead?: (book: Book) => void;
+		markReadPending?: boolean;
 	} = $props();
 
 	const STATUS_LABEL_KEYS: Record<string, string> = {
@@ -34,10 +39,14 @@
 	);
 </script>
 
-<button
-	class="flex items-center gap-3 p-3 bg-base-100 rounded-xl shadow-sm hover:shadow-md transition-shadow duration-300 cursor-pointer w-full text-left"
-	onclick={() => onClick(book)}
+<div
+	class="relative flex items-center gap-3 p-3 bg-base-100 rounded-xl shadow-sm hover:shadow-md transition-shadow duration-300 w-full"
 >
+	<button
+		type="button"
+		class="flex flex-1 min-w-0 items-center gap-3 cursor-pointer text-left"
+		onclick={() => onClick(book)}
+	>
 	<div class="w-10 h-14 shrink-0 bg-base-200 rounded-lg overflow-hidden">
 		{#if book.cover_url}
 			<img src={book.cover_url} alt={$_('book.coverOf', { values: { title: book.title } })} class="w-full h-full object-cover" />
@@ -85,4 +94,10 @@
 			</div>
 		</div>
 	{/if}
-</button>
+	</button>
+	{#if onMarkRead && (book.reading_status === 'want_to_read' || book.reading_status === 'currently_reading')}
+		<div class="shrink-0 self-start">
+			<BookCardMenu {book} pending={markReadPending} {onMarkRead} align="end" />
+		</div>
+	{/if}
+</div>
