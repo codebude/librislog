@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import re
 import secrets
+import threading
 
 import bcrypt
 from cryptography.fernet import Fernet
@@ -31,6 +32,22 @@ if not hasattr(bcrypt, "__about__"):
 
 bcrypt_context: CryptContext = CryptContext(schemes=["bcrypt"], deprecated="auto")
 fallback_context: CryptContext = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
+
+# Serializes every credentials_version change: password reset (the only
+# writer during normal operation) and backup-restore session invalidation.
+# A restore holds this lock from before its safety snapshot/high-water read
+# until DB replacement and invalidation (or rollback) complete, so a reset
+# cannot commit a version that escapes the restore's high-water floor and
+# later collide with the restored target version.
+#
+# Lock ordering: restore acquires the backup operation lock
+# (backup_restore._acquire_operation_lock) first and this lock second;
+# password reset only ever acquires this lock. No path acquires them in the
+# opposite order, so the ordering cannot cycle. Both callers are sync
+# endpoints/services running in threadpool threads, so a plain
+# threading.Lock matches the existing sync execution model and never blocks
+# the event loop.
+CREDENTIALS_VERSION_LOCK = threading.Lock()
 
 PASSWORD_COMPLEXITY_ERROR: str = (
     "Password must be at least 8 characters long and include uppercase, lowercase, number, and special character"

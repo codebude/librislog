@@ -49,6 +49,7 @@ def test_statistics_empty_library(client: Any) -> None:
         "borrowed": 0,
         "digital_access": 0,
         "to_acquire": 0,
+        "not_owned_anymore": 0,
     }
     assert data["page_buckets"] == {"pages_to_read": 0, "pages_read": 0, "pages_wasted": 0}
     assert data["pages_read_per_month"] == []
@@ -135,6 +136,7 @@ def test_statistics_acquisition_status_distribution(client: Any) -> None:
     _create_book(client, title="Borrowed 1", acquisition_status="borrowed")
     _create_book(client, title="Digital 1", acquisition_status="digital_access")
     _create_book(client, title="To Acquire 1", acquisition_status="to_acquire")
+    _create_book(client, title="Sold 1", reading_status="read", acquisition_status="not_owned_anymore")
 
     resp = client.get("/api/statistics")
     assert resp.status_code == 200
@@ -144,6 +146,7 @@ def test_statistics_acquisition_status_distribution(client: Any) -> None:
         "borrowed": 1,
         "digital_access": 1,
         "to_acquire": 1,
+        "not_owned_anymore": 1,
     }
 
 
@@ -160,6 +163,7 @@ def test_statistics_acquisition_status_defaults_to_owned(client: Any) -> None:
         "borrowed": 1,
         "digital_access": 0,
         "to_acquire": 0,
+        "not_owned_anymore": 0,
     }
 
 

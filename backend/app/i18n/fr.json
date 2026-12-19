@@ -20,7 +20,8 @@
     "owned": "Possédé",
     "borrowed": "Emprunté",
     "digital_access": "Accès numérique",
-    "to_acquire": "À acquérir"
+    "to_acquire": "À acquérir",
+    "not_owned_anymore": "Plus en ma possession"
   },
   "email": {
     "passwordResetSubject": "Réinitialisation du mot de passe – LibrisLog",

@@ -32,11 +32,12 @@ A stacked bar showing how your library is divided among the four reading statuse
 
 ### Acquisition Status Distribution
 
-A stacked bar showing how your library is divided among the four acquisition (ownership) statuses:
+A stacked bar showing how your library is divided among the five acquisition (ownership) statuses:
 - Owned
 - Borrowed
 - Digital Access
 - Needs to be acquired
+- Not owned anymore
 
 ### Page Buckets
 

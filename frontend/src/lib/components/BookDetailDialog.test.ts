@@ -75,6 +75,15 @@ describe('BookDetailDialog', () => {
 		setTimezone('UTC');
 	});
 
+	it('shows the not owned anymore label for a formerly owned book', async () => {
+		render(BookDetailDialog, {
+			props: { book: { ...mockBook, reading_status: 'read', acquisition_status: 'not_owned_anymore' }, open: true }
+		});
+		await waitFor(() => {
+			expect(screen.getByText('Not owned anymore')).toBeInTheDocument();
+		});
+	});
+
 	it('does not render when closed', () => {
 		render(BookDetailDialog, { props: { book: mockBook, open: false } });
 		expect(screen.queryByText('Test Book')).not.toBeInTheDocument();

@@ -4,6 +4,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from sqlmodel import Session, select
 
 from app.auth import (
+    CREDENTIALS_VERSION_LOCK,
     clear_browser_session,
     ensure_password_complexity,
     generate_password_reset_token,
@@ -156,16 +157,23 @@ def reset_password(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid or expired reset token",
         )
-    user = session.exec(select(User).where(User.email == payload["email"])).first()
-    if not user or user.credentials_version != payload["credentials_version"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired reset token",
-        )
     ensure_password_complexity(body.password)
-    user.hashed_password = get_password_hash(body.password)
-    user.credentials_version += 1
-    user.updated_at = utcnow()
-    session.add(user)
-    session.commit()
+    new_password_hash = get_password_hash(body.password)
+    # Hold the shared credentials-version lock across the version check,
+    # increment, and commit so a concurrent backup restore cannot read its
+    # high-water floor before this increment and then land on exactly the
+    # version this reset produces (see app.auth.CREDENTIALS_VERSION_LOCK).
+    # The slow hash above deliberately stays outside the lock.
+    with CREDENTIALS_VERSION_LOCK:
+        user = session.exec(select(User).where(User.email == payload["email"])).first()
+        if not user or user.credentials_version != payload["credentials_version"]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or expired reset token",
+            )
+        user.hashed_password = new_password_hash
+        user.credentials_version += 1
+        user.updated_at = utcnow()
+        session.add(user)
+        session.commit()
     return {"message": "Password has been reset successfully"}

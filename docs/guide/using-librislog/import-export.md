@@ -100,7 +100,7 @@ When importing CSV, map source columns to LibrisLog fields:
 - Target field shows available LibrisLog properties
 - Optional transform expressions (Python) for data conversion
 
-`acquisition_status` is required for imports. Map it to one of `owned`, `borrowed`, `digital_access`, or `to_acquire`; use a transform when the source file uses different names.
+`acquisition_status` is required for imports. Map it to one of `owned`, `borrowed`, `digital_access`, `to_acquire`, or `not_owned_anymore`; use a transform when the source file uses different names.
 
 The optional `medium` field can be mapped to `Print`, `eBook`, `Audiobook`, `Comic / Graphic Novel`, or `Magazine / Newspaper`. Existing exports include this field and preserve an unset medium as empty/null.
 

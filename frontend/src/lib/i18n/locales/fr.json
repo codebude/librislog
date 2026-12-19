@@ -374,7 +374,8 @@
     "owned": "Possédé",
     "borrowed": "Emprunté",
     "digital_access": "Accès numérique",
-    "to_acquire": "À acquérir"
+    "to_acquire": "À acquérir",
+    "not_owned_anymore": "Plus en ma possession"
   },
   "medium": {
     "print": "Imprimé",
@@ -394,7 +395,7 @@
       "multiWord": "Place les valeurs multi-mots entre guillemets doubles, p. ex. author:\"Marlen Haushofer\".",
       "combine": "Tu peux combiner plusieurs préfixes ; les résultats doivent correspondre à tous.",
       "negate": "Préfixe tout terme par - pour l'exclure, p. ex. tag:cars -tag:audi.",
-      "possessionValues": "clés de possession : owned, borrowed, digital_access, to_acquire ; les libellés localisés sont également acceptés",
+      "possessionValues": "clés de possession : owned, borrowed, digital_access, to_acquire, not_owned_anymore ; les libellés localisés sont également acceptés",
       "mediumValues": "clés de format : print, ebook, audiobook, comic_graphic_novel, magazine_newspaper ; les libellés localisés sont également acceptés"
     }
   },

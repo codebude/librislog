@@ -29,9 +29,10 @@ The `possession` prefix matches the exact possession status. The original enum k
 - `to_acquire` (or `to acquire`)
 - `owned`
 - `borrowed`
-- `digital`
+- `digital_access`
+- `not_owned_anymore` (or `not owned anymore`)
 
-Example: `possession:"to acquire"` shows books you want to buy.
+Example: `possession:"to acquire"` shows books you want to buy. `possession:not_owned_anymore` shows books you no longer own.
 
 ### Medium values
 

@@ -1,5 +1,10 @@
 export type ReadingStatus = 'want_to_read' | 'currently_reading' | 'read' | 'did_not_finish';
-export type AcquisitionStatus = 'owned' | 'borrowed' | 'digital_access' | 'to_acquire';
+export type AcquisitionStatus =
+	| 'owned'
+	| 'borrowed'
+	| 'digital_access'
+	| 'to_acquire'
+	| 'not_owned_anymore';
 export type Medium = 'Print' | 'eBook' | 'Audiobook' | 'Comic / Graphic Novel' | 'Magazine / Newspaper';
 
 export interface Book {
@@ -140,6 +145,7 @@ export interface AcquisitionStatusDistribution {
 	borrowed: number;
 	digital_access: number;
 	to_acquire: number;
+	not_owned_anymore: number;
 }
 
 export interface MediumDistribution {

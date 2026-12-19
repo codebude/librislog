@@ -16,7 +16,7 @@ LibrisLog v1.13.0 adds the four Catppuccin color flavors (Latte, Frappé, Macchi
 
 | Version | Date | Type |
 |---|---|---|
-| [Unreleased](#unreleased-rating-display-and-accessibility-fixes) | Unreleased | In development |
+| [Unreleased](#unreleased-not-owned-anymore-possession-rating-and-accessibility-fixes-restore-sign-out) | Unreleased | In development |
 | [v1.13.0](#v1-13-0-catppuccin-themes-picker-and-collapsible-sidebar) | 2026-11-05 | Feature release |
 | [v1.12.1](#v1-12-1-dst-chart-timezone-fixes) | 2026-11-03 | Maintenance |
 | [v1.12.0](#v1-12-0-mass-tag-editor-profile-pictures-authentication-methods) | 2026-11-02 | Feature release |
@@ -41,17 +41,21 @@ LibrisLog v1.13.0 adds the four Catppuccin color flavors (Latte, Frappé, Macchi
 
 ---
 
-## Unreleased: Rating Display and Accessibility Fixes
+## Unreleased: Not Owned Anymore Possession, Rating and Accessibility Fixes, Restore Sign-Out
 
 <Badge type="warning" text="In development" />
 
-**Summary:** Corrects book ratings on plain HTTP installations, where only one book at a time showed its filled stars, and fixes the ARIA wiring of the tag and suggestion comboboxes so each field references its own suggestion list.
+**Summary:** Adds a "Not owned anymore" possession state for books you read and later sold, gifted, or donated, shows the library possession filter on every tab, invalidates all browser sessions after a backup restore so nobody stays signed in as a restored account, corrects book ratings on plain HTTP installations, where only one book at a time showed its filled stars, and fixes the ARIA wiring of the tag and suggestion comboboxes so each field references its own suggestion list.
+
+**New features**
+- 📦 **"Not owned anymore" possession state.** Books can now be marked as formerly owned but sold, gifted, donated, or otherwise no longer in your possession, with the new state available in every possession selector (manual entry, candidate import, edit drawer, library and tag editor filters), in `possession:not_owned_anymore` searches including localized labels, in the ownership statistics (including public profiles), and in CSV and Excel import plus CSV and JSON export. The possession filter in the library is now available on all tabs, not only Want to Read, so read books can be filtered by possession too. Existing books keep their current possession, and the default for new books stays "Owned". Details such as a disposal date or reason can be kept in the book notes. Fixes #136.
 
 **Bug fixes**
+- 🔒 **Backup restores now invalidate all browser sessions.** Previously, a browser session opened before a restore could silently stay signed in as a different restored account when the numeric user ID and credentials version happened to match. A successful restore now invalidates every existing browser session, including the admin who performed it, so password and OIDC users must authenticate again. API keys are unaffected, and trusted proxy authentication remains active and may automatically recreate a browser session for the forwarded identity on the next request. A failed restore that rolls back does not affect existing sessions.
 - ⭐ **Book ratings are displayed on every card again on plain HTTP installations.** On installations served over plain HTTP, where `crypto.randomUUID` is unavailable, only one book in the library showed its rating, typically the last book in the list, and changing the sort order moved the visible rating to another book. Installations where `crypto.randomUUID` is available, such as HTTPS deployments, were not affected because each rating already had its own radio group name there. On plain HTTP, every star rating shared the same radio group name, so the browser kept only one rating checked across the whole page. Each rating now gets a unique per-instance group name regardless of the connection type, so all rated books show their stars consistently across refreshes, sorting, and the grid and list views. Fixes #140.
 - ♿ **Combobox suggestions are wired to the correct listbox.** The tag and suggestion inputs referenced one shared static listbox ID: the tag input's `aria-controls` pointed at a list that had no such ID, and with several such fields on one form (for example the add book dialog) a field could reference a sibling field's suggestion list. Each instance now owns a unique listbox ID and references only its own list, so assistive tech follows the suggestions of the field being edited.
 
-**Breaking changes:** None. Both fixes are frontend-only with no API, configuration, or database changes, so existing installations keep working unchanged after upgrading.
+**Breaking changes:** None. The possession addition is backwards compatible: the new value is stored in the existing `acquisition_status` column, so no database migration or backfill is needed and existing installations keep working unchanged after upgrading. Export and statistics payloads gain the new value, so an older installation cannot import books marked "Not owned anymore" (and should be upgraded first). Before downgrading to a version without this state, remap affected rows in `book.acquisition_status` (for example to `owned`) or restore a compatible backup, because an older backend cannot read rows containing `not_owned_anymore`. The restore sign-out is the one intentional behavior change: plan to authenticate again in the browser after every successful restore (API keys keep working).
 
 ---
 

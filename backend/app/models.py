@@ -52,6 +52,7 @@ class AcquisitionStatus(str, Enum):
     borrowed = "borrowed"
     digital_access = "digital_access"
     to_acquire = "to_acquire"
+    not_owned_anymore = "not_owned_anymore"
 
 
 def normalize_medium_key(value: str) -> str:

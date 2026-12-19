@@ -89,6 +89,8 @@ Upload a previously downloaded `.zip` backup file to restore the database. The a
 Restoring overwrites all current data. Create a fresh backup first if you want to preserve your current library.
 :::
 
+After a successful restore, all existing browser sessions are invalidated, including the session of the admin who performed the restore. Users who sign in with a password or via OIDC must authenticate again. API keys are unaffected. With trusted proxy authentication enabled, the next request from the forwarded identity may automatically recreate a browser session. A failed restore that is rolled back does not invalidate existing sessions.
+
 ### Automating Backups
 
 The backup endpoint is accessible via the REST API, making it easy to automate with cron (or any scheduler).

@@ -215,7 +215,8 @@
 		{ value: 'owned', label: 'acquisition.owned' },
 		{ value: 'borrowed', label: 'acquisition.borrowed' },
 		{ value: 'digital_access', label: 'acquisition.digital_access' },
-		{ value: 'to_acquire', label: 'acquisition.to_acquire' }
+		{ value: 'to_acquire', label: 'acquisition.to_acquire' },
+		{ value: 'not_owned_anymore', label: 'acquisition.not_owned_anymore' }
 	];
 	const MEDIUM_OPTIONS: { value: Medium; label: string }[] = [
 		{ value: 'Print', label: 'medium.print' },

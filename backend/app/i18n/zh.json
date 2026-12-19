@@ -20,7 +20,8 @@
     "owned": "已拥有",
     "borrowed": "借阅",
     "digital_access": "数字版可用",
-    "to_acquire": "待获取"
+    "to_acquire": "待获取",
+    "not_owned_anymore": "不再拥有"
   },
   "email": {
     "passwordResetSubject": "密码重置 – LibrisLog",

@@ -104,6 +104,26 @@ def test_create_book_invalid_acquisition_status_returns_422(client: TestClient) 
     assert resp.status_code == 422
 
 
+def test_create_and_update_book_with_not_owned_anymore(client: TestClient) -> None:
+    created = _create_book(
+        client, title="Sold After Reading", reading_status="read", acquisition_status="not_owned_anymore"
+    )
+    assert created["acquisition_status"] == "not_owned_anymore"
+
+    owned = _create_book(client, title="Later Sold")
+    assert owned["acquisition_status"] == "owned"
+    updated = client.patch(
+        f"/api/books/{owned['id']}", json={"acquisition_status": "not_owned_anymore"}
+    )
+    assert updated.status_code == 200
+    assert updated.json()["acquisition_status"] == "not_owned_anymore"
+
+    rejected = client.patch(
+        f"/api/books/{owned['id']}", json={"acquisition_status": "sold"}
+    )
+    assert rejected.status_code == 422
+
+
 def test_create_book_missing_title_returns_422(client: TestClient) -> None:
     resp = client.post("/api/books", json={"author": "Frank Herbert", "page_count": 400})
     assert resp.status_code == 422
@@ -252,6 +272,19 @@ def test_list_books_filter_by_acquisition_status(client: TestClient) -> None:
 
     assert resp.status_code == 200
     assert [book["title"] for book in resp.json()["books"]] == ["To Acquire"]
+
+
+def test_list_books_filter_and_ids_by_not_owned_anymore(client: TestClient) -> None:
+    sold = _create_book(client, title="Sold", reading_status="read", acquisition_status="not_owned_anymore")
+    _create_book(client, title="Kept", reading_status="read", acquisition_status="owned")
+
+    resp = client.get("/api/books?acquisition_status=not_owned_anymore")
+    assert resp.status_code == 200
+    assert [book["title"] for book in resp.json()["books"]] == ["Sold"]
+
+    ids_resp = client.get("/api/books/ids?acquisition_status=not_owned_anymore")
+    assert ids_resp.status_code == 200
+    assert ids_resp.json()["ids"] == [sold["id"]]
 
 
 def test_list_books_search_by_title(client: TestClient) -> None:
@@ -433,6 +466,24 @@ def test_list_books_search_possession_quoted_multiword(client: TestClient) -> No
     assert resp.status_code == 200
     body = resp.json()
     assert [b["title"] for b in body["books"]] == ["Wanted"]
+
+
+def test_list_books_search_possession_not_owned_anymore_forms(client: TestClient) -> None:
+    _create_book(client, title="Sold", reading_status="read", acquisition_status="not_owned_anymore")
+    _create_book(client, title="Kept", acquisition_status="owned")
+
+    for query in (
+        "possession:not_owned_anymore",
+        'possession:"not owned anymore"',
+        'possession:"Nicht mehr im Besitz"',
+    ):
+        resp = client.get("/api/books", params={"q": query})
+        assert resp.status_code == 200, query
+        assert [b["title"] for b in resp.json()["books"]] == ["Sold"], query
+
+    negated = client.get("/api/books", params={"q": "-possession:not_owned_anymore"})
+    assert negated.status_code == 200
+    assert [b["title"] for b in negated.json()["books"]] == ["Kept"]
 
 
 def test_list_books_sort_by_rating(client: TestClient) -> None:

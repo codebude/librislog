@@ -374,7 +374,8 @@
     "owned": "已拥有",
     "borrowed": "借阅中",
     "digital_access": "可数字访问",
-    "to_acquire": "需要获取"
+    "to_acquire": "需要获取",
+    "not_owned_anymore": "不再拥有"
   },
   "medium": {
     "print": "纸质书",
@@ -394,7 +395,7 @@
       "multiWord": "多词值请用双引号括起来，例如 author:\"Marlen Haushofer\"。",
       "combine": "可以组合多个前缀；结果必须满足所有条件。",
       "negate": "在任何词条前加 - 以将其排除，例如 tag:cars -tag:audi。",
-      "possessionValues": "持有键：owned、borrowed、digital_access、to_acquire；也接受本地化名称",
+      "possessionValues": "持有键：owned、borrowed、digital_access、to_acquire、not_owned_anymore；也接受本地化名称",
       "mediumValues": "媒介键：print、ebook、audiobook、comic_graphic_novel、magazine_newspaper；也接受本地化名称"
     }
   },
