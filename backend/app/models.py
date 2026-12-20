@@ -1,12 +1,13 @@
 """SQLModel ORM models for LibrisLog database tables."""
 
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import Enum
 import re
 from typing import Optional
 from datetime import date, datetime, timezone
 
 import sqlalchemy as sa
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from sqlalchemy import Column, DateTime, TypeDecorator
 from sqlmodel import Field, SQLModel
 
@@ -53,6 +54,28 @@ class AcquisitionStatus(str, Enum):
     digital_access = "digital_access"
     to_acquire = "to_acquire"
     not_owned_anymore = "not_owned_anymore"
+
+
+def normalize_rating(value: object) -> float:
+    """Validate and normalize a star rating to one decimal place in [1.0, 5.0].
+
+    Shared by the API schemas and the data-import parser so every write
+    path stores the same canonical values (for example ``4``, ``4.0`` and
+    ``4.00`` all become ``4.0``, and ``4.25`` rounds half-up to ``4.3``).
+    Raises ``ValueError`` for booleans, non-finite, unparseable, or
+    out-of-range input; callers turn that into a 422 or an import error.
+    """
+    if isinstance(value, bool) or value is None:
+        raise ValueError("rating must be a number between 1 and 5")
+    try:
+        dec = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("rating must be a number between 1 and 5") from exc
+    if not dec.is_finite():
+        raise ValueError("rating must be a number between 1 and 5")
+    if dec < 1 or dec > 5:
+        raise ValueError("rating must be between 1 and 5")
+    return float(dec.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
 
 
 def normalize_medium_key(value: str) -> str:
@@ -117,12 +140,20 @@ class Book(SQLModel, table=True):
         if isinstance(data, dict) and "cover_url" in data and data["cover_url"] == "":
             data["cover_url"] = None
         return data
+
+    @field_validator("rating")
+    @classmethod
+    def validate_rating(cls, value: object) -> Optional[float]:
+        if value is None:
+            return None
+        return normalize_rating(value)
+
     published_year: Optional[int] = None
     page_count: int = Field(default=0)
     language: Optional[str] = Field(default=None, max_length=2)
     notes: Optional[str] = None
     blurb: Optional[str] = None
-    rating: Optional[int] = Field(default=None, ge=1, le=5)
+    rating: Optional[float] = Field(default=None, ge=1.0, le=5.0)
     reading_status: ReadingStatus = Field(default=ReadingStatus.want_to_read, index=True)
     acquisition_status: AcquisitionStatus = Field(default=AcquisitionStatus.owned, index=True)
     medium: Optional[Medium] = Field(default=None, index=True)

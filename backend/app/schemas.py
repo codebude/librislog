@@ -11,7 +11,7 @@ import pydantic
 from sqlmodel import Field, SQLModel
 from sqlmodel._compat import SQLModelConfig
 
-from app.models import AcquisitionStatus, AvatarSource, Medium, ReadingStatus, PublicProfileAudience, UserRole
+from app.models import AcquisitionStatus, AvatarSource, Medium, ReadingStatus, PublicProfileAudience, UserRole, normalize_rating
 
 
 class ReadingProgressCreate(SQLModel):
@@ -110,12 +110,28 @@ class BookCreate(SQLModel):
     tags: Optional[str] = None
     notes: Optional[str] = None
     blurb: Optional[str] = None
-    rating: Optional[int] = Field(default=None, ge=1, le=5)
+    rating: Optional[float] = Field(default=None, ge=1.0, le=5.0)
     reading_status: ReadingStatus = ReadingStatus.want_to_read
     acquisition_status: AcquisitionStatus = AcquisitionStatus.owned
     medium: Optional[Medium] = None
     date_started: Optional[datetime] = None
     date_finished: Optional[datetime] = None
+
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def reject_bool_rating(cls, value: object) -> object:
+        # Reject booleans before Pydantic coerces True -> 1.0 / False -> 0.0.
+        if isinstance(value, bool):
+            raise ValueError("rating must be a number between 1 and 5")
+        return value
+
+    @field_validator("rating")
+    @classmethod
+    def validate_rating(cls, value: object) -> Optional[float]:
+        if value is None:
+            return None
+        return normalize_rating(value)
 
 
 class BookUpdate(SQLModel):
@@ -133,12 +149,28 @@ class BookUpdate(SQLModel):
     tags: Optional[str] = None
     notes: Optional[str] = None
     blurb: Optional[str] = None
-    rating: Optional[int] = Field(default=None, ge=1, le=5)
+    rating: Optional[float] = Field(default=None, ge=1.0, le=5.0)
     reading_status: Optional[ReadingStatus] = None
     acquisition_status: Optional[AcquisitionStatus] = None
     medium: Optional[Medium] = None
     date_started: Optional[datetime] = None
     date_finished: Optional[datetime] = None
+
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def reject_bool_rating(cls, value: object) -> object:
+        # Reject booleans before Pydantic coerces True -> 1.0 / False -> 0.0.
+        if isinstance(value, bool):
+            raise ValueError("rating must be a number between 1 and 5")
+        return value
+
+    @field_validator("rating")
+    @classmethod
+    def validate_rating(cls, value: object) -> Optional[float]:
+        if value is None:
+            return None
+        return normalize_rating(value)
 
 
 class BookImportCandidate(SQLModel):
@@ -204,7 +236,7 @@ class BookRead(SQLModel):
     tags: Optional[str] = None
     notes: Optional[str]
     blurb: Optional[str]
-    rating: Optional[int]
+    rating: Optional[float]
     reading_status: ReadingStatus
     acquisition_status: AcquisitionStatus
     medium: Optional[Medium] = None
@@ -229,7 +261,7 @@ class TimelineSessionEntry(SQLModel):
     author: Optional[str] = None
     authors: list[str] = []
     cover_url: Optional[str] = None
-    rating: Optional[int] = None
+    rating: Optional[float] = None
     page_count: Optional[int] = None
     date_finished: Optional[datetime] = None
     read_number: Optional[int] = None
@@ -396,7 +428,7 @@ class TopRatedBook(SQLModel):
     title: str
     author: Optional[str] = pydantic.Field(deprecated=True)
     authors: list[str] = []
-    rating: int
+    rating: float
     reading_status: ReadingStatus
     cover_url: Optional[str]
 
@@ -1050,7 +1082,7 @@ class PublicProfileBook(SQLModel):
     reading_status: ReadingStatus
     page_count: int
     language: Optional[str] = None
-    rating: Optional[int] = None
+    rating: Optional[float] = None
     date_started: Optional[datetime] = None
     date_finished: Optional[datetime] = None
 

@@ -788,3 +788,17 @@ def test_statistics_custom_range_and_validation(client: Any) -> None:
     assert client.get("/api/statistics?range=custom&from=2026-03-01&to=2026-02-01").status_code == 400
     assert client.get("/api/statistics?range=alltime&from=2026-01-01&to=2026-02-01").status_code == 400
     assert client.get("/api/statistics?range=custom&from=1900-01-01&to=2026-02-01").status_code == 400
+
+
+def test_statistics_decimal_rating_ordering_and_average(client: Any) -> None:
+    _create_book(client, title="Whole", reading_status="read", rating=4)
+    _create_book(client, title="Mid", reading_status="read", rating=4.3)
+    _create_book(client, title="High", reading_status="read", rating=4.5)
+
+    resp = client.get("/api/statistics")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert [b["title"] for b in data["top_rated_books"]] == ["High", "Mid", "Whole"]
+    assert [b["rating"] for b in data["top_rated_books"]] == [4.5, 4.3, 4.0]
+    assert [b["title"] for b in data["worst_rated_books"]] == ["Whole", "Mid", "High"]
+    assert data["average_rating"] == 4.27

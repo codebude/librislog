@@ -136,3 +136,33 @@ def test_medium_condition_accepts_display_and_key_values() -> None:
 
 def test_parse_negated_medium_term() -> None:
     assert _terms("-medium:print") == [("medium", "print", True)]
+
+
+def test_rating_condition_accepts_exact_and_comparisons() -> None:
+    from app.services.search import _rating_condition
+
+    assert _rating_condition("4") is not None
+    assert _rating_condition("4.5") is not None
+    assert _rating_condition("=4.5") is not None
+    assert _rating_condition(">=4.5") is not None
+    assert _rating_condition(">4") is not None
+    assert _rating_condition("<=3.5") is not None
+    assert _rating_condition("<2") is not None
+
+
+def test_rating_condition_rejects_invalid_values() -> None:
+    from app.services.search import _rating_condition
+
+    assert _rating_condition("bogus") is None
+    assert _rating_condition("") is None
+    assert _rating_condition(">=") is None
+    assert _rating_condition("NaN") is None
+
+
+def test_rating_condition_rejects_out_of_range_operands() -> None:
+    from app.services.search import _rating_condition
+
+    # Raw range is enforced by normalize_rating: huge, below-minimum, and
+    # above-maximum operands are invalid (no uncaught decimal errors).
+    for value in ("1e30", ">1e30", "0.95", "<=5.1", ">=0", "0", "6"):
+        assert _rating_condition(value) is None, value
