@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { loginViaUi } from '../fixtures/auth.fixture';
-import { seedBooks, deleteAllBooks } from '../fixtures/seed.api';
+import { deleteAllBooks, getBookId, getReview, seedBooks, seedReview } from '../fixtures/seed.api';
 import { SEED_USER, SEED_BOOKS } from '../fixtures/seed-data';
 import { LibraryPage } from '../fixtures/pages/library.page';
 
@@ -223,5 +223,96 @@ test.describe('Edit Book', () => {
 		await slider.focus();
 		await page.keyboard.press('Delete');
 		await expect.poll(ratingOfThreeBody).toBeNull();
+	});
+});
+
+test.describe('Book reviews', () => {
+	test.beforeEach(async ({ page }) => {
+		await loginViaUi(page, SEED_USER.email, SEED_USER.password);
+		await deleteAllBooks(page);
+		await seedBooks(page, SEED_BOOKS);
+	});
+
+	test('5.7 write a markdown review and read it back', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await library.openBookDetail('Neuromancer');
+
+		const dialog = page.locator('[role="dialog"]').first();
+		await expect(dialog.getByText('No review yet.')).toBeVisible({ timeout: 5000 });
+
+		await dialog.getByRole('button', { name: 'Write review' }).click();
+		const editor = page.getByRole('dialog', { name: 'Write review' });
+		await expect(editor).toBeVisible();
+		await editor.locator('#review-editor-body').fill('A **cold** opening with ||a twist||.');
+		await editor.getByRole('button', { name: 'Save' }).click();
+		await expect(editor).toHaveCount(0);
+
+		// The body is stored as written and rendered as markdown.
+		await expect(dialog.locator('strong')).toHaveText('cold');
+		await expect(dialog.locator('span[data-spoiler="true"]')).toHaveText('a twist');
+
+		const bookId = await getBookId(page, 'Neuromancer');
+		await expect
+			.poll(async () => (await getReview(page, bookId))?.body)
+			.toBe('A **cold** opening with ||a twist||.');
+
+		// Reopening the book finds the review again.
+		await page.keyboard.press('Escape');
+		await library.openBookDetail('Neuromancer');
+		await expect(page.locator('[role="dialog"]').first()).toContainText('A cold opening with a twist.');
+	});
+
+	test('5.8 a flagged review stays behind its spoiler gate', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await seedReview(page, await getBookId(page, 'Dune'), {
+			title: 'Careful',
+			body: 'Leto takes over in the end.',
+			contains_spoiler: true
+		});
+
+		await library.openBookDetail('Dune');
+		const dialog = page.locator('[role="dialog"]').first();
+		await expect(dialog.getByText('Contains spoilers')).toBeVisible({ timeout: 5000 });
+		await expect(dialog.getByText('Leto takes over in the end.')).toHaveCount(0);
+
+		await dialog.getByRole('button', { name: 'Show review' }).click();
+		await expect(dialog.getByText('Leto takes over in the end.')).toBeVisible();
+	});
+
+	test('5.9 an inline spoiler is revealed by clicking it', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await seedReview(page, await getBookId(page, 'Dune'), {
+			body: 'The killer is ||the butler||, nothing else.'
+		});
+
+		await library.openBookDetail('Dune');
+		const pill = page.locator('[role="dialog"] span[data-spoiler="true"]').first();
+		await expect(pill).toHaveAttribute('aria-expanded', 'false', { timeout: 5000 });
+
+		await pill.click();
+		await expect(pill).toHaveAttribute('data-revealed', 'true');
+		await expect(pill).toHaveAttribute('aria-expanded', 'true');
+	});
+
+	test('5.10 deleting a review is confirmed first', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		const bookId = await getBookId(page, 'Dune');
+		await seedReview(page, bookId, { body: 'Short and sharp.' });
+
+		await library.openBookDetail('Dune');
+		const dialog = page.locator('[role="dialog"]').first();
+		await dialog.getByRole('button', { name: 'Edit review' }).click();
+
+		const editor = page.getByRole('dialog', { name: 'Edit review' });
+		await editor.getByRole('button', { name: 'Delete review' }).click();
+		await expect(editor).toContainText('Delete this review?');
+		await editor.getByRole('button', { name: 'Confirm?' }).click();
+
+		await expect(dialog.getByText('No review yet.')).toBeVisible({ timeout: 5000 });
+		await expect.poll(async () => await getReview(page, bookId)).toBeNull();
 	});
 });

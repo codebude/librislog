@@ -67,6 +67,41 @@ export async function seedProgress(page: Page, bookId: number, pageNo: number): 
 	}
 }
 
+export interface SeedReview {
+	title?: string;
+	body: string;
+	quote?: string;
+	contains_spoiler?: boolean;
+}
+
+/**
+ * Store the review of one book through the API.
+ *
+ * Reviews have their own endpoint, so a spec that needs a book with a review
+ * does not have to drive the editor first.
+ */
+export async function seedReview(page: Page, bookId: number, review: SeedReview): Promise<void> {
+	const csrf = await getCsrfToken(page);
+	const resp = await page.request.put(`${bookApiPath()}/${bookId}/review`, {
+		data: review,
+		headers: {
+			'Content-Type': 'application/json',
+			'X-CSRF-Token': csrf,
+		},
+	});
+	if (!resp.ok()) {
+		throw new Error(`Seeding review for book ${bookId} failed: ${resp.status()} ${await resp.text()}`);
+	}
+}
+
+export async function getReview(page: Page, bookId: number): Promise<Record<string, unknown> | null> {
+	const resp = await page.request.get(`${bookApiPath()}/${bookId}/review`);
+	if (!resp.ok()) {
+		throw new Error(`Reading review for book ${bookId} failed: ${resp.status()}`);
+	}
+	return (await resp.json()) as Record<string, unknown> | null;
+}
+
 export async function updateProfileSettings(page: Page, data: Record<string, unknown>): Promise<void> {
 	const csrf = await getCsrfToken(page);
 	const resp = await page.request.patch('/api/profile/settings', {
