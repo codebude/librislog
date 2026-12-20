@@ -142,8 +142,9 @@ run during the OIDC login callback, in this order:
    lookup happens for that identity.
 2. `OIDC_AUTO_LINK_BY_EMAIL=true` links the identity to the existing account with the same
    email address (case-insensitive match).
-3. `OIDC_AUTO_CREATE_USERS=true` creates a new account (SSO-only, with a random unusable
-   password) when no account matched.
+3. `OIDC_AUTO_CREATE_USERS=true` creates a new account when no account matched. The account
+   is SSO-only: it stores no local password at all, so password login cannot succeed for it
+   until the owner or an administrator sets one.
 
 | Variable | Description | Default |
 |----------|-------------|---------|
@@ -166,6 +167,17 @@ provider guarantees that email addresses are owned by their users. Combining
 `OIDC_AUTO_LINK_BY_EMAIL=true` with `OIDC_REQUIRE_VERIFIED_EMAIL=false` logs a startup
 warning.
 :::
+
+#### Unlinking and lockout protection
+
+A user who signs in only through single sign-on has no local password, so unlinking the
+provider account would lock them out of LibrisLog entirely. The profile page therefore
+disables the **Unlink account** button, and `DELETE /api/oidc/unlink` answers `409` with an
+explanation, whenever automatic account linking is off and neither path back in is open:
+password login is disabled for the instance (`PASSWORD_LOGIN_ENABLED=false`), or the account
+has no local password. Setting a password under **Profile > Profile details** re-enables
+unlinking, and so does `OIDC_AUTO_LINK_BY_EMAIL=true`, because the next single sign-on login
+then re-links the account by its verified email address.
 
 ### Configurable Claim Mapping
 
