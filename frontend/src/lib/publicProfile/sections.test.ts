@@ -22,6 +22,7 @@ const ALL_SECTIONS: PublicProfileSectionKey[] = [
 	'last_read',
 	'reading_timeline',
 	'full_library',
+	'reviews',
 	'statistics'
 ];
 
