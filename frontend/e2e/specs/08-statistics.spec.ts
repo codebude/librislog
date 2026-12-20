@@ -53,4 +53,23 @@ test.describe('Statistics', () => {
 		await expect(frankCard).toBeVisible({ timeout: 5000 });
 		await expect(frankCard.getByText('#1', { exact: true })).toBeVisible();
 	});
+
+	test('8.4 top rated orders decimal ratings within the same star', async ({ page }) => {
+		await seedBooks(page, [
+			{ title: 'Decimal High', author: 'A', reading_status: 'read', rating: 4.8, page_count: 100, date_started: '2024-01-01', date_finished: '2024-01-20' },
+			{ title: 'Decimal Low', author: 'A', reading_status: 'read', rating: 4.2, page_count: 100, date_started: '2024-01-01', date_finished: '2024-01-20' }
+		]);
+		await page.goto('/statistics');
+		await page.waitForTimeout(2000);
+
+		const order = await page.evaluate(() => {
+			const text = document.body.innerText;
+			return {
+				high: text.indexOf('Decimal High'),
+				low: text.indexOf('Decimal Low')
+			};
+		});
+		expect(order.high).toBeGreaterThan(-1);
+		expect(order.low).toBeGreaterThan(order.high);
+	});
 });
