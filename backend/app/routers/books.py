@@ -12,12 +12,14 @@ from sqlmodel import Session, col, func, select
 from app.auth import require_user
 from app.config import settings
 from app.database import get_session
-from app.models import AcquisitionStatus, Author, Book, BookAuthor, BookTag, Medium, ReadingProgress, ReadingSession, ReadingStatus, Tag, User, UserSettings
+from app.models import AcquisitionStatus, Author, Book, BookAuthor, BookReview, BookTag, Medium, ReadingProgress, ReadingSession, ReadingStatus, Tag, User, UserSettings
 from app.schemas import (
     BookCreate,
     BookIdListResponse,
     BookListResponse,
     BookRead,
+    BookReviewRead,
+    BookReviewWrite,
     BookUpdate,
     DashboardQuote,
     DateConflict,
@@ -674,6 +676,98 @@ def get_book(
     return build_book_read(session, book)
 
 
+def _get_owned_book_or_404(book_id: int, user_id: int, session: Session) -> Book:
+    """Return an owned book or raise 404, so sub-resources cannot leak."""
+    book = session.get(Book, book_id)
+    if not book or book.user_id != user_id:
+        raise HTTPException(status_code=404, detail="Book not found")
+    assert book.id is not None
+    return book
+
+
+@router.get("/{book_id}/review", response_model=BookReviewRead | None)
+def get_book_review(
+    book_id: int,
+    current_user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+) -> BookReviewRead | None:
+    """Return the owner's review of a book, or ``null`` when there is none."""
+    logger.debug("get_book_review — id=%s", book_id)
+    assert current_user.id is not None
+    book = _get_owned_book_or_404(book_id, current_user.id, session)
+    # The book lookup already proves ownership. The extra `user_id` filter is the
+    # second lock on the row itself: every review query in this module carries
+    # it, so no change to the book check can ever widen what is read, written or
+    # deleted here.
+    review = session.exec(
+        select(BookReview)
+        .where(BookReview.book_id == book.id)
+        .where(BookReview.user_id == current_user.id)
+    ).first()
+    if review is None:
+        return None
+    return BookReviewRead.model_validate(review, from_attributes=True)
+
+
+@router.put("/{book_id}/review", response_model=BookReviewRead)
+def upsert_book_review(
+    book_id: int,
+    data: BookReviewWrite,
+    current_user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+) -> BookReviewRead:
+    """Create or replace the review of a book (one review per book)."""
+    logger.debug("upsert_book_review — id=%s", book_id)
+    assert current_user.id is not None
+    book = _get_owned_book_or_404(book_id, current_user.id, session)
+
+    review = session.exec(
+        select(BookReview)
+        .where(BookReview.book_id == book.id)
+        .where(BookReview.user_id == current_user.id)
+    ).first()
+    payload = data.model_dump()
+    now = _utcnow()
+    if review is None:
+        review = BookReview(
+            book_id=book.id,
+            user_id=current_user.id,
+            created_at=now,
+            **payload,
+        )
+    else:
+        review.sqlmodel_update(payload)
+    review.updated_at = now
+    session.add(review)
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        # Only reachable on a concurrent first write for the same book; the
+        # unique constraint on (book_id, user_id) is what keeps it at one row.
+        _raise_integrity_conflict(exc)
+    session.refresh(review)
+    return BookReviewRead.model_validate(review, from_attributes=True)
+
+
+@router.delete("/{book_id}/review", status_code=204)
+def delete_book_review(
+    book_id: int,
+    current_user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+) -> None:
+    """Delete the review of a book. Idempotent: no review is still a success."""
+    logger.debug("delete_book_review — id=%s", book_id)
+    assert current_user.id is not None
+    book = _get_owned_book_or_404(book_id, current_user.id, session)
+    for review in session.exec(
+        select(BookReview)
+        .where(BookReview.book_id == book.id)
+        .where(BookReview.user_id == current_user.id)
+    ).all():
+        session.delete(review)
+    session.commit()
+
+
 @router.patch("/{book_id}", response_model=BookRead)
 async def update_book(
     book_id: int,
@@ -919,7 +1013,7 @@ def delete_book(
     current_user: User = Depends(require_user),
     session: Session = Depends(get_session),
 ) -> None:
-    """Delete a book, its tags, progress entries, and orphaned cover files."""
+    """Delete a book, its tags, review, progress entries, and orphaned cover files."""
     logger.debug("delete_book — id=%s", book_id)
     assert current_user.id is not None
     book = session.get(Book, book_id)
@@ -947,6 +1041,10 @@ def delete_book(
         select(ReadingSession).where(ReadingSession.book_id == book.id)
     ).all():
         session.delete(reading_session)
+    for review in session.exec(
+        select(BookReview).where(BookReview.book_id == book.id)
+    ).all():
+        session.delete(review)
     session.delete(book)
     cleanup_orphan_tags(session, current_user.id)
     cleanup_orphan_authors(session, current_user.id)

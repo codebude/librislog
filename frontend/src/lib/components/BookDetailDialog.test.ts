@@ -9,18 +9,59 @@ vi.mock('svelte-chartjs', () => ({
 	Line: vi.fn().mockImplementation(() => ({ default: {} })),
 }));
 
-const mockProgressList = vi.fn(async (_bookId: number): Promise<ReadingProgressEntry[]> => []);
-const mockProgressCreate = vi.fn(async (_bookId: number, _page: number): Promise<ReadingProgressEntry> => ({ id: 1, book_id: _bookId, page: _page, created_at: '2024-01-01T00:00:00Z', updated_at: '2024-01-01T00:00:00Z' }));
-const mockProgressUpdate = vi.fn(async (_bookId: number, _entryId: number, _data: { created_at: string }): Promise<ReadingProgressEntry> => ({ id: _entryId, book_id: _bookId, page: 150, created_at: _data.created_at, updated_at: _data.created_at }));
-const mockProgressDelete = vi.fn(async (_bookId: number, _entryId: number) => {});
-const mockBooksDelete = vi.fn(async (_id: number) => {});
-const mockBooksUpdate = vi.fn(async (_id: number, _data: Partial<Book>) => ({ ...mockBook, ..._data, id: _id }));
-const mockToastsAdd = vi.fn();
+/**
+ * The answers the dialog's API calls give when a test says nothing. They live
+ * here because `beforeEach` resets the mocks completely, which clears the
+ * implementation as well as the recorded calls.
+ */
+const apiDefaults = {
+	progressList: async (_bookId: number): Promise<ReadingProgressEntry[]> => [],
+	progressCreate: async (bookId: number, page: number): Promise<ReadingProgressEntry> => ({ id: 1, book_id: bookId, page, created_at: '2024-01-01T00:00:00Z', updated_at: '2024-01-01T00:00:00Z' }),
+	progressUpdate: async (bookId: number, entryId: number, data: { created_at: string }): Promise<ReadingProgressEntry> => ({ id: entryId, book_id: bookId, page: 150, created_at: data.created_at, updated_at: data.created_at }),
+	progressDelete: async (_bookId: number, _entryId: number): Promise<void> => {},
+	booksDelete: async (_id: number): Promise<void> => {},
+	booksUpdate: async (id: number, data: Partial<Book>) => ({ ...mockBook, ...data, id }),
+	toastsAdd: (..._args: unknown[]): void => {},
+	reviewGet: async (_bookId: number): Promise<unknown> => null,
+	reviewUpsert: async (_bookId: number, _data: unknown): Promise<unknown> => undefined,
+	reviewDelete: async (_bookId: number): Promise<void> => {}
+};
+
+const mockProgressList = vi.fn(apiDefaults.progressList);
+const mockProgressCreate = vi.fn(apiDefaults.progressCreate);
+const mockProgressUpdate = vi.fn(apiDefaults.progressUpdate);
+const mockProgressDelete = vi.fn(apiDefaults.progressDelete);
+const mockBooksDelete = vi.fn(apiDefaults.booksDelete);
+const mockBooksUpdate = vi.fn(apiDefaults.booksUpdate);
+const mockToastsAdd = vi.fn(apiDefaults.toastsAdd);
+
+const mockReviewGet = vi.fn(apiDefaults.reviewGet);
+const mockReviewUpsert = vi.fn(apiDefaults.reviewUpsert);
+const mockReviewDelete = vi.fn(apiDefaults.reviewDelete);
+
+/** Back to the answers above, with every recorded call forgotten. */
+function resetApiMocks(): void {
+	mockProgressList.mockReset().mockImplementation(apiDefaults.progressList);
+	mockProgressCreate.mockReset().mockImplementation(apiDefaults.progressCreate);
+	mockProgressUpdate.mockReset().mockImplementation(apiDefaults.progressUpdate);
+	mockProgressDelete.mockReset().mockImplementation(apiDefaults.progressDelete);
+	mockBooksDelete.mockReset().mockImplementation(apiDefaults.booksDelete);
+	mockBooksUpdate.mockReset().mockImplementation(apiDefaults.booksUpdate);
+	mockToastsAdd.mockReset().mockImplementation(apiDefaults.toastsAdd);
+	mockReviewGet.mockReset().mockImplementation(apiDefaults.reviewGet);
+	mockReviewUpsert.mockReset().mockImplementation(apiDefaults.reviewUpsert);
+	mockReviewDelete.mockReset().mockImplementation(apiDefaults.reviewDelete);
+}
 
 vi.mock('#lib/api.js', () => ({
 	api: {
 		books: {
 			update: (id: number, data: Partial<Book>) => mockBooksUpdate(id, data),
+			review: {
+				get: (bookId: number) => mockReviewGet(bookId),
+				upsert: (bookId: number, data: unknown) => mockReviewUpsert(bookId, data),
+				delete: (bookId: number) => mockReviewDelete(bookId)
+			},
 			progress: {
 				list: (bookId: number) => mockProgressList(bookId),
 				create: (bookId: number, page: number) => mockProgressCreate(bookId, page),
@@ -66,7 +107,9 @@ const mockBook = {
 
 describe('BookDetailDialog', () => {
 	beforeEach(() => {
-		vi.clearAllMocks();
+		// Reset, not clear: a test that replaced an answer must not leak it into
+		// the next one. The defaults above are what the mocks go back to.
+		resetApiMocks();
 		setTimezone('UTC');
 	});
 
@@ -524,6 +567,173 @@ describe('BookDetailDialog', () => {
 
 		await waitFor(() => {
 			expect(mockProgressUpdate).toHaveBeenCalledWith(1, 1, { created_at: '2026-09-08T15:01:00.000Z' });
+		});
+	});
+
+	describe('review section', () => {
+		const storedReview = {
+			id: 7,
+			book_id: 1,
+			title: 'Cold start',
+			body: 'A **classic** with a cold opening.',
+			quote: 'The sky above the port...',
+			contains_spoiler: false,
+			created_at: '2026-01-01T00:00:00Z',
+			updated_at: '2026-01-02T00:00:00Z'
+		};
+
+		function section(): HTMLElement {
+			const heading = screen.getByText('Review');
+			const container = heading.parentElement?.parentElement;
+			if (!(container instanceof HTMLElement)) throw new Error('review section not found');
+			return container;
+		}
+
+		it('offers to write a review when the book has none', async () => {
+			mockReviewGet.mockResolvedValue(null);
+			render(BookDetailDialog, { props: { book: mockBook, open: true } });
+
+			await waitFor(() => expect(mockReviewGet).toHaveBeenCalledWith(1));
+			expect(section()).toHaveTextContent('No review yet.');
+			expect(within(section()).getByRole('button', { name: 'Write review' })).toBeInTheDocument();
+		});
+
+		it('shows the stored review with its title, body and quote', async () => {
+			mockReviewGet.mockResolvedValue(storedReview);
+			render(BookDetailDialog, { props: { book: mockBook, open: true } });
+
+			await waitFor(() => expect(section()).toHaveTextContent('A classic with a cold opening.'));
+			expect(section()).toHaveTextContent('Cold start');
+			expect(section()).toHaveTextContent('The sky above the port...');
+			expect(section()).toHaveTextContent('Updated 2026-01-02');
+			// The markdown marker became an element rather than literal stars.
+			expect(section().querySelector('strong')?.textContent).toBe('classic');
+		});
+
+		it('keeps a failed review fetch from claiming the book has no review', async () => {
+			mockReviewGet.mockRejectedValue(new Error('offline'));
+			render(BookDetailDialog, { props: { book: mockBook, open: true } });
+
+			await waitFor(() => expect(section()).toHaveTextContent('Could not load the review.'));
+			// The empty state would be a lie, and offering to write a review over
+			// one that is merely unreachable would lose it on the next save.
+			expect(section()).not.toHaveTextContent('No review yet.');
+			expect(within(section()).queryByRole('button', { name: 'Write review' })).toBeNull();
+			expect(within(section()).queryByRole('button', { name: 'Edit review' })).toBeNull();
+			expect(within(section()).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+		});
+
+		it('reads the review again when the reader retries', async () => {
+			mockReviewGet.mockRejectedValueOnce(new Error('offline'));
+			render(BookDetailDialog, { props: { book: mockBook, open: true } });
+
+			await waitFor(() => expect(section()).toHaveTextContent('Could not load the review.'));
+			await fireEvent.click(within(section()).getByRole('button', { name: 'Retry' }));
+
+			await waitFor(() => expect(section()).toHaveTextContent('No review yet.'));
+			expect(within(section()).getByRole('button', { name: 'Write review' })).toBeInTheDocument();
+			expect(mockReviewGet).toHaveBeenCalledTimes(2);
+		});
+
+		it('ignores a review that arrives after the dialog moved to another book', async () => {
+			let releaseFirst: (value: unknown) => void = () => {};
+			mockReviewGet.mockImplementation((bookId: number) =>
+				bookId === 1
+					? new Promise((resolve) => {
+							releaseFirst = resolve;
+						})
+					: Promise.resolve({ ...storedReview, id: 8, book_id: 2, title: 'Second Book Review' })
+			);
+
+			const { rerender } = render(BookDetailDialog, { props: { book: mockBook, open: true } });
+			await waitFor(() => expect(mockReviewGet).toHaveBeenCalledWith(1));
+
+			// The dialog moves on while the answer for the first book is out.
+			rerender({ book: { ...mockBook, id: 2, title: 'Second Book' }, open: true });
+			await waitFor(() => expect(section()).toHaveTextContent('Second Book Review'));
+
+			// The late answer belongs to a book nobody is looking at.
+			releaseFirst({ ...storedReview, book_id: 1, title: 'Stale First Review' });
+			await waitFor(() => expect(mockReviewGet).toHaveBeenCalledTimes(2));
+			expect(section()).not.toHaveTextContent('Stale First Review');
+			expect(section()).toHaveTextContent('Second Book Review');
+		});
+
+		it('truncates a long review and expands it on demand', async () => {
+			mockReviewGet.mockResolvedValue({ ...storedReview, body: 'x'.repeat(400) });
+			render(BookDetailDialog, { props: { book: mockBook, open: true } });
+
+			await waitFor(() => expect(section()).toHaveTextContent('Read more'));
+			expect(section().textContent).not.toContain('x'.repeat(400));
+
+			await fireEvent.click(within(section()).getByRole('button', { name: 'Read more' }));
+			expect(section().textContent).toContain('x'.repeat(400));
+			expect(within(section()).getByRole('button', { name: 'Read less' })).toBeInTheDocument();
+		});
+
+		it('keeps a flagged review behind the spoiler gate', async () => {
+			mockReviewGet.mockResolvedValue({ ...storedReview, contains_spoiler: true });
+			render(BookDetailDialog, { props: { book: mockBook, open: true } });
+
+			await waitFor(() => expect(section()).toHaveTextContent('Contains spoilers'));
+			expect(section()).not.toHaveTextContent('A classic with a cold opening.');
+
+			await fireEvent.click(within(section()).getByRole('button', { name: 'Show review' }));
+			expect(section()).toHaveTextContent('A classic with a cold opening.');
+		});
+
+		it('saves a new review from the editor and shows it in place', async () => {
+			mockReviewGet.mockResolvedValue(null);
+			mockReviewUpsert.mockResolvedValue({ ...storedReview, body: 'Fresh thoughts' });
+			render(BookDetailDialog, { props: { book: mockBook, open: true } });
+
+			await waitFor(() => expect(mockReviewGet).toHaveBeenCalledWith(1));
+			await fireEvent.click(within(section()).getByRole('button', { name: 'Write review' }));
+
+			const modal = await screen.findByRole('dialog', { name: 'Write review' });
+			await fireEvent.input(within(modal).getByRole('textbox', { name: 'Review' }), {
+				target: { value: 'Fresh thoughts' }
+			});
+			await fireEvent.click(within(modal).getByRole('button', { name: 'Save' }));
+
+			await waitFor(() => expect(mockReviewUpsert).toHaveBeenCalledWith(1, {
+				body: 'Fresh thoughts',
+				title: null,
+				quote: null,
+				contains_spoiler: false
+			}));
+			await waitFor(() => expect(section()).toHaveTextContent('Fresh thoughts'));
+			// The review belongs to the book, so it is fetched once per open.
+			expect(mockReviewGet).toHaveBeenCalledTimes(1);
+		});
+
+		it('removes a review from the editor and falls back to the empty state', async () => {
+			mockReviewGet.mockResolvedValue(storedReview);
+			render(BookDetailDialog, { props: { book: mockBook, open: true } });
+
+			await waitFor(() => expect(section()).toHaveTextContent('Cold start'));
+			await fireEvent.click(within(section()).getByRole('button', { name: 'Edit review' }));
+
+			const modal = await screen.findByRole('dialog', { name: 'Edit review' });
+			await fireEvent.click(within(modal).getByRole('button', { name: 'Delete review' }));
+			await fireEvent.click(within(modal).getByRole('button', { name: 'Confirm?' }));
+
+			await waitFor(() => expect(mockReviewDelete).toHaveBeenCalledWith(1));
+			await waitFor(() => expect(section()).toHaveTextContent('No review yet.'));
+		});
+
+		it('closes the editor with Escape before the book dialog', async () => {
+			mockReviewGet.mockResolvedValue(storedReview);
+			render(BookDetailDialog, { props: { book: mockBook, open: true } });
+
+			await waitFor(() => expect(section()).toHaveTextContent('Cold start'));
+			await fireEvent.click(within(section()).getByRole('button', { name: 'Edit review' }));
+			await screen.findByRole('dialog', { name: 'Edit review' });
+
+			await fireEvent.keyDown(window, { key: 'Escape' });
+			// One press, one layer: the editor is gone, the book is still open.
+			expect(screen.queryByRole('dialog', { name: 'Edit review' })).toBeNull();
+			expect(screen.getByText('Test Book')).toBeInTheDocument();
 		});
 	});
 });

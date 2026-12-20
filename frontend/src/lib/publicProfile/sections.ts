@@ -56,6 +56,15 @@ export const PUBLIC_PROFILE_SECTIONS: PublicProfileSectionDef[] = [
 		defaultOn: false
 	},
 	{
+		// Reviews are free text the owner wrote, so they stay off until they are
+		// switched on deliberately, and a link saved before this section existed
+		// keeps them off too.
+		key: 'reviews',
+		i18nKey: 'publicProfile.sections.reviews',
+		tooltipKey: 'publicProfile.sections.reviewsTooltip',
+		defaultOn: false
+	},
+	{
 		key: 'statistics',
 		i18nKey: 'publicProfile.sections.statistics',
 		tooltipKey: 'publicProfile.sections.statisticsTooltip',

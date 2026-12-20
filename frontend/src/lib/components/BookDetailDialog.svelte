@@ -1,5 +1,5 @@
 	<script lang="ts">
-	import type { Book, ReadingProgressEntry, ReadingSession, ReadingStatus } from '#lib/types.js';
+	import type { Book, BookReview, ReadingProgressEntry, ReadingSession, ReadingStatus } from '#lib/types.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { locale } from '#lib/i18n/index.js';
 	import {
@@ -14,9 +14,13 @@
 	import { api } from '#lib/api.js';
 	import { toasts } from '#lib/toasts.js';
 	import { formatLanguageCode } from '#lib/utils/language.js';
+	import { spoilerSafeExcerpt } from '#lib/utils/markdown.js';
 	import { formatAuthors } from '#lib/utils/authors.js';
 	import AdaptiveDateInput from './AdaptiveDateInput.svelte';
 	import StarRating from './StarRating.svelte';
+	import MarkdownContent from './MarkdownContent.svelte';
+	import ReviewEditorModal from './ReviewEditorModal.svelte';
+	import SpoilerGate from './SpoilerGate.svelte';
 	import { Line } from 'svelte-chartjs';
 	import { X } from '@lucide/svelte';
 	import '#lib/chartjs/register.js';
@@ -76,6 +80,24 @@
 	let editingSessionId = $state<number | null>(null);
 	let deletingSessionId = $state<number | null>(null);
 	let confirmDeleteSession = $state<number | null>(null);
+
+	// Review (one markdown review per book)
+	let review = $state<BookReview | null>(null);
+	let reviewLoaded = $state(false);
+	// A failed fetch is not "no review". Painting the empty state over a review
+	// that is only unreachable would offer to write one and then silently
+	// replace what is stored.
+	let reviewError = $state(false);
+	let reviewEditorOpen = $state(false);
+	let reviewExpanded = $state(false);
+	// Reviews are fetched per book. Switching books while a request is in
+	// flight must never paint the previous or the next book's review, so each
+	// response is checked against the book it belongs to before it is applied.
+	let reviewRequestBookId: number | null = null;
+	const REVIEW_PREVIEW_LENGTH = 320;
+
+	const reviewExcerpt = $derived(review === null ? '' : spoilerSafeExcerpt(review.body));
+	const reviewPreviewTruncated = $derived(reviewExcerpt.length > REVIEW_PREVIEW_LENGTH);
 
 	const currentSession = $derived(sessions.find((s) => s.is_current) ?? sessions[0] ?? null);
 	const showReadAgain = $derived(
@@ -147,6 +169,40 @@
 		if (!book) return;
 		await loadSessions();
 		await loadProgress();
+	}
+
+	async function loadReview(bookId: number) {
+		reviewRequestBookId = bookId;
+		reviewLoaded = false;
+		reviewError = false;
+		try {
+			const result = await api.books.review.get(bookId);
+			if (reviewRequestBookId !== bookId) return;
+			review = result;
+		} catch {
+			if (reviewRequestBookId !== bookId) return;
+			// Stay unknown rather than claiming there is nothing to show, and
+			// leave the stored review out of reach until it can be read again.
+			review = null;
+			reviewError = true;
+		} finally {
+			if (reviewRequestBookId === bookId) reviewLoaded = true;
+		}
+	}
+
+	/** The book the review state currently belongs to, for the retry button. */
+	function retryReview() {
+		if (book) void loadReview(book.id);
+	}
+
+	function openReviewEditor() {
+		reviewExpanded = false;
+		reviewEditorOpen = true;
+	}
+
+	function handleReviewSaved(next: BookReview) {
+		review = next;
+		reviewExpanded = false;
 	}
 
 	async function readAgain() {
@@ -606,14 +662,29 @@
 		}
 	});
 
+	// The review belongs to the book id, not to the book object: saving a rating
+	// replaces the book object, and that must not trigger another review fetch.
+	const currentBookId = $derived(book?.id);
+
+	$effect(() => {
+		const id = open ? currentBookId : undefined;
+		if (id === undefined || id === null) return;
+		reviewExpanded = false;
+		reviewEditorOpen = false;
+		void loadReview(id);
+	});
+
 	// Close on Escape right away — the backdrop only receives key events
 	// after it has been clicked, so listen at the window level instead.
-	// When the nested progress-log modal is open, Escape closes that first.
+	// The review editor brings its own Escape handler, so this one stays out of
+	// its way while that modal is open; the progress log still closes first.
 	$effect(() => {
 		if (!open) return;
 		const onKey = (e: KeyboardEvent) => {
 			if (e.key !== 'Escape') return;
-			if (logModalOpen) {
+			if (reviewEditorOpen) {
+				return;
+			} else if (logModalOpen) {
 				logModalOpen = false;
 			} else if (addSessionOpen) {
 				addSessionOpen = false;
@@ -863,6 +934,89 @@
 				</div>
 			</div>
 
+			<!-- Review: one compact section, edited in its own modal -->
+			<div>
+				<div class="flex items-center justify-between gap-2 mb-1">
+					<div class="text-xs text-base-content/60">{$_('book.reviewHeading')}</div>
+					<!-- After a failed read there is no way to tell whether a review
+					     exists, so neither action is offered until it can be read. -->
+					{#if reviewLoaded && !review && !reviewError}
+						<button
+							type="button"
+							class="btn btn-ghost btn-xs text-primary"
+							onclick={openReviewEditor}
+						>{$_('book.reviewWrite')}</button>
+					{:else if review}
+						<button
+							type="button"
+							class="btn btn-ghost btn-xs"
+							onclick={openReviewEditor}
+							aria-label={$_('book.reviewEdit')}>{$_('common.edit')}</button
+						>
+					{/if}
+				</div>
+				{#if !reviewLoaded}
+					<div
+						class="bg-base-200/50 rounded-xl p-3 min-h-12 animate-pulse"
+						role="status"
+						aria-label={$_('book.reviewLoading')}
+					></div>
+				{:else if reviewError}
+					<div class="bg-base-200/50 rounded-xl p-3 flex flex-col items-start gap-2">
+						<p class="text-sm text-error" role="alert">{$_('book.reviewLoadFailed')}</p>
+						<button type="button" class="btn btn-outline btn-xs" onclick={retryReview}
+							>{$_('common.retry')}</button
+						>
+					</div>
+				{:else if !review}
+					<p class="text-sm text-base-content/50">{$_('book.reviewEmpty')}</p>
+				{:else}
+					<div class="bg-base-200/50 rounded-xl p-3 flex flex-col gap-2">
+						{#if review.title}
+							<h4 class="text-sm font-semibold break-words">{review.title}</h4>
+						{/if}
+						<SpoilerGate spoiler={review.contains_spoiler}>
+							{#if reviewPreviewTruncated && !reviewExpanded}
+								<!-- A plain excerpt, not the raw source: the source
+								     would print both the markdown markers and any
+								     inline spoiler in clear text. -->
+								<p class="text-sm break-words">
+									{reviewExcerpt.slice(0, REVIEW_PREVIEW_LENGTH)} […]
+								</p>
+								<button
+									type="button"
+									class="link link-primary text-xs"
+									onclick={() => (reviewExpanded = true)}
+								>{$_('common.readMore')}</button>
+							{:else}
+								<MarkdownContent
+									source={review.body}
+									label={$_('book.reviewHeading')}
+									spoilerLabel={$_('book.reviewSpoilerReveal')}
+								/>
+								{#if reviewPreviewTruncated}
+									<button
+										type="button"
+										class="link link-primary text-xs"
+										onclick={() => (reviewExpanded = false)}
+									>{$_('common.readLess')}</button>
+								{/if}
+							{/if}
+							{#if review.quote}
+								<blockquote
+									class="border-l-2 border-base-300 pl-3 italic text-sm text-base-content/70 break-words"
+								>
+									{review.quote}
+								</blockquote>
+							{/if}
+						</SpoilerGate>
+						<div class="text-xs text-base-content/50">
+							{$_('book.reviewUpdated', { values: { date: formatDate(review.updated_at, tz) } })}
+						</div>
+					</div>
+				{/if}
+			</div>
+
 			{#if book.blurb}
 				<div class="divider my-1"></div>
 				<h3 class="text-sm font-semibold mb-2">{$_('book.about')}</h3>
@@ -1037,5 +1191,18 @@
 				</div>
 			</div>
 		</div>
+	{/if}
+
+	{#if reviewEditorOpen && book}
+		<ReviewEditorModal
+			book={book}
+			review={review}
+			onClose={() => (reviewEditorOpen = false)}
+			onSaved={handleReviewSaved}
+			onDeleted={() => {
+				review = null;
+				reviewLoaded = true;
+			}}
+		/>
 	{/if}
 {/if}

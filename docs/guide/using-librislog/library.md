@@ -51,6 +51,7 @@ Clicking a book opens the detail dialog/drawer showing:
 - Reading progress slider (for books with page count)
 - Tags
 - Notes
+- Review (your own write-up, see [Review](#review))
 - Blurb/description with expand/collapse
 - Action buttons: Edit, Delete
 
@@ -113,6 +114,64 @@ If the barcode scan button is hidden or the scanner shows a black box, your brow
 ## Editing Books
 
 Click the "Edit" button in the detail view to modify any book property. Changes are saved immediately.
+
+## Review
+
+Every book can hold one review: a longer write-up of your own, in Markdown. It is
+separate from the short private **Notes** field and from the **Description** that
+an import may have filled in, and it has its own editor.
+
+Open a book and use **Write review** under the **Review** heading, or **Edit**
+next to it when a review already exists. The editor has four fields:
+
+| Field | Purpose |
+|-------|---------|
+| Review title | Optional headline for the review |
+| Review | The write-up itself, in Markdown. Required |
+| Quote from the book | A passage you want to keep, shown below the body |
+| This review contains spoilers | Puts the whole review behind a warning a reader has to dismiss |
+
+Use the **Preview** tab to see the rendered result before saving. **Save** creates
+the review or replaces the stored one, and **Delete review** removes it after
+asking once. Deleting a book deletes its review with it.
+
+### Markdown
+
+Reviews support the common Markdown syntax: headings, bold, italic,
+strikethrough, links, lists, block quotes, code, and tables. Links may point at
+`http`, `https`, and `mailto` targets and open in a new tab. Text that looks like
+HTML is displayed as text instead of being interpreted, so pasted markup cannot
+change how the page looks, and only the link schemes above reach a `href`.
+
+### Spoilers
+
+Two mechanisms keep a readable review from giving the ending away, and they hide
+things by different amounts:
+
+- **Whole review.** Tick **This review contains spoilers** and the review is not
+  drawn at all. A warning with a **Show review** button stands in its place, and
+  the text of the review only reaches the page once a reader asks for it.
+- **Single passage.** Wrap a phrase in double pipes, like
+  `||the butler did it||`, and it renders as a blurred pill inside the text. Click
+  it, or move to it with Tab and press Enter or Space, to reveal that one phrase.
+  The hidden words are kept from a screen reader until then, so the phrase is out
+  of reach of whoever is listening as well as whoever is looking.
+
+A blurred passage is a courtesy to the person reading over your shoulder, not a
+lock: its words stay in the page behind the blur, so a reader who goes looking
+can have them. A whole review behind the warning is the stronger of the two,
+because it is simply not there until it is opened.
+
+In a collapsed preview of a long review, inline spoilers are replaced by an
+ellipsis, so nothing is hidden in plain text before the review is opened.
+
+### Sharing
+
+A review is shared only when a profile URL has the **Reviews** section switched
+on, which it is not by default. See
+[URL/Profile Sharing](/guide/using-librislog/profile#url-profile-sharing). Your
+private notes and a book's description are never part of a shared profile, review
+switched on or not.
 
 ## Covers
 

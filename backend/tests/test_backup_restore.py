@@ -8,6 +8,7 @@ after each test so that failures in one test cannot leak into another.
 import json
 import os
 import sqlite3
+import tempfile
 import zipfile
 from collections.abc import Generator
 from io import BytesIO
@@ -1640,3 +1641,85 @@ def test_restore_high_water_comes_from_live_db_not_safety_snapshot(
         )
     finally:
         live.close()
+
+
+# ── New tables survive a backup and restore round trip ────────────────────────
+
+def _add_book_review_table(db_path: str, with_row: bool) -> None:
+    """Create a ``book_review`` table in a scratch DB, optionally with one row."""
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS book_review ("
+        "id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, user_id INTEGER NOT NULL, "
+        "title TEXT, body TEXT NOT NULL, quote TEXT, contains_spoiler BOOLEAN NOT NULL, "
+        "created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)"
+    )
+    if with_row:
+        conn.execute(
+            "INSERT INTO book_review (book_id, user_id, title, body, quote, "
+            "contains_spoiler, created_at, updated_at) VALUES "
+            "(1, 1, 'Keeper', 'Review body that must survive', NULL, 0, "
+            "'2026-01-01 00:00:00', '2026-01-02 00:00:00')"
+        )
+    conn.commit()
+    conn.close()
+
+
+def test_create_backup_includes_book_review_table(
+    tmp_db_path: str, backup_dirs: dict[str, str]
+) -> None:
+    """The review table rides along in the database file of a backup."""
+    _add_book_review_table(tmp_db_path, with_row=True)
+
+    data = br.create_backup(
+        database_url=f"sqlite:///{tmp_db_path}",
+        data_dir=backup_dirs["data_dir"],
+        covers_dir=backup_dirs["covers_dir"],
+        import_temp_dir=backup_dirs["import_temp_dir"],
+    )
+
+    extract_dir = Path(tempfile.mkdtemp())
+    with zipfile.ZipFile(BytesIO(data), "r") as zf:
+        zf.extractall(extract_dir)
+
+    conn = sqlite3.connect(extract_dir / "database.db")
+    rows = conn.execute("SELECT title FROM book_review").fetchall()
+    conn.close()
+    assert rows == [("Keeper",)]
+
+
+def test_restore_backup_restores_reviews(
+    tmp_db_path: str, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch
+) -> None:
+    """Reviews created before a backup are back in place after a restore."""
+    _add_book_review_table(tmp_db_path, with_row=True)
+
+    backup_bytes = br.create_backup(
+        database_url=f"sqlite:///{tmp_db_path}",
+        data_dir=backup_dirs["data_dir"],
+        covers_dir=backup_dirs["covers_dir"],
+        import_temp_dir=backup_dirs["import_temp_dir"],
+    )
+
+    # Wipe the review rows to simulate the live database losing them.
+    conn = sqlite3.connect(tmp_db_path)
+    conn.execute("DELETE FROM book_review")
+    conn.commit()
+    conn.close()
+
+    db_file = br._extract_db_path(f"sqlite:///{tmp_db_path}")
+    monkeypatch.setattr(br.engine, "dispose", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+
+    br.restore_backup(
+        backup_zip_bytes=backup_bytes,
+        database_url=f"sqlite:///{tmp_db_path}",
+        data_dir=backup_dirs["data_dir"],
+        covers_dir=backup_dirs["covers_dir"],
+        import_temp_dir=backup_dirs["import_temp_dir"],
+    )
+
+    conn = sqlite3.connect(db_file)
+    rows = conn.execute("SELECT title, body FROM book_review").fetchall()
+    conn.close()
+    assert rows == [("Keeper", "Review body that must survive")]

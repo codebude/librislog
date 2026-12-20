@@ -65,6 +65,8 @@ def _field_metadata(col: sa.Column):
 def _resolve_notes(col: sa.Column) -> str:
     note_parts = []
 
+    extra = _EXTRA_COLUMN_NOTES.get((col.table.name, col.name))
+
     if isinstance(col.type, UtcDateTime):
         note_parts.append("UTC")
 
@@ -93,6 +95,11 @@ def _resolve_notes(col: sa.Column) -> str:
             elif cls_name == "Le":
                 note_parts.append(f"≤ {item.le}")
 
+    # Written last so the meaning of a flag follows its default, as in
+    # "default False; true once a timezone was saved explicitly".
+    if extra:
+        note_parts.append(extra)
+
     return "; ".join(note_parts) if note_parts else ""
 
 
@@ -100,6 +107,40 @@ def _cardinality(col: sa.Column) -> str:
     if col.unique:
         return "o|" if col.nullable else "||"
     return "o{" if col.nullable else "|{"
+
+
+# Relations the column metadata cannot speak for: at most one child row per
+# parent, enforced by a compound unique constraint rather than a unique column.
+# Without this the ER diagram would read "one book, many reviews", which the
+# unique constraint on (book_id, user_id) rules out.
+_ONE_PER_PARENT = {("book", "book_review")}
+
+#: Explanations a column cannot carry in its own metadata: what a flag means in
+#: the running app. Keyed by `(table, column)`, appended to the generated
+#: notes. Without this table the generator would quietly drop the sentence the
+#: next time someone regenerates the page.
+_EXTRA_COLUMN_NOTES: dict[tuple[str, str], str] = {
+    (
+        "usersettings",
+        "timezone_configured",
+    ): "true once a timezone was saved explicitly, false means automatic detection on login",
+}
+
+#: Paragraph a table docstring does not cover, keyed by table: here, what the
+#: migration that added `timezone_configured` did to existing rows.
+_EXTRA_TABLE_NOTES: dict[str, str] = {
+    "usersettings": (
+        "On upgrade, existing non-UTC values are marked as configured, including "
+        "values that were auto-detected before this flag existed. Rows still on "
+        "the `UTC` default remain in automatic detection."
+    ),
+}
+
+
+def _er_cardinality(parent: str, child: str, col: sa.Column) -> str:
+    if (parent, child) in _ONE_PER_PARENT:
+        return "o|"
+    return _cardinality(col)
 
 
 def _generate_er_diagram(tables) -> str:
@@ -117,7 +158,7 @@ def _generate_er_diagram(tables) -> str:
                     rels.append((parent, child, col))
     card_map = {"||": "1:1", "|{": "1:N", "o|": "0..1", "o{": "0..N"}
     for parent, child, col in rels:
-        card = _cardinality(col)
+        card = _er_cardinality(parent, child, col)
         label = card_map.get(card, card)
         lines.append(f'    {parent} ||--{card} {child} : "{label}"')
     lines.append("")
@@ -165,6 +206,11 @@ def _generate_table_docs(tables) -> str:
             for uc in ucs:
                 col_names = ", ".join(c.name for c in uc.columns)
                 lines.append(f"**Unique constraint:** `({col_names})`: {uc.name}")
+
+        extra = _EXTRA_TABLE_NOTES.get(table.name)
+        if extra:
+            lines.append("")
+            lines.append(extra)
 
         lines.append("")
     return "\n".join(lines)
