@@ -1,6 +1,6 @@
 # Database Layout
 
-> _Auto-generated from SQLModel metadata on 2026-12-18._
+> _Auto-generated from SQLModel metadata on 2026-12-20._
 
 This page documents the LibrisLog database schema. It is intended for
 developers who need to understand the data model, write queries, or extend
@@ -79,7 +79,7 @@ erDiagram
         varchar(2) language
         varchar notes
         varchar blurb
-        integer rating
+        float rating
         varchar reading_status
         varchar acquisition_status
         varchar medium
@@ -297,7 +297,7 @@ A book in the user's library.
 | `language` | `VARCHAR(2)` |  |  |
 | `notes` | `VARCHAR` |  |  |
 | `blurb` | `VARCHAR` |  |  |
-| `rating` | `INTEGER` |  | ≥ 1; ≤ 5 |
+| `rating` | `FLOAT` |  | ≥ 1.0; ≤ 5.0 |
 | `reading_status` | `VARCHAR` | NOT NULL, INDEX | default `want_to_read` |
 | `acquisition_status` | `VARCHAR` | NOT NULL, INDEX | default `owned` |
 | `medium` | `VARCHAR` | INDEX |  |

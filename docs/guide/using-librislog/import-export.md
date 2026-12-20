@@ -102,6 +102,8 @@ When importing CSV, map source columns to LibrisLog fields:
 
 `acquisition_status` is required for imports. Map it to one of `owned`, `borrowed`, `digital_access`, `to_acquire`, or `not_owned_anymore`; use a transform when the source file uses different names.
 
+The optional `rating` field accepts whole numbers and decimals from 1.0 to 5.0; values are rounded to one decimal place on import (for example `4.25` becomes `4.3`). Exports write integral ratings without a decimal point (`4`) and fractional ratings with one decimal (`4.5`), so exported files re-import with the same values.
+
 The optional `medium` field can be mapped to `Print`, `eBook`, `Audiobook`, `Comic / Graphic Novel`, or `Magazine / Newspaper`. Existing exports include this field and preserve an unset medium as empty/null.
 
 `date_added` is importable too — useful when migrating from another tool so the original "added to library" dates are preserved (the LibrisLog JSON export includes it, so exports round-trip losslessly). If a row has no `date_added`, the import timestamp is used.

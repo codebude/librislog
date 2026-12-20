@@ -39,7 +39,7 @@ Each book card shows:
 - Cover image (or placeholder if no cover)
 - Title and author
 - Current reading progress (for "Currently Reading" books)
-- Star rating (for "Read" books)
+- Star rating with partial fill for fractional values (for "Read" books)
 
 ## Detail View
 
@@ -47,7 +47,7 @@ Clicking a book opens the detail dialog/drawer showing:
 - Full cover image
 - Complete metadata (title, subtitle, author, ISBN, publisher, year, pages, language, medium)
 - Reading status badge
-- Star rating (clickable to change)
+- Star rating (clickable and draggable to change, in 0.1 steps from 1.0 to 5.0; arrow keys fine-tune by 0.1, Shift+arrow by 0.5)
 - Reading progress slider (for books with page count)
 - Tags
 - Notes
