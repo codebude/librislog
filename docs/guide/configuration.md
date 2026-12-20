@@ -120,14 +120,138 @@ controlled by the proxy, not by LibrisLog.
 
 ## OIDC (Optional)
 
-| Variable | Description |
-|----------|-------------|
-| `OIDC_ENABLED` | Enable OIDC authentication (`true`/`false`) |
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `OIDC_ENABLED` | Enable OIDC authentication (`true`/`false`) | `false` |
 | `OIDC_AUTO_REDIRECT` | Redirect the login page straight to the provider. Only effective when `OIDC_ENABLED=true` and `PASSWORD_LOGIN_ENABLED=false`. Failed attempts return to the login page with an error instead of redirecting again. | `false` |
-| `OIDC_CLIENT_ID` | OIDC client ID |
-| `OIDC_CLIENT_SECRET` | OIDC client secret |
-| `OIDC_WELL_KNOWN_URL` | OIDC well-known configuration URL |
-| `OIDC_CALLBACK_BASE_URL` | Public origin the browser uses for the OIDC callback routes, for example `https://books.example.com`, without a path. Set it when the backend sees a different host than the browser, such as behind the Vite dev proxy, which rewrites `Host` to `localhost`. Leave it empty (the default) to build the callback URI from the request. |
+| `OIDC_CLIENT_ID` | OIDC client ID | (none) |
+| `OIDC_CLIENT_SECRET` | OIDC client secret | (none) |
+| `OIDC_WELL_KNOWN_URL` | OIDC well-known configuration URL | (none) |
+| `OIDC_CALLBACK_BASE_URL` | Public origin the browser uses for the OIDC callback routes, for example `https://books.example.com`, without a path. Set it when the backend sees a different host than the browser, such as behind the Vite dev proxy, which rewrites `Host` to `localhost`. Leave it empty (the default) to build the callback URI from the request. | (none) |
+| `OIDC_PROVIDER_ID` | Internal identifier that keys the stored account links. Changing it invalidates existing links. | `oidc` |
+| `OIDC_PROVIDER_NAME` | Display name of the provider on the login page. | `Single Sign-On` |
+| `OIDC_SCOPE` | OAuth scopes requested from the provider. | `openid email profile` |
+
+### Just-in-Time User Provisioning and Account Linking
+
+By default LibrisLog only signs in OIDC identities that are already linked to an account
+(manual linking from the profile page). The flags below add the optional automatic flows that
+run during the OIDC login callback, in this order:
+
+1. A known `(OIDC_PROVIDER_ID, subject)` link always wins and signs the user in. No other
+   lookup happens for that identity.
+2. `OIDC_AUTO_LINK_BY_EMAIL=true` links the identity to the existing account with the same
+   email address (case-insensitive match).
+3. `OIDC_AUTO_CREATE_USERS=true` creates a new account (SSO-only, with a random unusable
+   password) when no account matched.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `OIDC_AUTO_CREATE_USERS` | Create a LibrisLog account automatically on the first successful OIDC login when no account matches. | `false` |
+| `OIDC_AUTO_LINK_BY_EMAIL` | Link the OIDC identity automatically to the existing account with the same email address. | `false` |
+| `OIDC_REQUIRE_VERIFIED_EMAIL` | Require the provider's `email_verified` claim to be exactly the boolean `true` before auto-creating or auto-linking. A missing claim or a string such as `"true"` or `"false"` counts as not verified. | `true` |
+| `OIDC_ALLOWED_EMAIL_DOMAINS` | Comma-separated allow-list of email domains for auto-creation and auto-linking, for example `example.com, staff.example.org`. The domain after the last `@` must match one entry exactly (lowercased), so `evil-example.com` never matches `example.com`. Empty means no restriction. | (none) |
+
+::: warning Fail-closed defaults
+Both `OIDC_AUTO_CREATE_USERS` and `OIDC_AUTO_LINK_BY_EMAIL` default to `false` so upgrading
+an existing instance never unexpectedly opens registration or changes how accounts are
+linked. Review both flags before enabling them.
+:::
+
+::: warning Account linking security
+An account that already has an OIDC link is never re-linked automatically, so a provider
+account can never steal an identity that is already bound elsewhere. Only enable
+`OIDC_AUTO_LINK_BY_EMAIL` together with `OIDC_REQUIRE_VERIFIED_EMAIL=true` unless your
+provider guarantees that email addresses are owned by their users. Combining
+`OIDC_AUTO_LINK_BY_EMAIL=true` with `OIDC_REQUIRE_VERIFIED_EMAIL=false` logs a startup
+warning.
+:::
+
+### Configurable Claim Mapping
+
+The claim names LibrisLog reads from the (signature-validated) ID token are configurable. If
+an attribute claim (but never the identity claim) is absent from the ID token and JIT
+provisioning, auto-linking, or group mapping is enabled, LibrisLog falls back once to the
+provider's userinfo endpoint; endpoint values never overwrite ID token claims.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `OIDC_CLAIM_SUB` | Claim holding the stable external subject. Changing it invalidates existing account links, like changing `OIDC_PROVIDER_ID` does. | `sub` |
+| `OIDC_CLAIM_EMAIL` | Claim holding the email address. | `email` |
+| `OIDC_CLAIM_NAME` | Claim holding the full display name. | `name` |
+| `OIDC_CLAIM_USERNAME` | Claim holding the preferred username. Used as a fallback source for the account's first name; LibrisLog has no separate username field. | `preferred_username` |
+| `OIDC_CLAIM_GIVEN_NAME` | Claim holding the given name. | `given_name` |
+| `OIDC_CLAIM_FAMILY_NAME` | Claim holding the family name. | `family_name` |
+
+The verification claim itself is always the standard `email_verified` (see
+`OIDC_REQUIRE_VERIFIED_EMAIL` above).
+
+### Group-Based Role Mapping
+
+LibrisLog roles are `admin` and `user`. With group mapping enabled, LibrisLog reads the
+configured group claim and applies the mapping on every OIDC login, both for new and for
+existing linked accounts.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `OIDC_GROUP_MAPPING_ENABLED` | Enable group-based role assignment and role sync on login. | `false` |
+| `OIDC_GROUPS_CLAIM` | Claim holding the group memberships. Only a list of strings is honored; any other value (including a plain string) is treated as no groups. | `groups` |
+| `OIDC_GROUP_ROLE_MAPPING` | Comma-separated `group:role` pairs, for example `admins:admin,users:user`. Roles must be `admin` or `user`; invalid or duplicated entries abort startup. Group names are matched exactly and case-sensitively, and may themselves contain colons because the role is the part after the final colon, so `app:admins:admin` maps the group `app:admins` to the `admin` role. | (none) |
+| `OIDC_DEFAULT_ROLE` | Role for accounts without a mapped group, and the role of JIT-created accounts when group mapping is disabled. `user` or `admin`; invalid values abort startup. A startup warning is logged when this is `admin`. | `user` |
+
+Behavior and guard rails:
+
+- A group mapped to `admin` wins, then any group mapped to `user`, then `OIDC_DEFAULT_ROLE`.
+- Unmapped groups never grant privileges, so privilege escalation through untrusted or
+  unexpected claim values is impossible. Only explicitly configured group names matter.
+- The role is re-evaluated on every OIDC login, so removing a user from the admin group in
+  the identity provider demotes them in LibrisLog on their next login.
+- Role sync runs only when the configured groups claim is actually present in the provider
+  response (ID token or a successful userinfo fallback). If the claim is absent or the
+  userinfo endpoint could not be reached, the sync is skipped and existing roles are left
+  untouched, so a transient provider hiccup cannot demote admins. An explicitly present
+  empty list `[]` does sync the account down to `OIDC_DEFAULT_ROLE`.
+- The last remaining admin is never demoted by group sync. The demotion is an atomic
+  conditional database update that only applies while another admin exists, so concurrent
+  admin logins, across threads or worker processes, cannot jointly demote every admin. When
+  the guard blocks the demotion it is skipped and a warning is logged. Keep at least two
+  trusted admins mapped, or fix roles locally: an admin can change roles in the admin user
+  editor, and `PASSWORD_LOGIN_ENABLED=true` restores local password sign-in for
+  maintenance.
+- Recovery notes: JIT-provisioned accounts (including JIT-provisioned admins) have a random
+  unusable password, so flipping `PASSWORD_LOGIN_ENABLED=true` only helps accounts whose
+  password you actually know. The first-admin `/setup` form is offered only while no admin
+  account exists at all; it is not a recovery path while a demoted or unreachable admin
+  account still exists.
+
+### Example: Authentik as SSO-only Identity Provider
+
+```dotenv
+PASSWORD_LOGIN_ENABLED=false
+OIDC_ENABLED=true
+OIDC_CLIENT_ID=<Authentik application client ID>
+OIDC_CLIENT_SECRET=<Authentik application secret>
+OIDC_WELL_KNOWN_URL=https://authentik.example.com/application/o/librislog/.well-known/openid-configuration
+
+OIDC_AUTO_CREATE_USERS=true
+OIDC_AUTO_LINK_BY_EMAIL=true
+OIDC_REQUIRE_VERIFIED_EMAIL=true
+OIDC_ALLOWED_EMAIL_DOMAINS=example.com
+
+OIDC_CLAIM_EMAIL=email
+OIDC_CLAIM_NAME=name
+OIDC_GROUPS_CLAIM=groups
+
+OIDC_GROUP_MAPPING_ENABLED=true
+OIDC_GROUP_ROLE_MAPPING=librislog-admins:admin,librislog-users:user
+OIDC_DEFAULT_ROLE=user
+```
+
+In Authentik, add a group scope mapping to the LibrisLog provider so the `groups` claim
+lists the user's group names, and make sure the provider exposes `email` and
+`email_verified` in the ID token. Custom Authentik property mappings can be referenced
+through the `OIDC_CLAIM_*` variables.
+
 
 ## Password Reset / Email (Optional)
 
@@ -281,6 +405,7 @@ TELEMETRY_DISABLED=true
 
 - `API_KEY_ENCRYPTION_KEY` must be a real secret key (minimum 32 characters). Do not use the placeholder value from `.env.example`. If left as placeholder or set to a weak value, API key creation will fail.
 - When `OIDC_ENABLED=true`, all three OIDC variables must be set.
+- `OIDC_DEFAULT_ROLE` must be `user` or `admin`, every `OIDC_GROUP_ROLE_MAPPING` entry must be a `group:admin` or `group:user` pair, every `OIDC_CLAIM_*` and `OIDC_GROUPS_CLAIM` must be non-empty, and every `OIDC_ALLOWED_EMAIL_DOMAINS` entry must be a bare domain. Any of these set to an invalid value stops the backend from starting.
 - `GOOGLE_BOOKS_API_KEY` and `HARDCOVER_APP_API_TOKEN` are optional. See [API Keys](/guide/api-keys) for how to obtain them. The app runs fine without them using Open Library, BnF, Inventaire, the Deutsche Nationalbibliothek, and the Library of Congress. `.env.example` sets `HARDCOVER_IMPORT_SEARCH_ENABLED` and `GOOGLE_BOOKS_IMPORT_SEARCH_ENABLED` to `false`; set either to `true` once its credential is configured.
 - At least one book import source must be able to answer. Disabling every source, or enabling only Hardcover and Google Books without their credentials, stops the backend from starting.
 
