@@ -1,3 +1,4 @@
+import csv
 import io
 import json
 import zipfile
@@ -746,3 +747,38 @@ def test_data_import_preview_file_not_found(client: TestClient, monkeypatch: Mon
     )
     assert resp.status_code == 404
     assert resp.json()["detail"] == "Import file not found."
+
+
+def test_data_export_rating_formatting(client: TestClient) -> None:
+    for title, rating in [("Decimal Book", 4.5), ("Whole Book", 4)]:
+        create_resp = client.post(
+            "/api/books",
+            json={
+                "title": title,
+                "author": "Frank Herbert",
+                "page_count": 412,
+                "reading_status": "read",
+                "rating": rating,
+            },
+        )
+        assert create_resp.status_code == 201
+
+    export_resp = client.post(
+        "/api/data/export", json={"datasets": ["books"], "format": "json"}
+    )
+    assert export_resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(export_resp.content), "r") as zf:
+        books = json.loads(zf.read("books.json"))
+    by_title = {b["title"]: b["rating"] for b in books}
+    assert by_title["Decimal Book"] == 4.5
+    assert by_title["Whole Book"] == 4.0
+
+    export_resp = client.post(
+        "/api/data/export", json={"datasets": ["books"], "format": "csv"}
+    )
+    assert export_resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(export_resp.content), "r") as zf:
+        rows = list(csv.DictReader(io.StringIO(zf.read("books.csv").decode())))
+    by_title_csv = {r["title"]: r["rating"] for r in rows}
+    assert by_title_csv["Decimal Book"] == "4.5"
+    assert by_title_csv["Whole Book"] == "4"
