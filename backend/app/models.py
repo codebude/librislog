@@ -402,6 +402,40 @@ class ReadingProgress(SQLModel, table=True):
     )
 
 
+class BookReview(SQLModel, table=True):
+    """A markdown review written by the owner of a book.
+
+    Lives in its own table instead of on ``book`` so the review keeps its own
+    lifecycle: the book row, its exports, and the edit form stay untouched, and a
+    review can be exposed on a public profile without ever putting the private
+    ``notes`` or ``blurb`` fields in reach.
+
+    At most one review exists per book (and therefore per owner, since a book
+    row is owned by exactly one user), enforced by a unique constraint.
+    """
+
+    __tablename__: str = "book_review"
+    __table_args__ = (
+        sa.UniqueConstraint("book_id", "user_id", name="uq_book_review_book_id_user_id"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: int = Field(foreign_key="book.id", index=True)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    title: Optional[str] = Field(default=None, max_length=200)
+    body: str = Field(max_length=50_000)
+    quote: Optional[str] = Field(default=None, max_length=2_000)
+    contains_spoiler: bool = Field(default=False)
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime, default=utcnow)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime, default=utcnow, onupdate=utcnow)
+    )
+
+
 class OidcLink(SQLModel, table=True):
     """Links an OIDC identity to a local user account."""
 

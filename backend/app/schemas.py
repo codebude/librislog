@@ -77,6 +77,54 @@ class ReadingProgressLatest(SQLModel):
     current_page: int
 
 
+REVIEW_TITLE_MAX_LENGTH = 200
+REVIEW_BODY_MAX_LENGTH = 50_000
+REVIEW_QUOTE_MAX_LENGTH = 2_000
+
+
+class BookReviewWrite(SQLModel):
+    """Request body to create or replace the review of a book.
+
+    The body is stored verbatim as markdown (only a whitespace-only body is
+    rejected), so the author's formatting survives a round trip. The optional
+    title and quote are stripped, and an all-whitespace value becomes ``None``
+    instead of an empty string.
+    """
+
+    title: Optional[str] = Field(default=None, max_length=REVIEW_TITLE_MAX_LENGTH)
+    body: str = Field(max_length=REVIEW_BODY_MAX_LENGTH)
+    quote: Optional[str] = Field(default=None, max_length=REVIEW_QUOTE_MAX_LENGTH)
+    contains_spoiler: bool = False
+
+    @field_validator("title", "quote")
+    @classmethod
+    def strip_optional_text(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+    @field_validator("body")
+    @classmethod
+    def require_non_empty_body(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("A review needs a non-empty body.")
+        return value
+
+
+class BookReviewRead(SQLModel):
+    """Response schema for a single book review."""
+
+    id: int
+    book_id: int
+    title: Optional[str] = None
+    body: str
+    quote: Optional[str] = None
+    contains_spoiler: bool
+    created_at: datetime
+    updated_at: datetime
+
+
 class BookCreate(SQLModel):
     """Request body to create a new book."""
 
@@ -976,6 +1024,7 @@ class PublicProfileSectionKey(str, Enum):
     last_read = "last_read"
     reading_timeline = "reading_timeline"
     full_library = "full_library"
+    reviews = "reviews"
     statistics = "statistics"
 
 
@@ -1087,6 +1136,25 @@ class PublicProfileBook(SQLModel):
     date_finished: Optional[datetime] = None
 
 
+class PublicProfileReview(SQLModel):
+    """Public-safe review whitelisted for public profiles.
+
+    Built field by field from the review row plus the safe subset of its book,
+    so a private ``notes`` or ``blurb`` value can never ride along.
+    """
+
+    book_id: int
+    book_title: str
+    book_authors: list[str] = Field(default_factory=list)
+    cover_url: Optional[str] = None
+    rating: Optional[float] = None
+    title: Optional[str] = None
+    body: str
+    quote: Optional[str] = None
+    contains_spoiler: bool = False
+    updated_at: datetime
+
+
 class PublicProfileResponse(SQLModel):
     """Data returned by the public profile endpoint.
 
@@ -1100,6 +1168,7 @@ class PublicProfileResponse(SQLModel):
     expires_at: Optional[datetime] = None
     visibility_config: PublicProfileVisibilityConfig
     books: list[PublicProfileBook] = Field(default_factory=list)
+    reviews: list[PublicProfileReview] = Field(default_factory=list)
     statistics: Optional[dict[str, Any]] = None
 
 
