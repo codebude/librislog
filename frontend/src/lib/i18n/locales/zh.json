@@ -532,6 +532,13 @@
     "cannotChangeOwnRole": "你不能更改自己的管理员角色。",
     "requiredFieldError": "请填写所有必填字段。",
     "selfDeleteHint": "要删除自己的账户，请使用“个人资料” > “危险区域”。",
+    "signInLabel": "登录方式",
+    "signInPassword": "密码",
+    "signInPasswordHint": "该账户可以使用本地密码登录。",
+    "signInOidc": "SSO",
+    "signInOidcHint": "该账户已关联单点登录服务商。",
+    "signInNone": "无",
+    "signInNoneHint": "该账户目前既不能用密码登录，也不能用单点登录。",
     "backup": {
       "title": "备份",
       "description": "下载包含所有图书、封面和数据的完整备份。",

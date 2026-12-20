@@ -4,6 +4,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
+from sqlalchemy import event
 from sqlmodel import Session, select
 
 from app.auth import (
@@ -13,6 +14,7 @@ from app.auth import (
     hash_api_key,
     require_user_by_api_key,
 )
+from app.config import settings
 from app.database import get_session
 from app.main import app
 from app.models import ApiKey, Book, OidcLink, ReadingProgress, Tag, User, UserRole, UserSettings
@@ -556,6 +558,144 @@ def test_users_list_returns_users(client: TestClient) -> None:
     data = resp.json()
     assert len(data) >= 1
     assert data[0]["email"] == "test@example.com"
+
+
+# ── Sign-in method visibility (admin user list) ──────────────────────────────
+
+
+def _make_sign_in_user(
+    session: Session,
+    email: str,
+    *,
+    with_password: bool,
+    oidc_sub: str | None = None,
+) -> User:
+    """Create a user with, or without, a local password and an OIDC link."""
+    user = User(
+        firstname=email.split("@", 1)[0].title(),
+        lastname="Signin",
+        email=email,
+        role=UserRole.user,
+        hashed_password=get_password_hash("Str0ngPassw0rd!") if with_password else "",
+    )
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+    if oidc_sub is not None:
+        session.add(
+            OidcLink(
+                user_id=user.id,
+                provider_id=settings.oidc_provider_id,
+                oidc_sub=oidc_sub,
+                oidc_email=email,
+            )
+        )
+        session.commit()
+    return user
+
+
+def _sign_in_flags(users: list[dict[str, object]]) -> dict[str, tuple[bool, bool]]:
+    """Map each email in an admin user payload to its (password, oidc) flags."""
+    return {
+        str(user["email"]): (
+            bool(user["has_local_password"]),
+            bool(user["has_oidc_linked"]),
+        )
+        for user in users
+    }
+
+
+def test_users_list_reports_sign_in_methods(client: TestClient, session: Session) -> None:
+    """Each row states whether a password and whether an OIDC link exists."""
+    _make_sign_in_user(session, "password-only@example.com", with_password=True)
+    _make_sign_in_user(
+        session, "password-and-oidc@example.com", with_password=True, oidc_sub="sub-both"
+    )
+    _make_sign_in_user(
+        session, "sso-only@example.com", with_password=False, oidc_sub="sub-sso-only"
+    )
+    _make_sign_in_user(session, "no-method@example.com", with_password=False)
+
+    resp = client.get("/api/users")
+    assert resp.status_code == 200
+    flags = _sign_in_flags(resp.json())
+
+    assert flags["password-only@example.com"] == (True, False)
+    assert flags["password-and-oidc@example.com"] == (True, True)
+    # A provisioned single sign-on account stores an empty hash, not a hash.
+    assert flags["sso-only@example.com"] == (False, True)
+    assert flags["no-method@example.com"] == (False, False)
+
+
+def test_users_list_reads_oidc_links_in_a_single_query(
+    client: TestClient, session: Session
+) -> None:
+    """The link lookup must not become one query per user."""
+    for index in range(4):
+        _make_sign_in_user(
+            session, f"bulk-{index}@example.com", with_password=False, oidc_sub=f"sub-bulk-{index}"
+        )
+
+    statements: list[str] = []
+
+    def record_statement(
+        _conn: object, _cursor: object, statement: str, *_args: object
+    ) -> None:
+        statements.append(statement)
+
+    engine = session.get_bind()
+    event.listen(engine, "before_cursor_execute", record_statement)
+    try:
+        assert client.get("/api/users").status_code == 200
+    finally:
+        event.remove(engine, "before_cursor_execute", record_statement)
+
+    link_queries = [statement for statement in statements if "oidclink" in statement]
+    # One query for the whole page, no matter how many users it lists.
+    assert len(link_queries) == 1, statements
+
+
+def test_users_create_reports_local_password(client: TestClient) -> None:
+    """A created user always arrives with the password the admin just set."""
+    resp = client.post(
+        "/api/users",
+        json={
+            "firstname": "Created",
+            "lastname": "Signin",
+            "email": "created@example.com",
+            "password": "Str0ngPassw0rd!",
+            "role": "user",
+        },
+    )
+
+    assert resp.status_code == 201
+    user = resp.json()["user"]
+    assert user["has_local_password"] is True
+    assert user["has_oidc_linked"] is False
+
+
+def test_users_update_reports_sign_in_methods(client: TestClient, session: Session) -> None:
+    """Setting a password on a single sign-on account is visible at once."""
+    user = _make_sign_in_user(
+        session, "repaired@example.com", with_password=False, oidc_sub="sub-repaired"
+    )
+    assert user.id is not None
+
+    resp = client.patch(f"/api/users/{user.id}", json={"password": "Str0ngPassw0rd!"})
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["email"] == "repaired@example.com"
+    assert data["has_local_password"] is True
+    assert data["has_oidc_linked"] is True
+
+
+def test_current_user_payload_keeps_sign_in_methods_internal(client: TestClient) -> None:
+    """The flags belong to the admin view, not to what a user reads about themselves."""
+    me = client.get("/api/auth/me").json()
+
+    assert "has_local_password" not in me
+    assert "has_oidc_linked" not in me
 
 
 def test_users_update_user_not_found(client: TestClient) -> None:

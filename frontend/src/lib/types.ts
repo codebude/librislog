@@ -246,6 +246,10 @@ export interface User {
 	role: UserRole;
 	created_at: string;
 	avatar_url: string | null;
+	/** Admin list only: the account has a usable local password. */
+	has_local_password?: boolean;
+	/** Admin list only: the account owns a single sign-on link. */
+	has_oidc_linked?: boolean;
 }
 
 export interface UserCreateResponse {

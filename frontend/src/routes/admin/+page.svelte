@@ -264,6 +264,24 @@
 										<div>
 											<p class="font-semibold">{user.firstname} {user.lastname}</p>
 											<p class="text-sm text-base-content/70">{user.email} - {user.role}</p>
+											<p class="mt-1 flex flex-wrap items-center gap-1">
+												<span class="text-xs text-base-content/60">{$_('admin.signInLabel')}</span>
+												{#if user.has_local_password}
+													<span class="badge badge-sm badge-outline" title={$_('admin.signInPasswordHint')}>
+														{$_('admin.signInPassword')}
+													</span>
+												{/if}
+												{#if user.has_oidc_linked}
+													<span class="badge badge-sm badge-info badge-outline" title={$_('admin.signInOidcHint')}>
+														{$_('admin.signInOidc')}
+													</span>
+												{/if}
+												{#if user.has_local_password === false && user.has_oidc_linked === false}
+													<span class="badge badge-sm badge-ghost" title={$_('admin.signInNoneHint')}>
+														{$_('admin.signInNone')}
+													</span>
+												{/if}
+											</p>
 											{#if $currentUser?.id === user.id}
 												<p class="text-xs text-base-content/60 mt-1">{$_('admin.selfDeleteHint')}</p>
 											{/if}

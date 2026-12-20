@@ -532,6 +532,13 @@
     "cannotChangeOwnRole": "Tu ne peux pas modifier ton propre rôle d'administrateur.",
     "requiredFieldError": "Veuillez remplir tous les champs obligatoires.",
     "selfDeleteHint": "Pour supprimer ton propre compte, utilise Profil > Zone de danger.",
+    "signInLabel": "Connexion",
+    "signInPassword": "Mot de passe",
+    "signInPasswordHint": "Ce compte peut se connecter avec un mot de passe local.",
+    "signInOidc": "SSO",
+    "signInOidcHint": "Ce compte est lié à un fournisseur d'authentification unique.",
+    "signInNone": "Aucun",
+    "signInNoneHint": "Ce compte ne peut actuellement se connecter ni avec un mot de passe ni avec l'authentification unique.",
     "backup": {
       "title": "Sauvegarde",
       "description": "Télécharge une sauvegarde complète de ta bibliothèque, y compris les livres, couvertures et données.",
