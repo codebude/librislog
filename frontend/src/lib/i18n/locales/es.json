@@ -612,6 +612,8 @@
     "linkStartFailed": "No se pudo iniciar la vinculación",
     "unlinkSuccess": "Cuenta desvinculada",
     "unlinkFailed": "No se pudo desvincular la cuenta",
+    "unlinkBlockedPasswordDisabled": "El acceso con contraseña está desactivado en esta instancia y la vinculación automática de cuentas está apagada, así que desvincular la cuenta te dejaría sin acceso.",
+    "unlinkBlockedNoPassword": "Esta cuenta no tiene contraseña propia y la vinculación automática de cuentas está apagada, así que desvincular la cuenta te dejaría sin acceso. Define antes una contraseña o pídeselo a la administración.",
     "signingIn": "Iniciando sesión...",
     "linkingAccount": "Vinculando cuenta..."
   },

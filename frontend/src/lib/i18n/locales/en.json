@@ -612,6 +612,8 @@
     "linkStartFailed": "Could not start account linking",
     "unlinkSuccess": "Account unlinked",
     "unlinkFailed": "Could not unlink account",
+    "unlinkBlockedPasswordDisabled": "Password login is disabled on this instance and automatic account linking is turned off, so unlinking would leave you with no way to sign in.",
+    "unlinkBlockedNoPassword": "This account has no password of its own and automatic account linking is turned off, so unlinking would leave you with no way to sign in. Set a password first, or ask an administrator.",
     "signingIn": "Signing you in...",
     "linkingAccount": "Linking account..."
   },

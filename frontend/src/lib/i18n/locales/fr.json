@@ -612,6 +612,8 @@
     "linkStartFailed": "Impossible de démarrer la liaison",
     "unlinkSuccess": "Compte délié",
     "unlinkFailed": "Impossible de délier le compte",
+    "unlinkBlockedPasswordDisabled": "La connexion par mot de passe est désactivée sur cette instance et la liaison automatique des comptes est désactivée, donc délier le compte te laisserait sans moyen de te connecter.",
+    "unlinkBlockedNoPassword": "Ce compte n'a pas de mot de passe local et la liaison automatique des comptes est désactivée, donc délier le compte te laisserait sans moyen de te connecter. Définis d'abord un mot de passe ou demande à l'administration.",
     "signingIn": "Connexion en cours...",
     "linkingAccount": "Liaison du compte..."
   },

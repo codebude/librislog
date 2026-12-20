@@ -799,6 +799,8 @@ class OidcLinkRead(SQLModel):
     provider_name: Optional[str] = None
     oidc_email: Optional[str] = None
     oidc_name: Optional[str] = None
+    can_unlink: bool = True
+    unlink_blocked_reason: Optional[str] = None
 
 
 class OidcLoginResponse(SQLModel):

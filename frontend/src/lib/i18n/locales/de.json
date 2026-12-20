@@ -612,6 +612,8 @@
     "linkStartFailed": "Konto-Verknüpfung konnte nicht gestartet werden",
     "unlinkSuccess": "Konto-Verknüpfung entfernt",
     "unlinkFailed": "Konto-Verknüpfung konnte nicht entfernt werden",
+    "unlinkBlockedPasswordDisabled": "Die Passwortanmeldung ist auf dieser Instanz deaktiviert und die automatische Konto-Verknüpfung ist ausgeschaltet. Ohne Verknüpfung könntest du dich nicht mehr anmelden.",
+    "unlinkBlockedNoPassword": "Dieses Konto hat kein eigenes Passwort und die automatische Konto-Verknüpfung ist ausgeschaltet. Ohne Verknüpfung könntest du dich nicht mehr anmelden. Setze zuerst ein Passwort oder frage die Administration.",
     "signingIn": "Anmeldung läuft...",
     "linkingAccount": "Konto wird verknüpft..."
   },

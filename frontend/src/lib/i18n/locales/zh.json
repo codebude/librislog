@@ -612,6 +612,8 @@
     "linkStartFailed": "无法开始账户关联",
     "unlinkSuccess": "已取消关联",
     "unlinkFailed": "无法取消账户关联",
+    "unlinkBlockedPasswordDisabled": "此实例已停用密码登录，自动关联账户也已关闭，取消关联后你将无法登录。",
+    "unlinkBlockedNoPassword": "此账户没有本地密码，自动关联账户也已关闭，取消关联后你将无法登录。请先设置密码，或联系管理员。",
     "signingIn": "正在登录...",
     "linkingAccount": "正在关联账户..."
   },

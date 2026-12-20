@@ -1,17 +1,16 @@
 """OIDC SSO endpoints: login, callback, link, unlink, and status."""
 
 import logging
-import secrets
 import threading
 from urllib.parse import quote_plus, urlparse, urlunsplit
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, func, select
 
-from app.auth import get_password_hash, require_user
+from app.auth import require_user
 from app.auth import start_browser_session
 from app.database import get_session
 from app.models import AvatarSource, OidcLink, User, UserRole, UserSettings
@@ -60,6 +59,43 @@ def _provider_name() -> str:
 def _provider_id() -> str:
     """Return the configured OIDC provider identifier."""
     return settings.oidc_provider_id
+
+
+# Human-readable reasons for a blocked unlink, keyed by the code the guard and
+# the profile API return. Both codes mean the same thing to the user: unlinking
+# here and now would leave them with no way back into the account.
+UNLINK_BLOCK_MESSAGES: dict[str, str] = {
+    "password_login_disabled": (
+        "Unlinking your single sign-on account would lock you out. Password login "
+        "is disabled on this LibrisLog instance and automatic account linking is "
+        "turned off, so there would be no way left to sign in. An administrator can "
+        "enable password login or automatic account linking."
+    ),
+    "no_local_password": (
+        "Unlinking your single sign-on account would lock you out. This account has "
+        "no local password and automatic account linking is turned off, so there "
+        "would be no way left to sign in. Set a password under Profile > Profile "
+        "details first, or ask an administrator to enable automatic account linking."
+    ),
+}
+
+
+def oidc_unlink_block_reason(user: User) -> str | None:
+    """Return why unlinking *user*'s single sign-on link would lock them out.
+
+    Unlinking is safe when another way back into the account exists: signing in
+    with a local password, or having the next single sign-on login relink the
+    account automatically through its verified email address. The empty hash a
+    freshly provisioned single sign-on account carries is the marker for "no
+    local password" (see app.auth.verify_password).
+    """
+    if settings.oidc_auto_link_by_email:
+        return None
+    if not settings.password_login_enabled:
+        return "password_login_disabled"
+    if not user.hashed_password:
+        return "no_local_password"
+    return None
 
 
 def _identity_sub(claims: dict) -> str | None:
@@ -369,9 +405,10 @@ def _resolve_linked_or_provisioned_user(
         lastname=lastname,
         email=email,
         role=_provisioned_role(claims),
-        # JIT users are SSO-only: a strong random unusable password so local
-        # password login can never succeed for them until one is set.
-        hashed_password=get_password_hash(secrets.token_urlsafe(48)),
+        # A single sign-on account starts with no local password. The empty
+        # string is the marker: verify_password() refuses it outright, so local
+        # login can never succeed until the owner or an administrator sets one.
+        hashed_password="",
     )
     # Single transaction: flush assigns the id, and the account, its settings,
     # and its link commit together. An IntegrityError (email uniqueness race
@@ -735,19 +772,34 @@ def oidc_link_status(
     current_user: User = Depends(require_user),
     session: Session = Depends(get_session),
 ) -> OidcLinkRead:
-    """Return the OIDC link status for the current user."""
+    """Return the OIDC link status for the current user.
+
+    ``can_unlink`` and ``unlink_blocked_reason`` tell the profile page whether
+    the unlink action would lock the user out, so it can disable the button
+    before the user ever clicks it instead of showing a rejected request.
+    """
+    block_reason = oidc_unlink_block_reason(current_user)
+    can_unlink = block_reason is None
+
     if not oidc_is_enabled():
-        return OidcLinkRead(linked=False)
+        return OidcLinkRead(linked=False, can_unlink=can_unlink, unlink_blocked_reason=block_reason)
 
     link = session.exec(select(OidcLink).where(OidcLink.user_id == current_user.id)).first()
     if not link:
-        return OidcLinkRead(linked=False, provider_name=_provider_name())
+        return OidcLinkRead(
+            linked=False,
+            provider_name=_provider_name(),
+            can_unlink=can_unlink,
+            unlink_blocked_reason=block_reason,
+        )
 
     return OidcLinkRead(
         linked=True,
         provider_name=_provider_name(),
         oidc_email=link.oidc_email,
         oidc_name=link.oidc_name,
+        can_unlink=can_unlink,
+        unlink_blocked_reason=block_reason,
     )
 
 
@@ -906,6 +958,17 @@ def oidc_unlink(
     assert current_user.id is not None
     link = session.exec(select(OidcLink).where(OidcLink.user_id == current_user.id)).first()
     if link:
+        reason = oidc_unlink_block_reason(current_user)
+        if reason is not None:
+            logger.warning(
+                "OIDC unlink refused to avoid a lockout: reason=%s user_id=%s",
+                reason,
+                current_user.id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=UNLINK_BLOCK_MESSAGES[reason],
+            )
         session.delete(link)
 
     oidc_image = get_user_image(session, current_user.id, VARIANT_OIDC)

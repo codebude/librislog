@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from app.auth import verify_password
+from app.auth import get_password_hash, verify_password
 from app.config import Settings, settings
 from app.models import OidcLink, User, UserRole, UserSettings
 from app.oidc_provisioning import (
@@ -323,7 +323,7 @@ def test_callback_auto_create_refuses_existing_email_when_link_disabled(
     assert _is_login_error(response, "already+belongs")
 
 
-def test_callback_jit_user_has_unusable_password(
+def test_callback_jit_user_has_no_local_password(
     client: TestClient, session: Session, monkeypatch: MonkeyPatch
 ) -> None:
     _enable_oidc(monkeypatch)
@@ -337,10 +337,51 @@ def test_callback_jit_user_has_unusable_password(
 
     user = session.exec(select(User).where(User.email == "pw@example.com")).first()
     assert user is not None
-    assert user.hashed_password
-    # The random JIT password cannot be guessed from anything the provider sent.
+    # The empty hash is the SSO-only marker: nothing can be verified against it.
+    assert user.hashed_password == ""
     for guess in ("pw", "pw@example.com", "password", ""):
         assert not verify_password(guess, user.hashed_password)
+
+
+def test_verify_password_rejects_empty_hash_without_raising() -> None:
+    """An account without a local password declines every password, cleanly."""
+    assert verify_password("pw", "") is False
+    assert verify_password("", "") is False
+
+
+def test_sso_only_account_cannot_log_in_with_a_password(
+    client: TestClient, session: Session, monkeypatch: MonkeyPatch
+) -> None:
+    """Password login stays closed for a provisioned account until one is set."""
+    _enable_oidc(monkeypatch)
+    monkeypatch.setattr(settings, "oidc_auto_create_users", True)
+    fake = FakeOidcClient(
+        {"userinfo": {"sub": "login-sub", "email": "sso-only@example.com", "email_verified": True}}
+    )
+    _install_client(monkeypatch, fake)
+
+    assert _callback(client).status_code == 302
+
+    for guess in ("", "sso-only@example.com", "anything"):
+        response = client.post(
+            "/api/auth/login",
+            json={"email": "sso-only@example.com", "password": guess},
+        )
+        assert response.status_code == 401
+
+    # An administrator (or the owner through the profile form) setting a real
+    # password is what opens the door again.
+    user = session.exec(select(User).where(User.email == "sso-only@example.com")).first()
+    assert user is not None
+    user.hashed_password = get_password_hash("Str0ngPassw0rd!")
+    session.add(user)
+    session.commit()
+
+    response = client.post(
+        "/api/auth/login",
+        json={"email": "sso-only@example.com", "password": "Str0ngPassw0rd!"},
+    )
+    assert response.status_code == 200
 
 
 def test_callback_auto_create_requires_email_when_enabled(

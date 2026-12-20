@@ -71,7 +71,14 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     """Verify a plain-text password against a stored hash.
 
     Tries bcrypt first, then pbkdf2_sha256 for backward compatibility.
+
+    An empty stored hash means the account has no local password at all (a
+    single sign-on account created on first login), so no password can match
+    it. Return False directly: handing an empty string to the hash contexts
+    raises rather than declining.
     """
+    if not hashed_password:
+        return False
     for context in (bcrypt_context, fallback_context):
         try:
             if context.verify(plain_password, hashed_password):

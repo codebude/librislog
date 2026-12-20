@@ -357,6 +357,10 @@ export interface OidcLinkStatus {
 	provider_name: string | null;
 	oidc_email: string | null;
 	oidc_name: string | null;
+	/** False when unlinking would leave the account with no way to sign in. */
+	can_unlink?: boolean;
+	/** Why the unlink is blocked: 'password_login_disabled' or 'no_local_password'. */
+	unlink_blocked_reason?: string | null;
 }
 
 export interface DailyPages {
