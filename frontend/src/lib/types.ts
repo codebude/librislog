@@ -407,6 +407,26 @@ export interface ReadingSessionInput {
 	date_finished?: string | null;
 }
 
+/** A stored markdown review of a book (at most one per book). */
+export interface BookReview {
+	id: number;
+	book_id: number;
+	title: string | null;
+	body: string;
+	quote: string | null;
+	contains_spoiler: boolean;
+	created_at: string;
+	updated_at: string;
+}
+
+/** Request body that creates or replaces a book review. */
+export interface BookReviewWrite {
+	title?: string | null;
+	body: string;
+	quote?: string | null;
+	contains_spoiler?: boolean;
+}
+
 export interface SessionMutationResponse {
 	session: ReadingSession;
 	book: Book;
@@ -595,6 +615,7 @@ export type PublicProfileSectionKey =
 	| 'last_read'
 	| 'reading_timeline'
 	| 'full_library'
+	| 'reviews'
 	| 'statistics';
 
 export type PublicProfileStatisticsKey =
@@ -665,6 +686,19 @@ export interface PublicProfileBook {
 	date_finished: string | null;
 }
 
+export interface PublicProfileReview {
+	book_id: number;
+	book_title: string;
+	book_authors: string[];
+	cover_url: string | null;
+	rating: number | null;
+	title: string | null;
+	body: string;
+	quote: string | null;
+	contains_spoiler: boolean;
+	updated_at: string;
+}
+
 export interface PublicProfileResponse {
 	owner: PublicProfileUserInfo;
 	audience: PublicProfileAudience;
@@ -672,6 +706,7 @@ export interface PublicProfileResponse {
 	expires_at: string | null;
 	visibility_config: PublicProfileVisibilityConfig;
 	books: PublicProfileBook[];
+	reviews: PublicProfileReview[];
 	statistics: Record<string, unknown> | null;
 }
 
