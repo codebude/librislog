@@ -22,7 +22,7 @@ export interface Book {
 	tags: string | null;
 	notes: string | null;
 	blurb: string | null;
-	rating: number | null; // 1–5
+	rating: number | null; // 1.0-5.0 in 0.1 steps
 	reading_status: ReadingStatus;
 	acquisition_status: AcquisitionStatus;
 	medium: Medium | null;

@@ -155,6 +155,8 @@
     "loadingEllipsis": "...",
     "starLabel": "{star} {star, plural, one {étoile} other {étoiles}}",
     "clickToRate": "Clique sur une étoile pour noter",
+    "starRatingValue": "{value} étoiles sur 5",
+    "clearRating": "Effacer la note",
     "confirmPassword": "Confirmer le mot de passe",
     "passwordsDoNotMatch": "Les mots de passe ne correspondent pas",
     "actionFailed": "{action} a échoué",
@@ -403,7 +405,8 @@
       "combine": "Tu peux combiner plusieurs préfixes ; les résultats doivent correspondre à tous.",
       "negate": "Préfixe tout terme par - pour l'exclure, p. ex. tag:cars -tag:audi.",
       "possessionValues": "clés de possession : owned, borrowed, digital_access, to_acquire, not_owned_anymore ; les libellés localisés sont également acceptés",
-      "mediumValues": "clés de format : print, ebook, audiobook, comic_graphic_novel, magazine_newspaper ; les libellés localisés sont également acceptés"
+      "mediumValues": "clés de format : print, ebook, audiobook, comic_graphic_novel, magazine_newspaper ; les libellés localisés sont également acceptés",
+      "ratingValues": "rating : valeurs exactes et comparaisons, p. ex. rating:4.5, rating:>=4.5"
     }
   },
   "languages": {

@@ -155,6 +155,8 @@
     "loadingEllipsis": "...",
     "starLabel": "{star} star",
     "clickToRate": "Click a star to rate",
+    "starRatingValue": "{value} out of 5 stars",
+    "clearRating": "Clear rating",
     "confirmPassword": "Confirm password",
     "passwordsDoNotMatch": "Passwords do not match",
     "actionFailed": "{action} failed",
@@ -403,7 +405,8 @@
       "combine": "You can combine multiple prefixes; results must match all of them.",
       "negate": "Prefix any term with - to exclude it, e.g. tag:cars -tag:audi.",
       "possessionValues": "possession keys: owned, borrowed, digital_access, to_acquire, not_owned_anymore; localized labels are also accepted",
-      "mediumValues": "medium keys: print, ebook, audiobook, comic_graphic_novel, magazine_newspaper; localized labels are also accepted"
+      "mediumValues": "medium keys: print, ebook, audiobook, comic_graphic_novel, magazine_newspaper; localized labels are also accepted",
+      "ratingValues": "rating: exact values and comparisons, e.g. rating:4.5, rating:>=4.5"
     }
   },
   "languages": {

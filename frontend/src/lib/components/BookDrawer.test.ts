@@ -202,7 +202,7 @@ describe('BookDrawer', () => {
 
 	it('has rating selector', () => {
 		render(BookDrawer, { props: { book: mockBook, open: true } });
-		expect(screen.getAllByRole('radio')).toHaveLength(5);
+		expect(screen.getByRole('slider')).toBeInTheDocument();
 	});
 
 	it('has cover picker', () => {

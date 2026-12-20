@@ -34,6 +34,9 @@ describe('SearchHelp', () => {
 		expect(dialog).toHaveTextContent('tag');
 		expect(dialog).toHaveTextContent('language');
 		expect(dialog).toHaveTextContent('possession');
+		expect(dialog).toHaveTextContent('rating');
+		expect(dialog).toHaveTextContent('rating:>=4.5');
+		expect(dialog).toHaveTextContent('rating: exact values and comparisons');
 		expect(dialog).toHaveTextContent('notes');
 		expect(dialog).toHaveTextContent('description');
 	});

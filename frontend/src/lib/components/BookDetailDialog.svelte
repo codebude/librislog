@@ -391,17 +391,76 @@
 		}
 	}
 
-	async function saveRating(newRating: number) {
+	// Rating saves are serialized and coalesced per book: at most one PATCH
+	// per book is in flight; rapid commits overwrite a single queued value
+	// instead of firing concurrent requests. Each book's confirmed baseline
+	// lives in its own state entry, so a failure for one book can never
+	// revert (or be overwritten by) another book's value, and responses
+	// always settle on the newest user intent.
+	type RatingSaveState = {
+		inFlight: boolean;
+		queued: number | null | undefined;
+		confirmed: number | null;
+		target: Book;
+	};
+	const ratingSaveStates = new Map<number, RatingSaveState>();
+
+	async function saveRating(newRating: number | null) {
 		if (!book) return;
+		const target = book;
+		const targetId = target.id;
+		let state = ratingSaveStates.get(targetId);
+		if (!state) {
+			state = { inFlight: false, queued: undefined, confirmed: target.rating ?? null, target };
+			ratingSaveStates.set(targetId, state);
+		}
+		state.target = target;
+		if (!state.inFlight && state.queued === undefined) {
+			// Idle for this book: refresh the rollback baseline from the
+			// current object in case it was changed outside this dialog.
+			state.confirmed = target.rating ?? null;
+		}
+		target.rating = newRating;
+		if (state.inFlight) {
+			state.queued = newRating;
+			return;
+		}
+		state.inFlight = true;
+		let valueToSend: number | null = newRating;
 		try {
-			const updated = await api.books.update(book.id, { rating: newRating });
-			book.rating = updated.rating;
-			toasts.add($_('common.ratingSaved'), 'success', 2000);
-		} catch (e: unknown) {
-			toasts.add(
-				e instanceof Error ? e.message : $_('common.actionFailed', { values: { action: $_('common.rating') } }),
-				'error'
-			);
+			for (;;) {
+				try {
+					const updated = await api.books.update(targetId, { rating: valueToSend });
+					state.confirmed = updated.rating;
+					if (state.queued === undefined) {
+						state.target.rating = updated.rating;
+						if (book?.id === targetId) {
+							book.rating = updated.rating;
+						}
+						toasts.add($_('common.ratingSaved'), 'success', 2000);
+					}
+				} catch (e: unknown) {
+					if (state.queued === undefined) {
+						state.target.rating = state.confirmed;
+						if (book?.id === targetId) {
+							book.rating = state.confirmed;
+						}
+						toasts.add(
+							e instanceof Error
+								? e.message
+								: $_('common.actionFailed', { values: { action: $_('common.rating') } }),
+							'error'
+						);
+					}
+					// With a newer value queued, its send below decides the
+					// final outcome; this superseded failure stays silent.
+				}
+				if (state.queued === undefined) break;
+				valueToSend = state.queued;
+				state.queued = undefined;
+			}
+		} finally {
+			state.inFlight = false;
 		}
 	}
 

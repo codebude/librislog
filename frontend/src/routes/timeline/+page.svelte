@@ -10,6 +10,7 @@
 	import { formatAuthors } from '#lib/utils/authors.js';
 	import BookDetailDialog from '#lib/components/BookDetailDialog.svelte';
 	import BookDrawer from '#lib/components/BookDrawer.svelte';
+	import StarRating from '#lib/components/StarRating.svelte';
 
 	const PAGE_SIZE = 40;
 
@@ -103,11 +104,6 @@
 			month: 'short',
 			day: 'numeric'
 		});
-	}
-
-	function stars(rating: number | null): string {
-		if (rating === null || rating < 1) return '';
-		return '★'.repeat(rating) + '☆'.repeat(5 - rating);
 	}
 
 	async function openDetailView(entry: TimelineSessionEntry) {
@@ -211,7 +207,9 @@
 										<p class="text-sm text-base-content/70 break-words">{formatAuthors(item.entry.authors, item.entry.author)}</p>
 									{/if}
 									{#if item.entry.rating}
-										<p class="text-warning text-sm">{stars(item.entry.rating)}</p>
+										<div class="mt-0.5">
+											<StarRating value={item.entry.rating} readonly />
+										</div>
 									{/if}
 									{#if item.entry.is_reread}
 										<span class="badge badge-xs badge-outline badge-primary mt-1">{$_('timeline.reread')}</span>

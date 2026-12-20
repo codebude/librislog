@@ -113,14 +113,23 @@ describe('BookDetailDialog', () => {
 
 	it('shows rating with StarRating component', () => {
 		render(BookDetailDialog, { props: { book: mockBook, open: true } });
-		expect(screen.getAllByRole('radio')).toHaveLength(5);
+		expect(screen.getByRole('slider', { name: 'Rating' })).toBeInTheDocument();
 	});
+
+	function mockSliderRect(slider: HTMLElement) {
+		Element.prototype.setPointerCapture = vi.fn();
+		vi.spyOn(slider, 'getBoundingClientRect').mockReturnValue({
+			x: 0, y: 0, left: 0, top: 0, width: 1000, height: 20, right: 1000, bottom: 20, toJSON: () => ({})
+		} as DOMRect);
+	}
 
 	it('updates rating and shows toast when star is clicked', async () => {
 		mockBooksUpdate.mockResolvedValue({ ...mockBook, rating: 3 });
 		render(BookDetailDialog, { props: { book: mockBook, open: true } });
-		const stars = screen.getAllByRole('radio');
-		await fireEvent.click(stars[2]); // click 3rd star (value=3)
+		const slider = screen.getByRole('slider', { name: 'Rating' });
+		mockSliderRect(slider);
+		await fireEvent.pointerDown(slider, { clientX: 550, pointerId: 1, button: 0, isPrimary: true }); // right half of star 3
+		await fireEvent.pointerUp(slider, { clientX: 550, pointerId: 1, button: 0, isPrimary: true });
 		await waitFor(() => {
 			expect(mockBooksUpdate).toHaveBeenCalledWith(1, { rating: 3 });
 			expect(mockToastsAdd).toHaveBeenCalledWith('Rating saved', 'success', 2000);
@@ -130,11 +139,123 @@ describe('BookDetailDialog', () => {
 	it('shows error toast on rating update failure', async () => {
 		mockBooksUpdate.mockRejectedValue(new Error('Network error'));
 		render(BookDetailDialog, { props: { book: mockBook, open: true } });
-		const stars = screen.getAllByRole('radio');
-		await fireEvent.click(stars[4]); // click 5th star (value=5)
+		const slider = screen.getByRole('slider', { name: 'Rating' });
+		mockSliderRect(slider);
+		await fireEvent.pointerDown(slider, { clientX: 950, pointerId: 1, button: 0, isPrimary: true }); // right half of star 5
+		await fireEvent.pointerUp(slider, { clientX: 950, pointerId: 1, button: 0, isPrimary: true });
 		await waitFor(() => {
 			expect(mockToastsAdd).toHaveBeenCalledWith('Network error', 'error');
 		});
+	});
+
+	it('reverts the displayed rating to the last confirmed value when a save fails', async () => {
+		const book = { ...mockBook, rating: 4 };
+		let rejectSave!: (reason: unknown) => void;
+		mockBooksUpdate.mockImplementation(
+			() =>
+				new Promise((_resolve, reject) => {
+					rejectSave = reject;
+				})
+		);
+		render(BookDetailDialog, { props: { book, open: true } });
+		const slider = screen.getByRole('slider', { name: 'Rating' });
+
+		await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+		// Optimistically applied to the dialog book object first...
+		expect(book.rating).toBe(4.1);
+		rejectSave(new Error('Network error'));
+		// ...then rolled back to the confirmed 4 after the failure toast.
+		await waitFor(() => {
+			expect(mockToastsAdd).toHaveBeenCalledWith('Network error', 'error');
+		});
+		await waitFor(() => {
+			expect(book.rating).toBe(4);
+		});
+	});
+
+	it('coalesces rapid rating saves into first plus latest only', async () => {
+		const book = { ...mockBook, rating: 4 };
+		const resolvers: ((value: unknown) => void)[] = [];
+		mockBooksUpdate.mockImplementation(
+			(_id: number, data: Partial<Book>) =>
+				new Promise<Book>((resolve) => {
+					resolvers.push(() => resolve({ ...book, rating: data.rating ?? null }));
+				})
+		);
+		const { rerender } = render(BookDetailDialog, { props: { book, open: true } });
+		const slider = screen.getByRole('slider', { name: 'Rating' });
+
+		await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+		await rerender({ book, open: true });
+		await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+		await rerender({ book, open: true });
+		await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+
+		// Only the first PATCH is in flight; 4.2 was coalesced away, 4.3 queued.
+		expect(mockBooksUpdate).toHaveBeenCalledTimes(1);
+		expect(mockBooksUpdate).toHaveBeenCalledWith(1, { rating: 4.1 });
+		expect(book.rating).toBe(4.3);
+
+		resolvers[0](undefined);
+		await waitFor(() => {
+			expect(mockBooksUpdate).toHaveBeenCalledTimes(2);
+		});
+		expect(mockBooksUpdate).toHaveBeenLastCalledWith(1, { rating: 4.3 });
+
+		resolvers[1](undefined);
+		await waitFor(() => {
+			expect(book.rating).toBe(4.3);
+		});
+		expect(mockBooksUpdate).toHaveBeenCalledTimes(2);
+
+		// A subsequent failed save rolls back to the coalesced confirmed 4.3,
+		// not to any intermediate value.
+		const bookAfter = { ...book };
+		await rerender({ book: bookAfter, open: true });
+		let rejectSave!: (reason: unknown) => void;
+		mockBooksUpdate.mockImplementationOnce(
+			() =>
+				new Promise((_resolve, reject) => {
+					rejectSave = reject;
+				})
+		);
+		await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+		expect(bookAfter.rating).toBe(4.4);
+		rejectSave(new Error('Network error'));
+		await waitFor(() => {
+			expect(bookAfter.rating).toBe(4.3);
+			expect(mockToastsAdd).toHaveBeenCalledWith('Network error', 'error');
+		});
+	});
+
+	it('does not write a completed save into a different book opened mid-save', async () => {
+		const bookA = { ...mockBook, rating: 4 };
+		let resolveSave!: (value: Book) => void;
+		mockBooksUpdate.mockImplementation(
+			() =>
+				new Promise<Book>((resolve) => {
+					resolveSave = resolve;
+				})
+		);
+		const bookB = { ...mockBook, id: 2, title: 'Other Book', rating: 2 };
+		const { rerender } = render(BookDetailDialog, { props: { book: bookA, open: true } });
+		const slider = screen.getByRole('slider', { name: 'Rating' });
+
+		await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+		expect(bookA.rating).toBe(4.1);
+
+		// Switch the dialog to another book while the save is in flight.
+		await rerender({ book: bookB, open: true });
+		const sliderB = screen.getByRole('slider', { name: 'Rating' });
+		expect(sliderB).toHaveAttribute('aria-valuenow', '2');
+
+		resolveSave({ ...bookA, rating: 4.1 });
+		await waitFor(() => {
+			expect(mockBooksUpdate).toHaveBeenCalledTimes(1);
+		});
+		// Book B's displayed rating is untouched by book A's late response.
+		expect(sliderB).toHaveAttribute('aria-valuenow', '2');
+		expect(bookB.rating).toBe(2);
 	});
 
 	it('shows book metadata fields', () => {
@@ -323,6 +444,38 @@ describe('BookDetailDialog', () => {
 		await fireEvent.blur(input);
 		expect(input.value).toBe('150');
 		expect(mockProgressCreate).not.toHaveBeenCalled();
+	});
+
+	it('reverts only the saved book when its save rejects after switching books', async () => {
+		const bookA = { ...mockBook, rating: 4 };
+		const bookB = { ...mockBook, id: 2, title: 'Other Book', rating: 2 };
+		let rejectSave!: (reason: unknown) => void;
+		mockBooksUpdate.mockImplementation(
+			() =>
+				new Promise((_resolve, reject) => {
+					rejectSave = reject;
+				})
+		);
+		const { rerender } = render(BookDetailDialog, { props: { book: bookA, open: true } });
+		const sliderA = screen.getByRole('slider', { name: 'Rating' });
+
+		await fireEvent.keyDown(sliderA, { key: 'ArrowRight' });
+		expect(bookA.rating).toBe(4.1);
+
+		// Switch to book B while A's save is still in flight, then fail it.
+		await rerender({ book: bookB, open: true });
+		const sliderB = screen.getByRole('slider', { name: 'Rating' });
+		expect(sliderB).toHaveAttribute('aria-valuenow', '2');
+
+		rejectSave(new Error('Network error'));
+		await waitFor(() => {
+			expect(mockToastsAdd).toHaveBeenCalledWith('Network error', 'error');
+		});
+
+		// A's shared object reverts to A's own confirmed value; B untouched.
+		expect(bookA.rating).toBe(4);
+		expect(bookB.rating).toBe(2);
+		expect(sliderB).toHaveAttribute('aria-valuenow', '2');
 	});
 
 	it('clamps current page input while typing', async () => {

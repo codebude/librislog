@@ -21,6 +21,7 @@
 		{ name: 'tag', example: 'tag:cars' },
 		{ name: 'language', example: 'language:en' },
 		{ name: 'possession', example: 'possession:owned' },
+		{ name: 'rating', example: 'rating:>=4.5' },
 		{ name: 'medium', example: 'medium:audiobook' },
 		{ name: 'notes', example: 'notes:reading' },
 		{ name: 'description', example: 'description:desert' }
@@ -79,6 +80,9 @@
 			</p>
 			<p class="text-xs text-base-content/50 mt-1">
 				{$_('search.help.mediumValues')}
+			</p>
+			<p class="text-xs text-base-content/50 mt-1">
+				{$_('search.help.ratingValues')}
 			</p>
 		</div>
 	{/if}
