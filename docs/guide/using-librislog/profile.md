@@ -107,7 +107,7 @@ Create a read-only public view of your reading profile and share it with a URL. 
 4. Choose who can access it:
    - **Everyone** — anyone with the URL can view the profile, without logging in.
    - **Logged-in users only** — viewers must be signed in to LibrisLog.
-5. Under **Content**, select the profile sections to share. **Profile picture** is its own toggle and is off by default for backward compatibility. Statistics can be enabled separately and configured by group.
+5. Under **Content**, select the profile sections to share. **Profile picture** is its own toggle and is off by default for backward compatibility. **Reviews** is off by default as well: switching it on shares the reviews you wrote, for every book you reviewed, and nothing else. See [Review](/guide/using-librislog/library#review). Statistics can be enabled separately and configured by group.
 6. Choose the language for this URL. The public page uses the link's language independently of your viewer's current UI language.
 7. Under **Validity**, leave the link unlimited or set an expiration date.
 8. Save the link.
@@ -124,6 +124,29 @@ Each link appears in the **Share Profile** list with its name, access level, sta
 - **Delete** — revoke the link immediately. Anyone using it will lose access.
 
 Treat an **Everyone** URL like a public page: anyone who receives it can view the selected information until the link expires or is deleted. Create separate links when you want different audiences or different languages.
+
+### What a Shared Page Shows for Reviews
+
+With the **Reviews** section switched on, the shared page lists your reviews as
+compact cards, two side by side on a wide screen. Each card carries the book
+cover, title, authors and rating, the review headline if you wrote one, the date
+the review last changed, and a short line taken from the start of the review.
+Nothing else of the review is on the page: the body is not rendered there, and
+neither is the quote.
+
+A review you flagged as containing spoilers shows a **Contains spoilers** label
+in place of that line, so its opening words stay off the page as well. The card
+opens the review either way.
+
+**Read review** on a card opens the full review in a dialog: the rendered
+Markdown, the quote, and the date. A review you flagged waits behind a **Show
+review** button inside that dialog, and a passage wrapped in `||double pipes||`
+stays blurred until the visitor clicks it. The dialog closes with Escape, with a
+press on the backdrop, or with either **Close** control, and keeps a keyboard
+reader inside it while it is open.
+
+Only four reviews are on the page at first. **Load more** adds the next four, and
+keeps going until every review you wrote is listed.
 
 ## API Keys
 
