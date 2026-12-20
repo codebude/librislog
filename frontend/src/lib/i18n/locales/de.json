@@ -532,6 +532,13 @@
     "cannotChangeOwnRole": "Du kannst deine eigene Admin-Rolle nicht ändern.",
     "requiredFieldError": "Bitte alle Pflichtfelder ausfüllen.",
     "selfDeleteHint": "Zum Löschen des eigenen Kontos bitte Profil > Gefahrenbereich verwenden.",
+    "signInLabel": "Anmeldung",
+    "signInPassword": "Passwort",
+    "signInPasswordHint": "Dieses Konto kann sich mit einem lokalen Passwort anmelden.",
+    "signInOidc": "SSO",
+    "signInOidcHint": "Dieses Konto ist mit einem Single-Sign-On-Anbieter verknüpft.",
+    "signInNone": "Keine",
+    "signInNoneHint": "Dieses Konto kann sich derzeit weder mit Passwort noch mit Single Sign-On anmelden.",
     "backup": {
       "title": "Sicherung",
       "description": "Lade eine vollständige Sicherung deiner Bibliothek herunter, einschließlich aller Bücher, Cover und Daten.",
@@ -612,6 +619,8 @@
     "linkStartFailed": "Konto-Verknüpfung konnte nicht gestartet werden",
     "unlinkSuccess": "Konto-Verknüpfung entfernt",
     "unlinkFailed": "Konto-Verknüpfung konnte nicht entfernt werden",
+    "unlinkBlockedPasswordDisabled": "Die Passwortanmeldung ist auf dieser Instanz deaktiviert und die automatische Konto-Verknüpfung ist ausgeschaltet. Ohne Verknüpfung könntest du dich nicht mehr anmelden.",
+    "unlinkBlockedNoPassword": "Dieses Konto hat kein eigenes Passwort und die automatische Konto-Verknüpfung ist ausgeschaltet. Ohne Verknüpfung könntest du dich nicht mehr anmelden. Setze zuerst ein Passwort oder frage die Administration.",
     "signingIn": "Anmeldung läuft...",
     "linkingAccount": "Konto wird verknüpft..."
   },

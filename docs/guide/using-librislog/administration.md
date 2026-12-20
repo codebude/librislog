@@ -15,6 +15,17 @@ Admins can create new user accounts with either the `user` or `admin` role. The 
 
 Click "Edit" next to a user to change their name, email, password, or role. You cannot change your own admin role to prevent accidental lockout.
 
+### Seeing How a User Signs In
+
+Every row of the user list shows a **Sign-in** line with a badge for each method the account
+can currently use: **Password** when a local password is stored, and **SSO** when the account
+owns a single sign-on link. An account that has neither (a single sign-on account whose link
+was removed before it ever got a password, for example) shows a quiet **None** badge, so you
+can see at a glance that nobody can sign in as that account. Hover a badge for the detail.
+
+This is what to check before [disabling password login](#disabling-password-login) or before
+removing someone's password: only the accounts with no method left need attention.
+
 ### Deleting a User
 
 Click "Delete" to remove a user account. You cannot delete your own account from this page — use the **Profile → Danger Zone** instead.
@@ -33,7 +44,8 @@ form and "Forgot password?" link. `POST /api/auth/login`, `/api/auth/forgot-pass
 new instance can be bootstrapped.
 
 Before disabling password login, make sure every user has linked their OIDC account:
-open **Profile → Single Sign-On → Link account**. Admin-created users without an OIDC
+the **Sign-in** line in **Administration → Users** shows which accounts already have an
+**SSO** badge and which still depend on a password. Admin-created users without an OIDC
 link cannot sign in while password login is disabled. If you get locked out, set
 `PASSWORD_LOGIN_ENABLED=true` and restart the backend.
 

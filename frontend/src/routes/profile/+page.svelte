@@ -802,6 +802,22 @@ import ShareLinkDialog from '#lib/components/ShareLinkDialog.svelte';
 		}
 	}
 
+	/**
+	 * Why the unlink button is disabled, or an empty string when it is usable.
+	 *
+	 * The backend reports the lockout risk (`can_unlink` plus a reason code) so
+	 * the button can be disabled before a click that the server would refuse
+	 * with 409: an account with no local password, or one on an instance with
+	 * password login turned off, would have no way left to sign in.
+	 */
+	function oidcUnlinkBlockedMessage(): string {
+		if (oidcLink.can_unlink !== false) return '';
+		if (oidcLink.unlink_blocked_reason === 'password_login_disabled') {
+			return $_('oidc.unlinkBlockedPasswordDisabled');
+		}
+		return $_('oidc.unlinkBlockedNoPassword');
+	}
+
 	async function confirmResetData() {
 		if (resetDataConfirmation.trim() !== $_('profile.dangerZone.resetData.confirmationPhrase')) {
 			return;
@@ -1596,9 +1612,19 @@ import ShareLinkDialog from '#lib/components/ShareLinkDialog.svelte';
 						{$_('oidc.linkedAs', { values: { provider: oidcLink.provider_name ?? oidcConfig.provider_name ?? '' } })}
 						{#if oidcLink.oidc_email} ({oidcLink.oidc_email}){/if}
 					</p>
-					<button class="btn btn-outline btn-sm self-start" onclick={unlinkOidc} disabled={oidcLoading}>
-						{$_('oidc.unlinkButton')}
-					</button>
+					<div class="flex flex-col items-start gap-1">
+						<button
+							class="btn btn-outline btn-sm self-start"
+							onclick={unlinkOidc}
+							disabled={oidcLoading || oidcLink.can_unlink === false}
+							title={oidcUnlinkBlockedMessage()}
+						>
+							{$_('oidc.unlinkButton')}
+						</button>
+						{#if oidcLink.can_unlink === false}
+							<p class="text-xs text-base-content/60 max-w-md">{oidcUnlinkBlockedMessage()}</p>
+						{/if}
+					</div>
 				{:else}
 					<p class="text-sm text-base-content/70">{$_('oidc.notLinked')}</p>
 					<button class="btn btn-outline btn-sm self-start" onclick={startOidcLink}>

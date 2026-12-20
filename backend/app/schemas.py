@@ -581,6 +581,18 @@ class UserRead(SQLModel):
     avatar_url: Optional[str] = None
 
 
+class AdminUserRead(UserRead):
+    """User read response for the admin user table.
+
+    Adds how the account can sign in, which an administrator needs to see
+    before deleting or editing anyone: ``has_local_password`` is false for an
+    account provisioned on first single sign-on login (its stored hash is
+    empty), ``has_oidc_linked`` is true while an OIDC link row exists.
+    """
+    has_local_password: bool = True
+    has_oidc_linked: bool = False
+
+
 class UserUpdate(SQLModel):
     """Admin-only user update request."""
     firstname: Optional[str] = None
@@ -799,6 +811,8 @@ class OidcLinkRead(SQLModel):
     provider_name: Optional[str] = None
     oidc_email: Optional[str] = None
     oidc_name: Optional[str] = None
+    can_unlink: bool = True
+    unlink_blocked_reason: Optional[str] = None
 
 
 class OidcLoginResponse(SQLModel):

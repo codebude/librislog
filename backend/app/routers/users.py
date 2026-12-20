@@ -12,34 +12,56 @@ from app.auth import (
 )
 from app.config import settings
 from app.database import get_session
-from app.models import ApiKey, User, UserRole, UserSettings
-from app.schemas import UserAdminUpdate, UserCreate, UserRead
+from app.models import OidcLink, User, UserRole, UserSettings
+from app.schemas import AdminUserRead, UserAdminUpdate, UserCreate
 from app.services.avatar import (
     build_user_read,
-    delete_all_user_avatar_images,
     load_avatar_urls,
     selected_avatar_image,
 )
 from app.services.avatar_storage import delete_avatar_file, resolve_avatar_path
-from app.services.user_deletion import assert_not_last_admin
+from app.services.user_deletion import assert_not_last_admin, delete_user_account_data
 from app.time_utils import utcnow
 
 router = APIRouter(prefix="/api/users", tags=["users"])
 
 
-@router.get("", response_model=list[UserRead])
+def _linked_oidc_user_ids(session: Session) -> set[int]:
+    """Every user id that owns an OIDC link, loaded in a single query."""
+    return set(session.exec(select(OidcLink.user_id)).all())
+
+
+def _admin_read(session: Session, user: User) -> AdminUserRead:
+    """Admin view of one user, including which sign-in methods are available."""
+    base = build_user_read(session, user)
+    linked = (
+        user.id is not None
+        and session.exec(select(OidcLink.id).where(OidcLink.user_id == user.id)).first()
+        is not None
+    )
+    return AdminUserRead(
+        **base.model_dump(),
+        has_local_password=bool(user.hashed_password),
+        has_oidc_linked=linked,
+    )
+
+
+@router.get("", response_model=list[AdminUserRead])
 def list_users(
     _admin: User = Depends(require_admin),
     session: Session = Depends(get_session),
-) -> list[UserRead]:
-    """List all users (admin only)."""
+) -> list[AdminUserRead]:
+    """List all users (admin only), with how each one can sign in."""
     users = session.exec(select(User).order_by(col(User.created_at))).all()
     avatar_urls = load_avatar_urls(session, users)
-    result: list[UserRead] = []
+    # One query for every link, so the sign-in column cannot turn into a
+    # per-user lookup.
+    linked_ids = _linked_oidc_user_ids(session)
+    result: list[AdminUserRead] = []
     for user in users:
         assert user.id is not None
         result.append(
-            UserRead(
+            AdminUserRead(
                 id=user.id,
                 firstname=user.firstname,
                 lastname=user.lastname,
@@ -47,6 +69,8 @@ def list_users(
                 role=user.role,
                 created_at=user.created_at,
                 avatar_url=avatar_urls.get(user.id),
+                has_local_password=bool(user.hashed_password),
+                has_oidc_linked=user.id in linked_ids,
             )
         )
     return result
@@ -80,16 +104,16 @@ def create_user(
     session.add(UserSettings(user_id=user.id, language="en"))
     session.commit()
     session.refresh(user)
-    return {"user": build_user_read(session, user)}
+    return {"user": _admin_read(session, user)}
 
 
-@router.patch("/{user_id}", response_model=UserRead)
+@router.patch("/{user_id}", response_model=AdminUserRead)
 def update_user(
     user_id: int,
     user_in: UserAdminUpdate,
     admin: User = Depends(require_admin),
     session: Session = Depends(get_session),
-) -> User:
+) -> AdminUserRead:
     """Update a user's profile fields (admin only)."""
     user = session.get(User, user_id)
     if not user:
@@ -115,7 +139,7 @@ def update_user(
     session.add(user)
     session.commit()
     session.refresh(user)
-    return build_user_read(session, user)
+    return _admin_read(session, user)
 
 
 @router.get("/{user_id}/avatar")
@@ -169,18 +193,9 @@ def delete_user(
 
     assert_not_last_admin(session, user)
 
-    keys = session.exec(select(ApiKey).where(ApiKey.user_id == user_id)).all()
-    for key in keys:
-        key.revoked_at = utcnow()
-        session.add(key)
-
-    user_settings = session.exec(select(UserSettings).where(UserSettings.user_id == user_id)).first()
-    if user_settings:
-        session.delete(user_settings)
-
-    avatar_filenames = delete_all_user_avatar_images(session, user_id)
-
-    session.delete(user)
+    # Full account deletion: every row the user owns must go with them, or it
+    # resurfaces under whatever account later claims the same id.
+    deletion_counts = delete_user_account_data(session, user, settings.covers_dir)
     session.commit()
-    for filename in avatar_filenames:
+    for filename in deletion_counts.avatar_filenames:
         delete_avatar_file(filename, settings.avatars_dir)

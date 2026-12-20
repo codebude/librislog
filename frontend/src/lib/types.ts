@@ -246,6 +246,10 @@ export interface User {
 	role: UserRole;
 	created_at: string;
 	avatar_url: string | null;
+	/** Admin list only: the account has a usable local password. */
+	has_local_password?: boolean;
+	/** Admin list only: the account owns a single sign-on link. */
+	has_oidc_linked?: boolean;
 }
 
 export interface UserCreateResponse {
@@ -357,6 +361,10 @@ export interface OidcLinkStatus {
 	provider_name: string | null;
 	oidc_email: string | null;
 	oidc_name: string | null;
+	/** False when unlinking would leave the account with no way to sign in. */
+	can_unlink?: boolean;
+	/** Why the unlink is blocked: 'password_login_disabled' or 'no_local_password'. */
+	unlink_blocked_reason?: string | null;
 }
 
 export interface DailyPages {

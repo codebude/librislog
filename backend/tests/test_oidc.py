@@ -936,3 +936,187 @@ def test_oidc_login_accepts_picture_on_provider_host(
     ).first()
     assert image is not None
     assert image.external_url == "https://127.0.0.1/picture.png"
+
+
+# ── Unlink self-lockout protection ────────────────────────────────────────────
+
+
+def _link_current_user(session: Session, client: TestClient, sub: str = "sub-lockout") -> int:
+    """Link the authenticated fixture user and return its id."""
+    user_id = client.get("/api/auth/me").json()["id"]
+    session.add(
+        OidcLink(
+            user_id=user_id,
+            provider_id="test-oidc",
+            oidc_sub=sub,
+            oidc_email="lockout@example.com",
+            oidc_name="Lockout User",
+        )
+    )
+    session.commit()
+    return int(user_id)
+
+
+def _strip_local_password(session: Session, user_id: int) -> None:
+    """Turn the fixture user into a single sign-on-only account."""
+    user = session.get(User, user_id)
+    assert user is not None
+    user.hashed_password = ""
+    session.add(user)
+    session.commit()
+
+
+def test_oidc_unlink_blocked_when_password_login_disabled(
+    client: TestClient, session: Session, monkeypatch: MonkeyPatch
+) -> None:
+    _set_oidc_enabled(monkeypatch)
+    monkeypatch.setattr(settings, "oidc_auto_link_by_email", False)
+    monkeypatch.setattr(settings, "password_login_enabled", False)
+    user_id = _link_current_user(session, client, sub="sub-lockout-pwdoff")
+
+    response = client.delete("/api/oidc/unlink")
+
+    assert response.status_code == 409
+    assert "lock" in response.json()["detail"].lower()
+    # The link must survive the refused request.
+    assert session.exec(select(OidcLink).where(OidcLink.user_id == user_id)).first() is not None
+
+
+def test_oidc_unlink_blocked_for_sso_only_account(
+    client: TestClient, session: Session, monkeypatch: MonkeyPatch
+) -> None:
+    _set_oidc_enabled(monkeypatch)
+    monkeypatch.setattr(settings, "oidc_auto_link_by_email", False)
+    monkeypatch.setattr(settings, "password_login_enabled", True)
+    user_id = _link_current_user(session, client, sub="sub-lockout-ssonly")
+    _strip_local_password(session, user_id)
+
+    response = client.delete("/api/oidc/unlink")
+
+    assert response.status_code == 409
+    assert "password" in response.json()["detail"].lower()
+    assert session.exec(select(OidcLink).where(OidcLink.user_id == user_id)).first() is not None
+
+
+def test_oidc_unlink_allowed_for_account_with_local_password(
+    client: TestClient, session: Session, monkeypatch: MonkeyPatch
+) -> None:
+    _set_oidc_enabled(monkeypatch)
+    monkeypatch.setattr(settings, "oidc_auto_link_by_email", False)
+    monkeypatch.setattr(settings, "password_login_enabled", True)
+    user_id = _link_current_user(session, client, sub="sub-unlock-ok")
+
+    response = client.delete("/api/oidc/unlink")
+
+    assert response.status_code == 204
+    assert session.exec(select(OidcLink).where(OidcLink.user_id == user_id)).first() is None
+
+
+def test_oidc_unlink_allowed_for_sso_only_when_auto_link_enabled(
+    client: TestClient, session: Session, monkeypatch: MonkeyPatch
+) -> None:
+    """Automatic relinking by verified email is the other way back in."""
+    _set_oidc_enabled(monkeypatch)
+    monkeypatch.setattr(settings, "oidc_auto_link_by_email", True)
+    monkeypatch.setattr(settings, "password_login_enabled", False)
+    user_id = _link_current_user(session, client, sub="sub-unlock-autolink")
+    _strip_local_password(session, user_id)
+
+    response = client.delete("/api/oidc/unlink")
+
+    assert response.status_code == 204
+    assert session.exec(select(OidcLink).where(OidcLink.user_id == user_id)).first() is None
+
+
+def test_oidc_unlink_without_link_still_succeeds(
+    client: TestClient, monkeypatch: MonkeyPatch
+) -> None:
+    """The guard only applies to an existing link, so a no-op stays a no-op."""
+    _set_oidc_enabled(monkeypatch)
+    monkeypatch.setattr(settings, "oidc_auto_link_by_email", False)
+    monkeypatch.setattr(settings, "password_login_enabled", False)
+
+    assert client.delete("/api/oidc/unlink").status_code == 204
+
+
+def test_oidc_link_status_reports_blocked_unlink(
+    client: TestClient, session: Session, monkeypatch: MonkeyPatch
+) -> None:
+    _set_oidc_enabled(monkeypatch)
+    monkeypatch.setattr(settings, "oidc_auto_link_by_email", False)
+    monkeypatch.setattr(settings, "password_login_enabled", True)
+    user_id = _link_current_user(session, client, sub="sub-status-ssonly")
+    _strip_local_password(session, user_id)
+
+    data = client.get("/api/oidc/link-status").json()
+
+    assert data["linked"] is True
+    assert data["can_unlink"] is False
+    assert data["unlink_blocked_reason"] == "no_local_password"
+
+
+def test_oidc_link_status_reports_blocked_unlink_password_login_disabled(
+    client: TestClient, session: Session, monkeypatch: MonkeyPatch
+) -> None:
+    _set_oidc_enabled(monkeypatch)
+    monkeypatch.setattr(settings, "oidc_auto_link_by_email", False)
+    monkeypatch.setattr(settings, "password_login_enabled", False)
+    _link_current_user(session, client, sub="sub-status-pwdoff")
+
+    data = client.get("/api/oidc/link-status").json()
+
+    assert data["can_unlink"] is False
+    assert data["unlink_blocked_reason"] == "password_login_disabled"
+
+
+def test_oidc_link_status_reports_unlink_allowed(
+    client: TestClient, session: Session, monkeypatch: MonkeyPatch
+) -> None:
+    _set_oidc_enabled(monkeypatch)
+    monkeypatch.setattr(settings, "oidc_auto_link_by_email", False)
+    monkeypatch.setattr(settings, "password_login_enabled", True)
+    _link_current_user(session, client, sub="sub-status-ok")
+
+    data = client.get("/api/oidc/link-status").json()
+
+    assert data["linked"] is True
+    assert data["can_unlink"] is True
+    assert data["unlink_blocked_reason"] is None
+
+
+def test_oidc_link_status_reports_unlink_allowed_with_auto_link(
+    client: TestClient, session: Session, monkeypatch: MonkeyPatch
+) -> None:
+    _set_oidc_enabled(monkeypatch)
+    monkeypatch.setattr(settings, "oidc_auto_link_by_email", True)
+    monkeypatch.setattr(settings, "password_login_enabled", True)
+    user_id = _link_current_user(session, client, sub="sub-status-autolink")
+    _strip_local_password(session, user_id)
+
+    data = client.get("/api/oidc/link-status").json()
+
+    assert data["can_unlink"] is True
+    assert data["unlink_blocked_reason"] is None
+
+
+def test_setting_a_password_reopens_sign_in_and_unlinking(
+    client: TestClient, session: Session, monkeypatch: MonkeyPatch
+) -> None:
+    """The profile password form replaces the empty SSO-only hash."""
+    _set_oidc_enabled(monkeypatch)
+    monkeypatch.setattr(settings, "oidc_auto_link_by_email", False)
+    monkeypatch.setattr(settings, "password_login_enabled", True)
+    me = client.get("/api/auth/me").json()
+    _strip_local_password(session, int(me["id"]))
+    _link_current_user(session, client, sub="sub-set-password")
+    assert client.delete("/api/oidc/unlink").status_code == 409
+
+    updated = client.patch("/api/profile", json={"password": "Str0ngPassw0rd!"})
+    assert updated.status_code == 200
+    assert client.get("/api/oidc/link-status").json()["can_unlink"] is True
+    assert client.delete("/api/oidc/unlink").status_code == 204
+
+    login = client.post(
+        "/api/auth/login", json={"email": me["email"], "password": "Str0ngPassw0rd!"}
+    )
+    assert login.status_code == 200

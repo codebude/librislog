@@ -532,6 +532,13 @@
     "cannotChangeOwnRole": "No puedes cambiar tu propio rol de administrador.",
     "requiredFieldError": "Rellena todos los campos obligatorios.",
     "selfDeleteHint": "Para eliminar tu propia cuenta, usa Perfil > Zona de peligro.",
+    "signInLabel": "Acceso",
+    "signInPassword": "Contraseña",
+    "signInPasswordHint": "Esta cuenta puede iniciar sesión con una contraseña local.",
+    "signInOidc": "SSO",
+    "signInOidcHint": "Esta cuenta está vinculada a un proveedor de inicio de sesión único.",
+    "signInNone": "Ninguna",
+    "signInNoneHint": "Esta cuenta ahora mismo no puede iniciar sesión ni con contraseña ni con inicio de sesión único.",
     "backup": {
       "title": "Copia de seguridad",
       "description": "Descarga una copia completa de tu biblioteca, incluyendo libros, portadas y datos.",
@@ -612,6 +619,8 @@
     "linkStartFailed": "No se pudo iniciar la vinculación",
     "unlinkSuccess": "Cuenta desvinculada",
     "unlinkFailed": "No se pudo desvincular la cuenta",
+    "unlinkBlockedPasswordDisabled": "El acceso con contraseña está desactivado en esta instancia y la vinculación automática de cuentas está apagada, así que desvincular la cuenta te dejaría sin acceso.",
+    "unlinkBlockedNoPassword": "Esta cuenta no tiene contraseña propia y la vinculación automática de cuentas está apagada, así que desvincular la cuenta te dejaría sin acceso. Define antes una contraseña o pídeselo a la administración.",
     "signingIn": "Iniciando sesión...",
     "linkingAccount": "Vinculando cuenta..."
   },

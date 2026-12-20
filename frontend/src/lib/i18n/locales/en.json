@@ -532,6 +532,13 @@
     "cannotChangeOwnRole": "You cannot change your own admin role.",
     "requiredFieldError": "Please fill all required fields.",
     "selfDeleteHint": "To delete your own account, use Profile > Danger Zone.",
+    "signInLabel": "Sign-in",
+    "signInPassword": "Password",
+    "signInPasswordHint": "This account can sign in with a local password.",
+    "signInOidc": "SSO",
+    "signInOidcHint": "This account is linked to a single sign-on provider.",
+    "signInNone": "None",
+    "signInNoneHint": "This account can currently sign in neither with a password nor with single sign-on.",
     "backup": {
       "title": "Backup",
       "description": "Download a complete backup of your library including all books, covers, and data.",
@@ -612,6 +619,8 @@
     "linkStartFailed": "Could not start account linking",
     "unlinkSuccess": "Account unlinked",
     "unlinkFailed": "Could not unlink account",
+    "unlinkBlockedPasswordDisabled": "Password login is disabled on this instance and automatic account linking is turned off, so unlinking would leave you with no way to sign in.",
+    "unlinkBlockedNoPassword": "This account has no password of its own and automatic account linking is turned off, so unlinking would leave you with no way to sign in. Set a password first, or ask an administrator.",
     "signingIn": "Signing you in...",
     "linkingAccount": "Linking account..."
   },
