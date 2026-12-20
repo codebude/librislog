@@ -448,7 +448,7 @@ def test_users_delete_rejects_self_delete(client: TestClient) -> None:
     assert deleted.status_code == 403
 
 
-def test_users_delete_soft_revokes_keys_and_removes_user(
+def test_users_delete_removes_api_keys_and_user(
     client: TestClient,
     create_user_with_key: Callable[..., tuple[User, str]],
     session: Session,
@@ -465,9 +465,10 @@ def test_users_delete_soft_revokes_keys_and_removes_user(
     settings = session.exec(select(UserSettings).where(UserSettings.user_id == user_id)).first()
     assert settings is None
 
+    # Keys are deleted, not revoked and left behind: a row that still points at
+    # a freed user id would surface under the next account that claims it.
     keys = session.exec(select(ApiKey).where(ApiKey.user_id == user_id)).all()
-    assert keys
-    assert all(k.revoked_at is not None for k in keys)
+    assert keys == []
 
 
 def test_auth_decrypt_api_key_roundtrip() -> None:
@@ -642,8 +643,7 @@ def test_profile_delete_account_deletes_regular_user_data(
     assert session.exec(select(OidcLink).where(OidcLink.user_id == user.id)).first() is None
 
     keys = session.exec(select(ApiKey).where(ApiKey.user_id == user.id)).all()
-    assert keys
-    assert all(k.revoked_at is not None for k in keys)
+    assert keys == []
 
 
 def test_forgot_password_with_mail_server(client: TestClient, monkeypatch: MonkeyPatch, session: Session) -> None:

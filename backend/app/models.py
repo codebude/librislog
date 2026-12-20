@@ -223,6 +223,11 @@ class BookAuthor(SQLModel, table=True):
 class User(SQLModel, table=True):
     """A user account."""
 
+    # Never reuse a freed primary key. Without AUTOINCREMENT, SQLite assigns
+    # MAX(id) + 1, so deleting the newest account lets the next registered user
+    # inherit that id, and any row an incomplete deletion left behind for it.
+    __table_args__ = {"sqlite_autoincrement": True}
+
     id: Optional[int] = Field(default=None, primary_key=True)
     firstname: str
     lastname: str

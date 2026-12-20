@@ -12,16 +12,15 @@ from app.auth import (
 )
 from app.config import settings
 from app.database import get_session
-from app.models import ApiKey, User, UserRole, UserSettings
+from app.models import User, UserRole, UserSettings
 from app.schemas import UserAdminUpdate, UserCreate, UserRead
 from app.services.avatar import (
     build_user_read,
-    delete_all_user_avatar_images,
     load_avatar_urls,
     selected_avatar_image,
 )
 from app.services.avatar_storage import delete_avatar_file, resolve_avatar_path
-from app.services.user_deletion import assert_not_last_admin
+from app.services.user_deletion import assert_not_last_admin, delete_user_account_data
 from app.time_utils import utcnow
 
 router = APIRouter(prefix="/api/users", tags=["users"])
@@ -169,18 +168,9 @@ def delete_user(
 
     assert_not_last_admin(session, user)
 
-    keys = session.exec(select(ApiKey).where(ApiKey.user_id == user_id)).all()
-    for key in keys:
-        key.revoked_at = utcnow()
-        session.add(key)
-
-    user_settings = session.exec(select(UserSettings).where(UserSettings.user_id == user_id)).first()
-    if user_settings:
-        session.delete(user_settings)
-
-    avatar_filenames = delete_all_user_avatar_images(session, user_id)
-
-    session.delete(user)
+    # Full account deletion: every row the user owns must go with them, or it
+    # resurfaces under whatever account later claims the same id.
+    deletion_counts = delete_user_account_data(session, user, settings.covers_dir)
     session.commit()
-    for filename in avatar_filenames:
+    for filename in deletion_counts.avatar_filenames:
         delete_avatar_file(filename, settings.avatars_dir)
