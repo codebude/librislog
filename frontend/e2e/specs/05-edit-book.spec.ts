@@ -72,11 +72,18 @@ test.describe('Edit Book', () => {
 		await cards.first().click();
 		await page.waitForSelector('[role="dialog"]', { timeout: 5000 });
 
-		const star2 = page.locator('[role="dialog"] input[type="radio"][aria-label*="2"]');
-		await expect(star2).toBeVisible({ timeout: 5000 });
-		await star2.click();
+		const slider = page.getByRole('slider', { name: 'Rating' });
+		await expect(slider).toBeVisible({ timeout: 5000 });
+		// Set exactly 2.0 by keyboard: End (5.0), then six Shift+ArrowLeft
+		// steps of 0.5.
+		await slider.focus();
+		await page.keyboard.press('End');
+		for (let i = 0; i < 6; i++) {
+			await page.keyboard.press('Shift+ArrowLeft');
+		}
+		await expect(slider).toHaveAttribute('aria-valuenow', '2');
 
-		await expect(page.getByText(/Rating saved|Bewertung gespeichert/i)).toBeVisible({ timeout: 3000 });
+		await expect(page.getByText(/Rating saved|Bewertung gespeichert/i).first()).toBeVisible({ timeout: 3000 });
 
 		const closeBtn = page.locator('button[aria-label*="Close"], button[aria-label*="Schließen"]').first();
 		await closeBtn.click();
@@ -85,8 +92,10 @@ test.describe('Edit Book', () => {
 		await cards.first().click();
 		await page.waitForSelector('[role="dialog"]', { timeout: 5000 });
 
-		const checkedStar = page.locator('[role="dialog"] input[type="radio"]:checked');
-		await expect(checkedStar).toHaveAttribute('aria-label', /2 (star|Stern)/);
+		await expect(page.getByRole('slider', { name: 'Rating' })).toHaveAttribute(
+			'aria-valuenow',
+			'2'
+		);
 	});
 
 	test('5.4 add a second author in the edit drawer', async ({ page }) => {
@@ -162,5 +171,57 @@ test.describe('Edit Book', () => {
 		await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
 		await input.focus();
 		expect(await selectionOf()).toEqual({ start: 0, end: 1, value: '7' });
+	});
+
+	test('5.6 decimal rating via keyboard and drag persists and clears', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await page.waitForTimeout(1000);
+		await library.switchTab('currently reading');
+		await page.waitForTimeout(500);
+
+		const cards = library.getBookCards();
+		await expect(cards.first()).toBeVisible({ timeout: 5000 });
+		await cards.first().click();
+		await page.waitForSelector('[role="dialog"]', { timeout: 5000 });
+
+		const slider = page.getByRole('slider', { name: 'Rating' });
+		await expect(slider).toBeVisible({ timeout: 5000 });
+
+		// Keyboard: Home (1.0) then three ArrowRight presses (+0.1 each).
+		await slider.focus();
+		await page.keyboard.press('Home');
+		await page.keyboard.press('ArrowRight');
+		await page.keyboard.press('ArrowRight');
+		await page.keyboard.press('ArrowRight');
+		await expect(slider).toHaveAttribute('aria-valuenow', '1.3');
+		const ratingOfThreeBody = async () => {
+			const resp = await page.request.get('/api/books?q=Three-Body');
+			return (await resp.json()).books[0].rating;
+		};
+		await expect.poll(ratingOfThreeBody).toBe(1.3);
+
+		// Drag: pointer from 80% to 86% across the track settles on 4.3 and
+		// commits once on release.
+		const box = await slider.boundingBox();
+		expect(box).not.toBeNull();
+		await page.mouse.move(box!.x + box!.width * 0.8, box!.y + box!.height / 2);
+		await page.mouse.down();
+		await page.mouse.move(box!.x + box!.width * 0.86, box!.y + box!.height / 2, { steps: 5 });
+		await page.mouse.up();
+		await expect(slider).toHaveAttribute('aria-valuenow', '4.3');
+		await expect.poll(ratingOfThreeBody).toBe(4.3);
+
+		// Partial fill is visible in the rendered widget.
+		const fillWidth = await slider.evaluate((el) => {
+			const fill = el.querySelector('[style*="width"]') as HTMLElement;
+			return fill.getBoundingClientRect().width;
+		});
+		expect(fillWidth).toBeGreaterThan(box!.width * 0.8);
+
+		// Clear via keyboard persists as null after reopening.
+		await slider.focus();
+		await page.keyboard.press('Delete');
+		await expect.poll(ratingOfThreeBody).toBeNull();
 	});
 });

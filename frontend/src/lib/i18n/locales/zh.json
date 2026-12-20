@@ -155,6 +155,8 @@
     "loadingEllipsis": "...",
     "starLabel": "{star} 星",
     "clickToRate": "点击星级进行评分",
+    "starRatingValue": "5 星中的 {value} 星",
+    "clearRating": "清除评分",
     "confirmPassword": "确认密码",
     "passwordsDoNotMatch": "密码不匹配",
     "actionFailed": "{action} 失败",
@@ -403,7 +405,8 @@
       "combine": "可以组合多个前缀；结果必须满足所有条件。",
       "negate": "在任何词条前加 - 以将其排除，例如 tag:cars -tag:audi。",
       "possessionValues": "持有键：owned、borrowed、digital_access、to_acquire、not_owned_anymore；也接受本地化名称",
-      "mediumValues": "媒介键：print、ebook、audiobook、comic_graphic_novel、magazine_newspaper；也接受本地化名称"
+      "mediumValues": "媒介键：print、ebook、audiobook、comic_graphic_novel、magazine_newspaper；也接受本地化名称",
+      "ratingValues": "rating：精确值和比较，例如 rating:4.5、rating:>=4.5"
     }
   },
   "languages": {

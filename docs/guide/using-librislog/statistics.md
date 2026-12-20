@@ -46,6 +46,10 @@ A stacked bar showing:
 - **Pages Read** — Total pages in "Read" books
 - **Pages Wasted** — Pages read in "Did Not Finish" books
 
+### Rating Statistics
+
+The rating section shows how many books have a rating, how many do not, and the average rating (displayed to one decimal place). Top Rated and Worst Rated list books by their exact rating, including fractional values such as 4.3 or 4.8, so books within the same whole star are ordered by their precise rating; ties keep the newest-added-first order.
+
 ## Bar Charts
 
 Three bar charts show trends over time:

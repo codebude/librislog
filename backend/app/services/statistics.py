@@ -1034,7 +1034,7 @@ def compute_statistics(
     rated_book_ids = [b.id for b in rated_books if b.id is not None]
     rated_authors_map = load_authors_batch(session, rated_book_ids)
 
-    def _rating_sort_key(book: Book) -> tuple[int, float]:
+    def _rating_sort_key(book: Book) -> tuple[float, float]:
         assert book.rating is not None
         return (book.rating, -(book.date_added or datetime.min).timestamp())
 

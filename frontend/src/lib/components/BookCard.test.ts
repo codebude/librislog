@@ -179,7 +179,7 @@ describe('BookCard', () => {
 		expect(progress).toHaveAttribute('style', expect.stringContaining('width: 100%'));
 	});
 
-	it('shows each card rating when multiple rated books are rendered without crypto.randomUUID', () => {
+	it('shows each card rating independently when multiple rated books are rendered without crypto.randomUUID', () => {
 		const originalCrypto = globalThis.crypto;
 		const mockCrypto = { getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto) };
 		Object.defineProperty(globalThis, 'crypto', {
@@ -192,19 +192,23 @@ describe('BookCard', () => {
 				props: { book: mockBook({ id: 1, title: 'Alpha', rating: 2 }), onClick: vi.fn() }
 			});
 			const second = render(BookCard, {
-				props: { book: mockBook({ id: 2, title: 'Bravo', rating: 5 }), onClick: vi.fn() }
+				props: { book: mockBook({ id: 2, title: 'Bravo', rating: 4.5 }), onClick: vi.fn() }
 			});
 
-			const firstRadios = first.container.querySelectorAll<HTMLInputElement>('input[type="radio"]');
-			const secondRadios = second.container.querySelectorAll<HTMLInputElement>('input[type="radio"]');
-			expect(firstRadios).toHaveLength(5);
-			expect(secondRadios).toHaveLength(5);
-			// Regression for issue #140: cards must not share a radio group name,
-			// otherwise the browser only keeps the last card's rating checked.
-			expect(firstRadios[0].name).not.toBe(secondRadios[0].name);
-			expect(firstRadios[0]).not.toBeChecked();
-			expect(firstRadios[1]).toBeChecked();
-			expect(secondRadios[4]).toBeChecked();
+			// Regression for issue #140: the old radio-based widget shared one
+			// group name per page when crypto.randomUUID was unavailable, so
+			// only the last card's rating stayed checked. The slider widget
+			// uses no radio group (and no randomUUID) at all: each card keeps
+			// its own independent partial fill.
+			expect(first.container.querySelectorAll('input')).toHaveLength(0);
+			expect(first.container.querySelectorAll('[style*="width"]')[0]).toHaveAttribute(
+				'style',
+				expect.stringContaining('width: 40%')
+			);
+			expect(second.container.querySelectorAll('[style*="width"]')[0]).toHaveAttribute(
+				'style',
+				expect.stringContaining('width: 90%')
+			);
 		} finally {
 			Object.defineProperty(globalThis, 'crypto', {
 				value: originalCrypto,

@@ -225,7 +225,8 @@ def list_books(
         default=None,
         description=(
             "Search phrase. Use <field>:<value> to restrict a term to a single field "
-            "(author, publisher, title, tag, language, possession, medium, notes, description). "
+            "(author, publisher, title, tag, language, possession, medium, rating, notes, description). "
+            "The rating: prefix accepts exact values and comparisons (e.g. rating:>=4.5). "
             "Wrap multi-word values in double quotes (e.g. author:\"Marlen Haushofer\") and "
             "prefix any term with - to negate it (e.g. tag:cars -tag:audi)."
         ),

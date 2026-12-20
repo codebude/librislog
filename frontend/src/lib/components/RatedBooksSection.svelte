@@ -5,6 +5,7 @@
 	import { _ } from '#lib/i18n/index.js';
 	import { formatAuthors } from '#lib/utils/authors.js';
 	import BookDetailDialog from './BookDetailDialog.svelte';
+	import StarRating from './StarRating.svelte';
 
 	let { title, books }: { title: string; books: TopRatedBook[] } = $props();
 
@@ -12,7 +13,6 @@
 	let detailOpen = $state(false);
 	let visibleCount = $state(10);
 
-	const maxRating = 5;
 	const step = 10;
 
 	let visibleBooks = $derived(books.slice(0, visibleCount));
@@ -62,10 +62,8 @@
 						<div class="text-center mt-1 w-full min-w-0">
 							<p class="text-xs sm:text-sm font-semibold truncate" title={book.title}>{book.title}</p>
 							<p class="text-xs text-base-content/70 truncate" title={book.author ?? undefined}>{formatAuthors(book.authors, book.author ?? '-')}</p>
-							<div class="flex items-center justify-center gap-0.5 text-warning">
-								{#each Array(maxRating) as _, i}
-									<span class="text-xs sm:text-sm">{i < book.rating ? '★' : '☆'}</span>
-								{/each}
+							<div class="flex items-center justify-center mt-0.5">
+								<StarRating value={book.rating} readonly />
 							</div>
 						</div>
 					</div>

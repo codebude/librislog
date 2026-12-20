@@ -1,6 +1,7 @@
 """CSV/JSON/XLSX data import pipeline: parsing, validation, mapping, and execution."""
 
 import csv
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import logging
@@ -21,7 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
 from app.config import settings
-from app.models import AcquisitionStatus, Book, Medium, ReadingProgress, ReadingSession, ReadingStatus, User, normalize_medium_key
+from app.models import AcquisitionStatus, Book, Medium, ReadingProgress, ReadingSession, ReadingStatus, User, normalize_medium_key, normalize_rating
 from app.schemas import ImportFieldConfig
 from app.services.reading_sessions import create_initial_session
 
@@ -398,6 +399,45 @@ def _parse_int(value: object, field: str) -> int | None:
         )
 
 
+def _parse_rating(value: object) -> Decimal | None:
+    """Parse a rating value (integer or decimal), raising on failure.
+
+    Returns the exact Decimal (range handling stays with the call sites,
+    which warn/ignore out-of-range values); the execute path normalizes
+    in-range values to one decimal place before storing.
+    """
+    if value is None or value == "":
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError(
+            _format_value_error(
+                field="rating",
+                expected="a number between 1 and 5",
+                value=value,
+                hint="Whole or decimal numbers like 4 or 4.5",
+            )
+        ) from exc
+    if not dec.is_finite():
+        raise ValueError(
+            _format_value_error(
+                field="rating",
+                expected="a number between 1 and 5",
+                value=value,
+                hint="Whole or decimal numbers like 4 or 4.5",
+            )
+        )
+    # Return the exact Decimal: callers range-check it precisely before
+    # normalize_rating converts to float, so values just outside the range
+    # (5.00000000000000000001) or just below a rounding boundary
+    # (4.24999999999999999999) are not smeared by an early float cast.
+    return dec
+
+
 def _parse_acquisition_status(value: object) -> AcquisitionStatus:
     """Parse a required acquisition-status value from an import row."""
     if value is None or not str(value).strip():
@@ -673,7 +713,7 @@ def validate_import(
                 )
 
         try:
-            rating = _parse_int(row_data.get("rating"), "rating")
+            rating = _parse_rating(row_data.get("rating"))
             if rating is not None and (rating < 1 or rating > 5):
                 warnings.append(f"Row {idx}: rating out of range, will be ignored")
             _parse_year(row_data.get("published_year"), "published_year")
@@ -795,9 +835,9 @@ def preview_import(
 
         reading_status: ReadingStatus | None = None
         try:
-            rating = _parse_int(row_data.get("rating"), "rating")
+            rating = _parse_rating(row_data.get("rating"))
             if rating is not None and (rating < 1 or rating > 5):
-                row_errors.append("Rating out of range, will be ignored")
+                row_warnings.append("Rating out of range, will be ignored")
             _parse_year(row_data.get("published_year"), "published_year")
             _parse_int(row_data.get("page_count"), "page_count")
             reading_status = _parse_reading_status(row_data.get("reading_status"))
@@ -917,9 +957,11 @@ async def execute_import(
                 if not title:
                     raise ValueError("Missing required field 'title'")
 
-                rating = _parse_int(row_data.get("rating"), "rating")
+                rating = _parse_rating(row_data.get("rating"))
                 if rating is not None and (rating < 1 or rating > 5):
                     rating = None
+                elif rating is not None:
+                    rating = normalize_rating(rating)
 
                 reading_status = _parse_reading_status(row_data.get("reading_status"))
                 acquisition_status = (
@@ -1124,7 +1166,11 @@ return mapping.get(str(value).strip().lower())"""
 
 _BOOKSTATS_RATING_TRANSFORM = """\
 raw = str(value).strip()
-if not raw or raw == '0':
+if not raw:
+    return None
+if raw.count(',') == 1 and '.' not in raw:
+    raw = raw.replace(',', '.')
+if re.fullmatch(r'0+(\.0*)?', raw):
     return None
 return raw"""
 
@@ -1171,7 +1217,12 @@ PREDEFINED_MAPPINGS: list[dict[str, Any]] = [
             "blurb": {"source": "", "transform": None},
             "rating": {
                 "source": "My Rating",
-                "transform": "None if not value or value.strip() == '0' else value.strip()",
+                "transform": (
+                    "raw = str(value).strip() if value is not None else ''\n"
+                    "if not raw or re.fullmatch(r'0+(\.0*)?', raw):\n"
+                    "    return None\n"
+                    "return raw"
+                ),
             },
             "reading_status": {
                 "source": "Exclusive Shelf",
