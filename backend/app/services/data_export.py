@@ -66,6 +66,11 @@ def _book_to_dict(session: Session, book: Book, export_format: str) -> dict:
     author_value = "; ".join(authors) if authors else None
     tags_value = tags if export_format == "json" else (", ".join(tags) if tags else None)
     authors_value = authors if export_format == "json" else ("; ".join(authors) if authors else None)
+    # CSV renders integral ratings without a decimal point (4, not 4.0);
+    # JSON keeps the numeric value as-is.
+    rating_value = book.rating
+    if export_format != "json" and rating_value is not None and float(rating_value).is_integer():
+        rating_value = int(rating_value)
     return {
         "title": book.title,
         "subtitle": book.subtitle,
@@ -79,7 +84,7 @@ def _book_to_dict(session: Session, book: Book, export_format: str) -> dict:
         "tags": tags_value,
         "notes": book.notes,
         "blurb": book.blurb,
-        "rating": book.rating,
+        "rating": rating_value,
         "reading_status": book.reading_status.value,
         "acquisition_status": book.acquisition_status.value,
         "medium": book.medium.value if book.medium else None,

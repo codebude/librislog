@@ -15,9 +15,11 @@ Books are categorized into four statuses:
 
 Each status has its own tab in the library view, making it easy to browse your collection by reading state. A fifth **All Books** tab shows every book regardless of status; like the other tabs it supports search and sorting (smart sort is disabled there, since it's based on per-status defaults).
 
+Books that are **Want to Read** or **Currently Reading** also have a small overflow menu (⋮) on their card in the library. Choosing **Mark as read** there sets the reading status to Read and, when the page count is known and progress is incomplete, logs the final page as progress in one step. Books without a page count are simply marked as read and their progress is left unchanged. If the book already has a finish date that conflicts, nothing is changed by the quick action: when no other book is open, its detail view opens so you can resolve it there, and when another book's detail or edit view is already open, that view stays untouched and a persistent message offers a Details action to switch to the conflicted book. Books that are already Read or Did Not Finish do not offer the action.
+
 ## Possession
 
-Possession is separate from reading status. Choose whether a book is owned, borrowed, available digitally, or still needs to be acquired. In the Want to Read view, books that still need to be acquired show a shopping-cart indicator. Use the possession filter to narrow the list without changing its newest-first order.
+Possession is separate from reading status. Choose whether a book is owned, borrowed, available digitally, still needs to be acquired, or not owned anymore (for example, you read it and later sold, gifted, or donated it). In the Want to Read view, books that still need to be acquired show a shopping-cart indicator. Use the possession filter, available on every tab, to narrow the list without changing its newest-first order.
 
 Each book can also have an optional medium: Print, eBook, Audiobook, Comic / Graphic Novel, or Magazine / Newspaper. Use the medium filter to narrow the library, or search with `medium:audiobook`. A missing medium is valid when it is not known yet.
 
@@ -37,7 +39,7 @@ Each book card shows:
 - Cover image (or placeholder if no cover)
 - Title and author
 - Current reading progress (for "Currently Reading" books)
-- Star rating (for "Read" books)
+- Star rating with partial fill for fractional values (for "Read" books)
 
 ## Detail View
 
@@ -45,10 +47,11 @@ Clicking a book opens the detail dialog/drawer showing:
 - Full cover image
 - Complete metadata (title, subtitle, author, ISBN, publisher, year, pages, language, medium)
 - Reading status badge
-- Star rating (clickable to change)
+- Star rating (clickable and draggable to change, in 0.1 steps from 1.0 to 5.0; arrow keys fine-tune by 0.1, Shift+arrow by 0.5)
 - Reading progress slider (for books with page count)
 - Tags
 - Notes
+- Review (your own write-up, see [Review](#review))
 - Blurb/description with expand/collapse
 - Action buttons: Edit, Delete
 
@@ -111,6 +114,64 @@ If the barcode scan button is hidden or the scanner shows a black box, your brow
 ## Editing Books
 
 Click the "Edit" button in the detail view to modify any book property. Changes are saved immediately.
+
+## Review
+
+Every book can hold one review: a longer write-up of your own, in Markdown. It is
+separate from the short private **Notes** field and from the **Description** that
+an import may have filled in, and it has its own editor.
+
+Open a book and use **Write review** under the **Review** heading, or **Edit**
+next to it when a review already exists. The editor has four fields:
+
+| Field | Purpose |
+|-------|---------|
+| Review title | Optional headline for the review |
+| Review | The write-up itself, in Markdown. Required |
+| Quote from the book | A passage you want to keep, shown below the body |
+| This review contains spoilers | Puts the whole review behind a warning a reader has to dismiss |
+
+Use the **Preview** tab to see the rendered result before saving. **Save** creates
+the review or replaces the stored one, and **Delete review** removes it after
+asking once. Deleting a book deletes its review with it.
+
+### Markdown
+
+Reviews support the common Markdown syntax: headings, bold, italic,
+strikethrough, links, lists, block quotes, code, and tables. Links may point at
+`http`, `https`, and `mailto` targets and open in a new tab. Text that looks like
+HTML is displayed as text instead of being interpreted, so pasted markup cannot
+change how the page looks, and only the link schemes above reach a `href`.
+
+### Spoilers
+
+Two mechanisms keep a readable review from giving the ending away, and they hide
+things by different amounts:
+
+- **Whole review.** Tick **This review contains spoilers** and the review is not
+  drawn at all. A warning with a **Show review** button stands in its place, and
+  the text of the review only reaches the page once a reader asks for it.
+- **Single passage.** Wrap a phrase in double pipes, like
+  `||the butler did it||`, and it renders as a blurred pill inside the text. Click
+  it, or move to it with Tab and press Enter or Space, to reveal that one phrase.
+  The hidden words are kept from a screen reader until then, so the phrase is out
+  of reach of whoever is listening as well as whoever is looking.
+
+A blurred passage is a courtesy to the person reading over your shoulder, not a
+lock: its words stay in the page behind the blur, so a reader who goes looking
+can have them. A whole review behind the warning is the stronger of the two,
+because it is simply not there until it is opened.
+
+In a collapsed preview of a long review, inline spoilers are replaced by an
+ellipsis, so nothing is hidden in plain text before the review is opened.
+
+### Sharing
+
+A review is shared only when a profile URL has the **Reviews** section switched
+on, which it is not by default. See
+[URL/Profile Sharing](/guide/using-librislog/profile#url-profile-sharing). Your
+private notes and a book's description are never part of a shared profile, review
+switched on or not.
 
 ## Covers
 

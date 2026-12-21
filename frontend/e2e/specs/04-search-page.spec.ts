@@ -101,4 +101,21 @@ test.describe('Search Page', () => {
 		await expect(page.locator('body')).toContainText(/Cars Only/i);
 		await expect(page.locator('body')).not.toContainText(/Cars & Mercedes/i);
 	});
+
+	test('4.10 rating comparison searches by decimal rating', async ({ page }) => {
+		await seedBooks(page, [
+			{ title: 'Search Decimal High', author: 'A', reading_status: 'read', rating: 4.8, page_count: 100 },
+			{ title: 'Search Decimal Low', author: 'A', reading_status: 'read', rating: 4.2, page_count: 100 }
+		]);
+
+		await page.goto(`/search?q=${encodeURIComponent('rating:>=4.5')}`);
+		await page.waitForTimeout(1500);
+		await expect(page.locator('body')).toContainText(/Search Decimal High/i);
+		await expect(page.locator('body')).not.toContainText(/Search Decimal Low/i);
+
+		await page.goto(`/search?q=${encodeURIComponent('rating:4.2')}`);
+		await page.waitForTimeout(1500);
+		await expect(page.locator('body')).toContainText(/Search Decimal Low/i);
+		await expect(page.locator('body')).not.toContainText(/Search Decimal High/i);
+	});
 });

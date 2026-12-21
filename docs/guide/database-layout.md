@@ -1,6 +1,6 @@
 # Database Layout
 
-> _Auto-generated from SQLModel metadata on 2026-10-30._
+> _Auto-generated from SQLModel metadata on 2026-12-20._
 
 This page documents the LibrisLog database schema. It is intended for
 developers who need to understand the data model, write queries, or extend
@@ -21,6 +21,8 @@ erDiagram
     user ||--|| usersettings : "1:1"
     book ||--|{ book_author : "1:N"
     author ||--|{ book_author : "1:N"
+    book ||--o| book_review : "0..1"
+    user ||--|{ book_review : "1:N"
     book ||--|{ book_tag : "1:N"
     tag ||--|{ book_tag : "1:N"
     book ||--|{ reading_progress : "1:N"
@@ -79,7 +81,7 @@ erDiagram
         varchar(2) language
         varchar notes
         varchar blurb
-        integer rating
+        float rating
         varchar reading_status
         varchar acquisition_status
         varchar medium
@@ -186,6 +188,18 @@ erDiagram
     book_author {
         integer book_id PK
         integer author_id PK
+    }
+
+    book_review {
+        integer id PK
+        integer book_id
+        integer user_id
+        varchar(200) title
+        varchar(50000) body
+        varchar(2000) quote
+        boolean contains_spoiler
+        datetime created_at
+        datetime updated_at
     }
 
     book_tag {
@@ -297,7 +311,7 @@ A book in the user's library.
 | `language` | `VARCHAR(2)` |  |  |
 | `notes` | `VARCHAR` |  |  |
 | `blurb` | `VARCHAR` |  |  |
-| `rating` | `INTEGER` |  | ≥ 1; ≤ 5 |
+| `rating` | `FLOAT` |  | ≥ 1.0; ≤ 5.0 |
 | `reading_status` | `VARCHAR` | NOT NULL, INDEX | default `want_to_read` |
 | `acquisition_status` | `VARCHAR` | NOT NULL, INDEX | default `owned` |
 | `medium` | `VARCHAR` | INDEX |  |
@@ -447,6 +461,32 @@ Many-to-many association between books and authors.
 | `book_id` | `INTEGER` | PK, FK → book.id |  |
 | `author_id` | `INTEGER` | PK, FK → author.id |  |
 
+### `book_review`
+
+A markdown review written by the owner of a book.
+
+Lives in its own table instead of on ``book`` so the review keeps its own
+lifecycle: the book row, its exports, and the edit form stay untouched, and a
+review can be exposed on a public profile without ever putting the private
+``notes`` or ``blurb`` fields in reach.
+
+At most one review exists per book (and therefore per owner, since a book
+row is owned by exactly one user), enforced by a unique constraint.
+
+| Column | Type | Constraints | Notes |
+|--------|------|-------------|-------|
+| `id` | `INTEGER` | PK | Auto-increment |
+| `book_id` | `INTEGER` | FK → book.id, NOT NULL, INDEX |  |
+| `user_id` | `INTEGER` | FK → user.id, NOT NULL, INDEX |  |
+| `title` | `VARCHAR(200)` |  |  |
+| `body` | `VARCHAR(50000)` | NOT NULL |  |
+| `quote` | `VARCHAR(2000)` |  |  |
+| `contains_spoiler` | `BOOLEAN` | NOT NULL | default False |
+| `created_at` | `DATETIME` |  | UTC |
+| `updated_at` | `DATETIME` |  | UTC |
+
+**Unique constraint:** `(book_id, user_id)`: uq_book_review_book_id_user_id
+
 ### `book_tag`
 
 Many-to-many association between books and tags.
@@ -505,6 +545,7 @@ index on ``is_current`` and by the service layer).
 | `borrowed` | Borrowed |
 | `digital_access` | Digital Access |
 | `to_acquire` | To Acquire |
+| `not_owned_anymore` | Not Owned Anymore |
 
 ### `AvatarSource`
 

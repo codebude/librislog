@@ -32,11 +32,12 @@ A stacked bar showing how your library is divided among the four reading statuse
 
 ### Acquisition Status Distribution
 
-A stacked bar showing how your library is divided among the four acquisition (ownership) statuses:
+A stacked bar showing how your library is divided among the five acquisition (ownership) statuses:
 - Owned
 - Borrowed
 - Digital Access
 - Needs to be acquired
+- Not owned anymore
 
 ### Page Buckets
 
@@ -44,6 +45,10 @@ A stacked bar showing:
 - **Pages to Read** — Total pages in "Want to Read" books
 - **Pages Read** — Total pages in "Read" books
 - **Pages Wasted** — Pages read in "Did Not Finish" books
+
+### Rating Statistics
+
+The rating section shows how many books have a rating, how many do not, and the average rating (displayed to one decimal place). Top Rated and Worst Rated list books by their exact rating, including fractional values such as 4.3 or 4.8, so books within the same whole star are ordered by their precise rating; ties keep the newest-added-first order.
 
 ## Bar Charts
 

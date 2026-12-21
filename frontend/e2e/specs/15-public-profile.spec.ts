@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { test, expect, type Browser, type Page } from '@playwright/test';
 import { loginViaUi } from '../fixtures/auth.fixture';
 import { SEED_USER } from '../fixtures/seed-data';
-import { seedBooks } from '../fixtures/seed.api';
+import { getBookId, seedBooks, seedReview } from '../fixtures/seed.api';
 
 async function createShareLink(
 	page: Page,
@@ -231,5 +231,180 @@ test.describe('Public profile picture', () => {
 		const hiddenPage = await openIncognito(browser, shareUrl);
 		await expect(hiddenPage.locator('main img[src*="/avatar"]')).toHaveCount(0);
 		await hiddenPage.close();
+	});
+});
+
+test.describe('Public profile reviews', () => {
+	test.beforeEach(async ({ page }) => {
+		await loginViaUi(page, SEED_USER.email, SEED_USER.password);
+
+		// The shared E2E database may hold German from spec 11.2, and the labels
+		// below are English, so the profile language is pinned here. The waits are
+		// on the settings round trips themselves: the select only carries the
+		// stored value once the GET answered, and the UI locale only follows the
+		// PATCH.
+		const settingsLoaded = page.waitForResponse(
+			(response) =>
+				response.url().includes('/api/profile/settings') &&
+				response.request().method() === 'GET' &&
+				response.ok()
+		);
+		await page.goto('/profile');
+		await settingsLoaded;
+
+		await page.locator('select[name="language"]').selectOption('en');
+		const settingsSaved = page.waitForResponse(
+			(response) =>
+				response.url().includes('/api/profile/settings') &&
+				response.request().method() === 'PATCH' &&
+				response.ok()
+		);
+		await page.locator('#section-language button[class*="btn-primary"]').click();
+		await settingsSaved;
+		// Proof that the page itself switched: the section the link is created in
+		// is addressed by its English heading.
+		await expect(page.getByRole('heading', { name: 'Share Profile' })).toBeVisible();
+
+		await seedBooks(page, [
+			{ title: 'Neuromancer', author: 'William Gibson', isbn: '9780441569595', reading_status: 'read', page_count: 271, date_started: '2024-04-01', date_finished: '2024-04-12' }
+		]);
+	});
+
+	test('15.10 reviews appear only when the section is switched on', async ({ page, browser }) => {
+		const bookId = await getBookId(page, 'Neuromancer');
+		await seedReview(page, bookId, {
+			title: 'Cold and sharp',
+			body: 'The prose cuts. It is **precise**.',
+			quote: 'The sky above the port.'
+		});
+
+		const offUrl = await createShareLink(page, 'Reviews Off', { sections: ['username', 'full_library'] });
+		const off = await openIncognito(browser, offUrl);
+		await expect(off.getByRole('heading', { name: 'Full Library' })).toBeVisible({ timeout: 10_000 });
+		await expect(off.getByRole('heading', { name: 'Reviews' })).toHaveCount(0);
+		await expect(off.getByText('The prose cuts.')).toHaveCount(0);
+		await expect(off.getByText('Cold and sharp')).toHaveCount(0);
+		await off.close();
+
+		const onUrl = await createShareLink(page, 'Reviews On', {
+			sections: ['username', 'full_library', 'reviews']
+		});
+		const on = await openIncognito(browser, onUrl);
+		await expect(on.getByRole('heading', { name: 'Reviews' })).toBeVisible({ timeout: 10_000 });
+		await expect(on.getByText('Cold and sharp')).toBeVisible();
+		// The book is named, but nothing private about it travels with the review.
+		await expect(on.getByText('Neuromancer').first()).toBeVisible();
+
+		// A teaser, not the review: the excerpt is flattened to plain text, and
+		// the quote stays in the dialog.
+		await expect(on.getByText('The prose cuts. It is precise.')).toBeVisible();
+		await expect(on.getByText('The sky above the port.')).toHaveCount(0);
+		await expect(on.locator('strong', { hasText: 'precise' })).toHaveCount(0);
+
+		await on.getByRole('button', { name: 'Read the full review of Neuromancer' }).click();
+		const dialog = on.getByRole('dialog');
+		await expect(dialog).toBeVisible();
+		// The full review is drawn where the teaser could not: markdown rendered,
+		// quote in place.
+		await expect(dialog.locator('strong')).toHaveText('precise');
+		await expect(dialog.getByText('The sky above the port.')).toBeVisible();
+
+		await dialog.getByRole('button', { name: 'Close' }).first().click();
+		await expect(dialog).toHaveCount(0);
+		await on.close();
+	});
+
+	test('15.11 a flagged review stays behind its gate for viewers', async ({ page, browser }) => {
+		const bookId = await getBookId(page, 'Neuromancer');
+		await seedReview(page, bookId, {
+			body: 'Wintermute tricks everyone in chapter thirty.',
+			contains_spoiler: true
+		});
+
+		const shareUrl = await createShareLink(page, 'Reviews Spoiler', {
+			sections: ['username', 'reviews']
+		});
+		const viewer = await openIncognito(browser, shareUrl);
+		await expect(viewer.getByRole('heading', { name: 'Reviews' })).toBeVisible({ timeout: 10_000 });
+		await expect(viewer.getByText('Contains spoilers')).toBeVisible();
+		// The card gives nothing away: neither the body nor an excerpt of it.
+		await expect(viewer.getByText('Wintermute tricks everyone')).toHaveCount(0);
+
+		await viewer
+			.getByRole('button', { name: 'Read the full review of Neuromancer' })
+			.click();
+		const dialog = viewer.getByRole('dialog');
+		await expect(dialog).toBeVisible();
+		// Opened the dialog, not the review: the gate stands inside it too.
+		await expect(dialog.getByText('Wintermute tricks everyone')).toHaveCount(0);
+		await expect(dialog.getByRole('button', { name: 'Show review' })).toBeVisible();
+
+		await dialog.getByRole('button', { name: 'Show review' }).click();
+		await expect(dialog.getByText('Wintermute tricks everyone')).toBeVisible();
+		await viewer.close();
+	});
+
+	test('15.12 a long list of reviews arrives in batches', async ({ page, browser }) => {
+		// Enough reviews that the section has to cut them off: whatever a review
+		// somebody else left on the shared database holds, six more titles put
+		// the total past the first batch.
+		const titles = [
+			'Snow Crash',
+			'A Fire Upon the Deep',
+			'The Fingers of Time',
+			'Hyperion',
+			"Old Man's War",
+			'Use of Weapons'
+		];
+		await seedBooks(
+			page,
+			titles.map((title, index) => ({
+				title,
+				author: `Author ${index + 1}`,
+				isbn: `97830000000${index}0`,
+				reading_status: 'read' as const,
+				page_count: 100,
+				date_started: '2024-02-01',
+				date_finished: '2024-02-05'
+			}))
+		);
+		for (const title of titles) {
+			const id = await getBookId(page, title);
+			await seedReview(page, id, { body: `What makes ${title} worth reading.` });
+		}
+
+		const shareUrl = await createShareLink(page, 'Reviews Batching', {
+			sections: ['username', 'reviews']
+		});
+		const viewer = await openIncognito(browser, shareUrl);
+		await expect(viewer.getByRole('heading', { name: 'Reviews' })).toBeVisible({ timeout: 10_000 });
+
+		const cards = viewer.getByRole('button', { name: 'Read the full review of' });
+		await expect(cards).toHaveCount(4);
+		// Something is still missing at this point, or the batching proves nothing.
+		const shown = await Promise.all(
+			titles.map((title) => viewer.getByText(title).first().isVisible())
+		);
+		expect(shown.filter(Boolean).length).toBeLessThan(titles.length);
+
+		const more = viewer.getByRole('button', { name: 'Load more' });
+		await expect(more).toBeVisible();
+		// How many reviews the shared database holds in total is not this test's
+		// business, so it asks for the rest until nothing is left to ask for.
+		let batches = 0;
+		while ((await more.count()) > 0) {
+			const before = await cards.count();
+			await more.first().click();
+			await expect
+				.poll(async () => cards.count(), { timeout: 10_000 })
+				.toBeGreaterThan(before);
+			batches += 1;
+			expect(batches).toBeLessThan(10);
+		}
+
+		for (const title of titles) {
+			await expect(viewer.getByText(title).first()).toBeVisible();
+		}
+		await viewer.close();
 	});
 });

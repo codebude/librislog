@@ -14,6 +14,7 @@ Use `<field>:<value>` to search in a single field. The field prefixes are always
 | `language` | Language | `language:Japanese` |
 | `tag` | Tag name | `tag:fantasy` |
 | `possession` | Possession status | `possession:owned` |
+| `rating` | Star rating | `rating:>=4.5` |
 | `medium` | Book medium | `medium:audiobook` |
 | `notes` | Private notes | `notes:"to reread"` |
 | `description` | Blurb / description | `description:"middle earth"` |
@@ -29,9 +30,14 @@ The `possession` prefix matches the exact possession status. The original enum k
 - `to_acquire` (or `to acquire`)
 - `owned`
 - `borrowed`
-- `digital`
+- `digital_access`
+- `not_owned_anymore` (or `not owned anymore`)
 
-Example: `possession:"to acquire"` shows books you want to buy.
+Example: `possession:"to acquire"` shows books you want to buy. `possession:not_owned_anymore` shows books you no longer own.
+
+### Rating values
+
+The `rating` prefix matches the book's star rating. A plain value matches exactly (`rating:4.5` shows books rated 4.5), and comparisons are supported with `>=`, `<=`, `>` and `<` (for example `rating:>=4.5` shows books rated 4.5 or higher). Unrated books never match a positive rating term. Negated rating terms (such as `-rating:>=4.5`) also match unrated books.
 
 ### Medium values
 

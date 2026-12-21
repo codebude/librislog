@@ -1,12 +1,13 @@
 """SQLModel ORM models for LibrisLog database tables."""
 
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import Enum
 import re
 from typing import Optional
 from datetime import date, datetime, timezone
 
 import sqlalchemy as sa
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from sqlalchemy import Column, DateTime, TypeDecorator
 from sqlmodel import Field, SQLModel
 
@@ -52,6 +53,29 @@ class AcquisitionStatus(str, Enum):
     borrowed = "borrowed"
     digital_access = "digital_access"
     to_acquire = "to_acquire"
+    not_owned_anymore = "not_owned_anymore"
+
+
+def normalize_rating(value: object) -> float:
+    """Validate and normalize a star rating to one decimal place in [1.0, 5.0].
+
+    Shared by the API schemas and the data-import parser so every write
+    path stores the same canonical values (for example ``4``, ``4.0`` and
+    ``4.00`` all become ``4.0``, and ``4.25`` rounds half-up to ``4.3``).
+    Raises ``ValueError`` for booleans, non-finite, unparseable, or
+    out-of-range input; callers turn that into a 422 or an import error.
+    """
+    if isinstance(value, bool) or value is None:
+        raise ValueError("rating must be a number between 1 and 5")
+    try:
+        dec = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("rating must be a number between 1 and 5") from exc
+    if not dec.is_finite():
+        raise ValueError("rating must be a number between 1 and 5")
+    if dec < 1 or dec > 5:
+        raise ValueError("rating must be between 1 and 5")
+    return float(dec.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
 
 
 def normalize_medium_key(value: str) -> str:
@@ -116,12 +140,20 @@ class Book(SQLModel, table=True):
         if isinstance(data, dict) and "cover_url" in data and data["cover_url"] == "":
             data["cover_url"] = None
         return data
+
+    @field_validator("rating")
+    @classmethod
+    def validate_rating(cls, value: object) -> Optional[float]:
+        if value is None:
+            return None
+        return normalize_rating(value)
+
     published_year: Optional[int] = None
     page_count: int = Field(default=0)
     language: Optional[str] = Field(default=None, max_length=2)
     notes: Optional[str] = None
     blurb: Optional[str] = None
-    rating: Optional[int] = Field(default=None, ge=1, le=5)
+    rating: Optional[float] = Field(default=None, ge=1.0, le=5.0)
     reading_status: ReadingStatus = Field(default=ReadingStatus.want_to_read, index=True)
     acquisition_status: AcquisitionStatus = Field(default=AcquisitionStatus.owned, index=True)
     medium: Optional[Medium] = Field(default=None, index=True)
@@ -190,6 +222,11 @@ class BookAuthor(SQLModel, table=True):
 
 class User(SQLModel, table=True):
     """A user account."""
+
+    # Never reuse a freed primary key. Without AUTOINCREMENT, SQLite assigns
+    # MAX(id) + 1, so deleting the newest account lets the next registered user
+    # inherit that id, and any row an incomplete deletion left behind for it.
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id: Optional[int] = Field(default=None, primary_key=True)
     firstname: str
@@ -367,6 +404,40 @@ class ReadingProgress(SQLModel, table=True):
     updated_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(UtcDateTime, default=utcnow)
+    )
+
+
+class BookReview(SQLModel, table=True):
+    """A markdown review written by the owner of a book.
+
+    Lives in its own table instead of on ``book`` so the review keeps its own
+    lifecycle: the book row, its exports, and the edit form stay untouched, and a
+    review can be exposed on a public profile without ever putting the private
+    ``notes`` or ``blurb`` fields in reach.
+
+    At most one review exists per book (and therefore per owner, since a book
+    row is owned by exactly one user), enforced by a unique constraint.
+    """
+
+    __tablename__: str = "book_review"
+    __table_args__ = (
+        sa.UniqueConstraint("book_id", "user_id", name="uq_book_review_book_id_user_id"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: int = Field(foreign_key="book.id", index=True)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    title: Optional[str] = Field(default=None, max_length=200)
+    body: str = Field(max_length=50_000)
+    quote: Optional[str] = Field(default=None, max_length=2_000)
+    contains_spoiler: bool = Field(default=False)
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime, default=utcnow)
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime, default=utcnow, onupdate=utcnow)
     )
 
 

@@ -298,6 +298,51 @@ describe('AddBookModal', () => {
 		});
 	});
 
+	it('submits a decimal rating set by keyboard on the star slider', async () => {
+		mockBooksCreate.mockResolvedValue({ id: 3, title: 'Decimal Book' });
+		render(AddBookModal, { props: { open: true } });
+
+		const titleInput = screen.getByLabelText(/Title/);
+		await fireEvent.input(titleInput, { target: { value: 'Decimal Book' } });
+		fillAuthorAndPages('Frank Herbert');
+
+		const slider = screen.getByRole('slider');
+		await fireEvent.keyDown(slider, { key: 'Home' });
+		await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+		await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+		await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Add Book' }));
+		await waitFor(() => {
+			expect(mockBooksCreate).toHaveBeenCalledWith(
+				expect.objectContaining({ rating: 1.3 })
+			);
+		});
+	});
+
+	it('does not clear the rating when the Rating label text is clicked', async () => {
+		render(AddBookModal, { props: { open: true } });
+		const slider = screen.getByRole('slider', { name: 'Rating' });
+		await fireEvent.keyDown(slider, { key: 'Home' });
+		expect(slider).toHaveAttribute('aria-valuenow', '1');
+
+		// The label text must not forward the click to the widget's clear
+		// button (the reason the wrapper is a div, not a label).
+		await fireEvent.click(screen.getByText('Rating'));
+		expect(slider).toHaveAttribute('aria-valuenow', '1');
+		expect(screen.getByLabelText('Clear rating')).toBeInTheDocument();
+	});
+
+	it('offers the not_owned_anymore possession option', () => {
+		// happy-dom cannot drive bind:value to a non-first option; submitting a
+		// selected not_owned_anymore value is covered by Playwright test 3.5 in
+		// e2e/specs/03-library-browsing.spec.ts.
+		render(AddBookModal, { props: { open: true } });
+
+		const possessionSelect = screen.getByRole('combobox', { name: /Possession/ }) as HTMLSelectElement;
+		expect(possessionSelect.querySelector('option[value="not_owned_anymore"]')).not.toBeNull();
+	});
+
 	it('sets default status from prop', () => {
 		render(AddBookModal, {
 			props: { open: true, defaultStatus: 'currently_reading' }

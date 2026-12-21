@@ -23,6 +23,8 @@ import type {
 	CoverCandidateList,
 	BookImportCandidate,
 	BookProgress,
+	BookReview,
+	BookReviewWrite,
 	DailyPagesResponse,
 	DashboardQuote,
 	GamificationResponse,
@@ -557,6 +559,22 @@ export const api = {
 				method: 'POST',
 				body: JSON.stringify(data)
 			});
+		},
+
+		review: {
+			/** Null when the book has no review yet. */
+			get(bookId: number): Promise<BookReview | null> {
+				return request<BookReview | null>(`/books/${bookId}/review`);
+			},
+			upsert(bookId: number, data: BookReviewWrite): Promise<BookReview> {
+				return request<BookReview>(`/books/${bookId}/review`, {
+					method: 'PUT',
+					body: JSON.stringify(data)
+				});
+			},
+			delete(bookId: number): Promise<void> {
+				return request<void>(`/books/${bookId}/review`, { method: 'DELETE' });
+			}
 		},
 
 		sessions: {

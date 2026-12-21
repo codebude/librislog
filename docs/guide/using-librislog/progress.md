@@ -4,7 +4,7 @@ Track your reading progress with page-level granularity. Each update is recorded
 
 ## Updating Progress
 
-For books with a page count, open the book detail view and drag the progress slider or type the current page number. Progress is saved automatically when you release the slider or blur the input.
+For books with a page count, open the book detail view and drag the progress slider or type the current page number. Clicking or tabbing into the current-page field selects its contents, so typing a new number replaces the old one directly. Progress is saved automatically when you release the slider or blur the input. In the library, the card overflow menu's **Mark as read** action can also finish a book in one step: it marks the book as read and logs the final page as progress (unless progress is already complete or the page count is unknown, in which case only the status changes).
 
 ![Progress slider and percentage in the book detail view](/screenshots/progress-detail.png)
 

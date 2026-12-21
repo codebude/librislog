@@ -12,6 +12,7 @@ from typing import Any
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from app._build_info import __version__
+from app.auth import CREDENTIALS_VERSION_LOCK
 from app.config import settings
 from app.database import engine
 
@@ -133,7 +134,16 @@ def _recreate_engine() -> None:
         SQLModel.metadata.create_all(new_engine)
         _stamp_alembic_head_if_fresh()
     _run_alembic_migrations()
+    previous_engine = db_mod.engine
     db_mod.engine = new_engine
+    if previous_engine is not new_engine:
+        # Dispose the replaced engine's pool so its connections to the old
+        # database file do not leak. The module global already points at the
+        # new engine, so a dispose failure here must not fail the restore.
+        try:
+            previous_engine.dispose()
+        except Exception:
+            logger.warning("Failed to dispose replaced engine", exc_info=True)
 
 
 def _acquire_operation_lock() -> None:
@@ -352,11 +362,37 @@ def validate_backup_zip(zip_bytes: bytes) -> dict[str, Any]:
 
 
 def _save_safety_backup(database_url: str, data_dir: str) -> str:
-    """Copy the current data directory to a temporary safety backup before restoring."""
+    """Copy the current data directory to a temporary safety backup before restoring.
+
+    The database snapshot is taken with SQLite's online backup API rather
+    than a plain file copy: production runs in WAL mode, and committed
+    transactions that have not checkpointed yet live only in the ``-wal``
+    file, so copying just the main file would snapshot a stale database
+    and a rollback would silently lose committed state (including
+    credentials versions that live sessions depend on). The backup API
+    produces a consistent snapshot including committed WAL contents while
+    other connections remain open.
+    """
     safety_dir = tempfile.mkdtemp(prefix="librislog_safety_", dir=data_dir)
     db_path = _extract_db_path(database_url)
+    live_db_files: set[Path] = set()
     if os.path.isfile(db_path):
-        shutil.copy2(db_path, os.path.join(safety_dir, "database.db"))
+        db_resolved = Path(db_path).resolve()
+        live_db_files = {
+            db_resolved,
+            Path(f"{db_resolved}-wal"),
+            Path(f"{db_resolved}-shm"),
+        }
+        source = sqlite3.connect(db_path, timeout=30)
+        try:
+            source.execute("PRAGMA busy_timeout = 30000")
+            dest = sqlite3.connect(os.path.join(safety_dir, "database.db"))
+            try:
+                source.backup(dest)
+            finally:
+                dest.close()
+        finally:
+            source.close()
     data_path = Path(data_dir).resolve()
     backup_temp_resolved = Path(settings.backup_temp_dir).resolve()
     safety_resolved = Path(safety_dir).resolve()
@@ -364,6 +400,12 @@ def _save_safety_backup(database_url: str, data_dir: str) -> str:
         for item in data_path.iterdir():
             item_resolved = item.resolve()
             if item_resolved == safety_resolved or item_resolved == backup_temp_resolved:
+                continue
+            # The live database (and its WAL/SHM siblings) is already
+            # captured consistently above; copying the raw files here would
+            # overwrite that snapshot with a stale main-file copy and could
+            # resurrect a stale WAL during rollback.
+            if item_resolved in live_db_files:
                 continue
             dest = os.path.join(safety_dir, item.name)
             if item.is_dir():
@@ -401,6 +443,110 @@ def _cleanup_safety_backup(safety_dir: str) -> None:
         logger.warning("Failed to clean up safety backup %s: %s", safety_dir, exc)
 
 
+def _dispose_current_engine() -> None:
+    """Dispose the currently installed ``app.database`` engine's pool.
+
+    Always resolves the engine through the ``app.database`` module (which
+    ``_recreate_engine`` replaces) rather than an import-time alias, so the
+    engine that can actually hold connections to the database file being
+    replaced or rolled back is the one that gets disposed.
+    """
+    import app.database as db_mod
+
+    try:
+        db_mod.engine.dispose()
+    except Exception:
+        logger.warning("Failed to dispose current engine", exc_info=True)
+
+
+def _read_credentials_version_high_water(db_path: str) -> int:
+    """Return the maximum ``credentials_version`` in a database file, or 0.
+
+    Lenient by design: this reads the *pre-restore* live database before
+    anything is replaced, and a missing file, table, or column simply
+    contributes no floor. The strict schema check lives in
+    ``_invalidate_restored_user_sessions`` for the restored database.
+    """
+    if not os.path.isfile(db_path):
+        return 0
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        conn.execute("PRAGMA busy_timeout = 30000")
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if "user" not in tables:
+            return 0
+        columns = {row[1] for row in conn.execute('PRAGMA table_info("user")')}
+        if "credentials_version" not in columns:
+            return 0
+        row = conn.execute(
+            'SELECT COALESCE(MAX(credentials_version), 0) FROM "user"'
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+    finally:
+        conn.close()
+
+
+def _invalidate_restored_user_sessions(database_url: str, high_water_floor: int) -> int:
+    """Invalidate all browser sessions against the restored database.
+
+    Sets every restored user's ``credentials_version`` to a high-water
+    value strictly greater than both the restored maximum and
+    ``high_water_floor`` (the pre-restore maximum, read from the live
+    database before replacement). A plain ``restored + 1`` bump is not enough:
+    it can collide with a valid pre-restore cookie version (for example a
+    pre-restore session at version 1 meeting a backup restored at version
+    0 and bumped to 1). The high-water assignment is monotonic across
+    repeated restores of the same backup, because each restore floors at
+    the then-current maximum. It is persistent in the DB file, unlike
+    clearing a single response cookie. Returns the number of users
+    updated.
+
+    Fails closed: a restored database without a ``user`` table or without
+    the ``credentials_version`` column raises, so `restore_backup` rolls
+    back instead of reporting success with sessions left valid. Real
+    restores always run migrations in ``_recreate_engine`` before this
+    point, so the schema is present on the success path.
+    """
+    db_path = _extract_db_path(database_url)
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        conn.execute("PRAGMA busy_timeout = 30000")
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if "user" not in tables:
+            raise RuntimeError(
+                "Restored database has no user table; "
+                "refusing to complete restore without session invalidation"
+            )
+        columns = {row[1] for row in conn.execute('PRAGMA table_info("user")')}
+        if "credentials_version" not in columns:
+            raise RuntimeError(
+                "Restored database has no credentials_version column; "
+                "refusing to complete restore without session invalidation"
+            )
+        row = conn.execute(
+            'SELECT COALESCE(MAX(credentials_version), 0) FROM "user"'
+        ).fetchone()
+        restored_max = int(row[0]) if row and row[0] is not None else 0
+        target_version = max(high_water_floor, restored_max) + 1
+        cursor = conn.execute(
+            'UPDATE "user" SET credentials_version = ?', (target_version,)
+        )
+        conn.commit()
+        return cursor.rowcount
+    finally:
+        conn.close()
+
+
 def restore_backup(
     backup_zip_bytes: bytes,
     database_url: str,
@@ -423,11 +569,25 @@ def restore_backup(
         A dict with restored book, cover, and avatar counts.
     """
     _acquire_operation_lock()
+    # Lock ordering: backup operation lock first, then the shared
+    # credentials-version lock (see app.auth.CREDENTIALS_VERSION_LOCK).
+    # The credential lock is held from before the safety snapshot and
+    # high-water read until replacement + invalidation (or rollback)
+    # complete, so a concurrent password reset cannot commit a version
+    # that escapes the restore floor and collides with the target.
+    CREDENTIALS_VERSION_LOCK.acquire()
     try:
         safety_dir = _save_safety_backup(database_url, data_dir)
         logger.info("Safety backup saved to %s", safety_dir)
 
         try:
+            # Floor for post-restore session invalidation, read from the
+            # LIVE database before replacement so committed WAL contents
+            # are visible (a copy of the main file alone can be stale).
+            # Any failure here still goes through rollback below.
+            pre_restore_high_water = _read_credentials_version_high_water(
+                _extract_db_path(database_url)
+            )
             with tempfile.SpooledTemporaryFile(max_size=len(backup_zip_bytes)) as buf:
                 buf.write(backup_zip_bytes)
                 buf.seek(0)
@@ -473,7 +633,7 @@ def restore_backup(
 
                     backup_db = zf.read("database.db")
 
-            engine.dispose()
+            _dispose_current_engine()
             db_path = _extract_db_path(database_url)
             tmp_path = ""
             try:
@@ -501,6 +661,22 @@ def restore_backup(
 
             _recreate_engine()
 
+            # The restored database is live now. Invalidate every pre-restore
+            # browser session (including the restoring admin's) by raising all
+            # credentials versions to a high-water value above both the
+            # pre-restore and restored maximums, so nobody can silently
+            # continue, or be silently re-authenticated, as a restored account
+            # that happens to share their user id and version. This runs only
+            # on the success path: if it fails, the rollback below restores
+            # the safety copy and existing sessions stay valid.
+            invalidated_users = _invalidate_restored_user_sessions(
+                database_url, pre_restore_high_water
+            )
+            logger.info(
+                "Invalidated existing sessions for %s restored user(s)",
+                invalidated_users,
+            )
+
             _cleanup_safety_backup(safety_dir)
             logger.info("Safety backup cleaned up")
 
@@ -511,9 +687,15 @@ def restore_backup(
             }
         except Exception as exc:
             logger.exception("Restore failed, rolling back safety backup")
+            # A failure can happen after _recreate_engine installed the
+            # restored engine, whose pooled connections still point at the
+            # restored file. Dispose the current engine before copying the
+            # safety database back over it.
+            _dispose_current_engine()
             _rollback_safety_backup(safety_dir, database_url, data_dir)
             _recreate_engine()
             _cleanup_safety_backup(safety_dir)
             raise RuntimeError(f"Restore failed and was rolled back: {exc}") from exc
     finally:
+        CREDENTIALS_VERSION_LOCK.release()
         _release_operation_lock()

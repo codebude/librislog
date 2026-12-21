@@ -23,6 +23,9 @@
 		hint?: string;
 	} = $props();
 
+	const uid = $props.id();
+	const listboxId = `tag-suggestion-list-${uid}`;
+
 	const listMode = $derived(values !== undefined);
 
 	let inputValue = $state('');
@@ -233,7 +236,7 @@
 	});
 </script>
 
-<div class="flex flex-col gap-1" role="combobox" aria-expanded={isOpen} aria-controls="suggestion-list">
+<div class="flex flex-col gap-1" role="combobox" aria-expanded={isOpen} aria-controls={listboxId}>
 	<span class="label label-text">{label ?? $_('book.tags')}</span>
 
 	<div class="relative">
@@ -280,6 +283,7 @@
 
 		{#if isOpen}
 			<ul
+				id={listboxId}
 				role="listbox"
 				class="z-50 bg-base-100 border border-base-300 rounded-lg shadow-lg max-h-48 overflow-y-auto"
 				style={dropdownStyle || 'position:absolute;left:0;right:0;margin-top:0.25rem'}

@@ -9,6 +9,7 @@
 	import CoverPicker from './CoverPicker.svelte';
 	import TagInput from './TagInput.svelte';
 	import SuggestionInput from './SuggestionInput.svelte';
+	import StarRating from './StarRating.svelte';
 	import { ScanBarcode, ShoppingBasket, X } from '@lucide/svelte';
 
 	let {
@@ -48,7 +49,7 @@
 	let tags = $state('');
 	let notes = $state('');
 	let blurb = $state('');
-	let rating = $state('');
+	let rating = $state<number | null>(null);
 	let status = $state<ReadingStatus>('want_to_read');
 	let acquisitionStatus = $state<AcquisitionStatus | ''>('');
 	let medium = $state<Medium | ''>('');
@@ -79,7 +80,7 @@
 		tags = '';
 		notes = '';
 		blurb = '';
-		rating = '';
+		rating = null;
 		status = defaultStatus;
 		acquisitionStatus = '';
 		medium = '';
@@ -183,7 +184,7 @@
 				tags: tags || null,
 				notes: notes || null,
 				blurb: blurb || null,
-				rating: rating ? parseInt(rating) : null,
+				rating,
 				reading_status: status,
 				acquisition_status: acquisitionStatus,
 				medium: medium || null,
@@ -215,7 +216,8 @@
 		{ value: 'owned', label: 'acquisition.owned' },
 		{ value: 'borrowed', label: 'acquisition.borrowed' },
 		{ value: 'digital_access', label: 'acquisition.digital_access' },
-		{ value: 'to_acquire', label: 'acquisition.to_acquire' }
+		{ value: 'to_acquire', label: 'acquisition.to_acquire' },
+		{ value: 'not_owned_anymore', label: 'acquisition.not_owned_anymore' }
 	];
 	const MEDIUM_OPTIONS: { value: Medium; label: string }[] = [
 		{ value: 'Print', label: 'medium.print' },
@@ -326,10 +328,10 @@
 								placeholder="EN, DE, FR..."
 							/>
 						</label>
-						<label class="flex flex-col gap-1">
-							<span class="label label-text">{$_('common.rating')} (1-5)</span>
-							<input type="number" class="input input-bordered" name="rating" bind:value={rating} min="1" max="5" />
-						</label>
+						<div class="flex flex-col gap-1">
+							<span class="label label-text">{$_('common.rating')}</span>
+							<StarRating value={rating} onChange={(v) => (rating = v)} />
+						</div>
 					</div>
 				<TagInput bind:value={tags} name="tags" disabled={submitting} fetchSuggestions={(q) => api.books.suggestions.tags(q)} />
 				<label class="flex flex-col gap-1">

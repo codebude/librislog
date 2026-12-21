@@ -1,3 +1,4 @@
+import csv
 import io
 import json
 import zipfile
@@ -24,7 +25,7 @@ def _parse_sse(text: str) -> list[dict[str, str | int | bool | None]]:
 def test_data_export_zip_contains_manifest_and_books_json(client: TestClient) -> None:
     create_resp = client.post(
         "/api/books",
-        json={"title": "Dune", "author": "Frank Herbert", "page_count": 412, "reading_status": "read", "medium": "Print"},
+        json={"title": "Dune", "author": "Frank Herbert", "page_count": 412, "reading_status": "read", "medium": "Print", "acquisition_status": "not_owned_anymore"},
     )
     assert create_resp.status_code == 201
 
@@ -47,12 +48,13 @@ def test_data_export_zip_contains_manifest_and_books_json(client: TestClient) ->
         books = json.loads(zf.read("books.json"))
         assert books[0]["title"] == "Dune"
         assert books[0]["medium"] == "Print"
+        assert books[0]["acquisition_status"] == "not_owned_anymore"
 
 
 def test_data_export_csv_format(client: TestClient) -> None:
     create_resp = client.post(
         "/api/books",
-        json={"title": "Dune", "author": "Frank Herbert", "page_count": 412, "reading_status": "read", "medium": "Audiobook"},
+        json={"title": "Dune", "author": "Frank Herbert", "page_count": 412, "reading_status": "read", "medium": "Audiobook", "acquisition_status": "not_owned_anymore"},
     )
     assert create_resp.status_code == 201
 
@@ -72,6 +74,7 @@ def test_data_export_csv_format(client: TestClient) -> None:
         assert "medium" in books_csv.splitlines()[0]
         assert "Audiobook" in books_csv
         assert "Dune" in books_csv
+        assert "not_owned_anymore" in books_csv
 
 
 def test_data_export_with_covers(client: TestClient, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
@@ -744,3 +747,38 @@ def test_data_import_preview_file_not_found(client: TestClient, monkeypatch: Mon
     )
     assert resp.status_code == 404
     assert resp.json()["detail"] == "Import file not found."
+
+
+def test_data_export_rating_formatting(client: TestClient) -> None:
+    for title, rating in [("Decimal Book", 4.5), ("Whole Book", 4)]:
+        create_resp = client.post(
+            "/api/books",
+            json={
+                "title": title,
+                "author": "Frank Herbert",
+                "page_count": 412,
+                "reading_status": "read",
+                "rating": rating,
+            },
+        )
+        assert create_resp.status_code == 201
+
+    export_resp = client.post(
+        "/api/data/export", json={"datasets": ["books"], "format": "json"}
+    )
+    assert export_resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(export_resp.content), "r") as zf:
+        books = json.loads(zf.read("books.json"))
+    by_title = {b["title"]: b["rating"] for b in books}
+    assert by_title["Decimal Book"] == 4.5
+    assert by_title["Whole Book"] == 4.0
+
+    export_resp = client.post(
+        "/api/data/export", json={"datasets": ["books"], "format": "csv"}
+    )
+    assert export_resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(export_resp.content), "r") as zf:
+        rows = list(csv.DictReader(io.StringIO(zf.read("books.csv").decode())))
+    by_title_csv = {r["title"]: r["rating"] for r in rows}
+    assert by_title_csv["Decimal Book"] == "4.5"
+    assert by_title_csv["Whole Book"] == "4"

@@ -5,7 +5,9 @@
 	import { _, setLocale, SUPPORTED_LOCALES, locale } from '#lib/i18n/index.js';
 	import { api } from '#lib/api.js';
 	import UserAvatar from '#lib/components/UserAvatar.svelte';
-	import { Moon, Palette, Star, Sun } from '@lucide/svelte';
+	import PublicReviewDialog from '#lib/components/PublicReviewDialog.svelte';
+	import StarRating from '#lib/components/StarRating.svelte';
+	import { Moon, Palette, Star, Sun, BookOpen, TriangleAlert } from '@lucide/svelte';
 	import {
 		applyThemeToDocument,
 		cycleTheme,
@@ -17,6 +19,7 @@
 	import { formatDate } from '#lib/date.js';
 	import { formatAuthors } from '#lib/utils/authors.js';
 	import { formatLanguageCode } from '#lib/utils/language.js';
+	import { spoilerSafeExcerpt } from '#lib/utils/markdown.js';
 	import {
 		PUBLIC_PROFILE_SECTIONS,
 		PUBLIC_PROFILE_STATISTICS,
@@ -26,6 +29,7 @@
 	import type {
 		PublicProfileBook,
 		PublicProfileResponse,
+		PublicProfileReview,
 		PublicProfileSectionKey
 	} from '#lib/types.js';
 
@@ -56,6 +60,11 @@
 
 	const DIST_COLORS = ['bg-primary', 'bg-secondary', 'bg-accent', 'bg-info', 'bg-success', 'bg-warning', 'bg-error'];
 
+	/** Reviews shown before the reader asks for the next batch. */
+	const REVIEWS_PAGE_SIZE = 4;
+	/** How much of a review the teaser on a card gives away, in characters. */
+	const REVIEW_TEASER_LENGTH = 160;
+
 	const THEME_ICONS: Record<ThemeMode, typeof Sun> = {
 		light: Sun,
 		dark: Moon,
@@ -70,6 +79,10 @@
 	let libraryLimit = $state(8);
 	let libraryQuery = $state('');
 	let timelineLimit = $state(5);
+	// Reviews come in batches like the library does, so a profile with reviews on
+	// every book still opens as something a visitor can take in at a glance.
+	let reviewsLimit = $state(REVIEWS_PAGE_SIZE);
+	let openReview = $state<PublicProfileReview | null>(null);
 	let trendRange = $state<'12months' | '3years' | 'alltime'>('12months');
 	let previousLocale = $state<string | null>(null);
 
@@ -212,7 +225,8 @@
 				[$_('acquisition.owned'), 'bg-primary'],
 				[$_('acquisition.borrowed'), 'bg-secondary'],
 				[$_('acquisition.digital_access'), 'bg-info'],
-				[$_('acquisition.to_acquire'), 'bg-warning']
+				[$_('acquisition.to_acquire'), 'bg-warning'],
+				[$_('acquisition.not_owned_anymore'), 'bg-neutral']
 			],
 			page_buckets: [
 				[$_('statistics.pagesToRead'), 'bg-info'],
@@ -235,7 +249,7 @@
 			return (mappings.acquisition_status_distribution as [string, string][])
 				.map(([label, className], idx) => ({
 					label,
-					value: direct[['owned', 'borrowed', 'digital_access', 'to_acquire'][idx]],
+					value: direct[['owned', 'borrowed', 'digital_access', 'to_acquire', 'not_owned_anymore'][idx]],
 					className
 				}))
 				.filter((row) => row.value > 0);
@@ -576,6 +590,84 @@
 				</section>
 			{/if}
 
+			{#if hasSection('reviews') && (profile.reviews ?? []).length > 0}
+				<section class="card bg-base-100 border border-base-200 shadow-sm rounded-2xl">
+					<div class="card-body">
+						<h2 class="card-title text-lg font-semibold">{$_('publicProfile.sections.reviews')}</h2>
+						<!-- Teasers only. The full text of a review, its markdown and its
+						     quote belong to the dialog a card opens, so a visitor scrolling
+						     a shared profile is never handed a wall of writing, and a
+						     review the author flagged keeps its words out of this page
+						     altogether. -->
+						<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+							{#each (profile.reviews ?? []).slice(0, reviewsLimit) as review (`review-${review.book_id}`)}
+								<div class="rounded-xl border border-base-200 p-4 flex flex-col gap-3 min-w-0">
+									<div class="flex gap-3 min-w-0">
+										<figure class="w-10 h-14 rounded-lg overflow-hidden bg-base-200 shrink-0">
+											{#if review.cover_url}
+												<img
+													src={review.cover_url}
+													alt={$_('book.coverOf', { values: { title: review.book_title } })}
+													class="w-full h-full object-cover"
+													loading="lazy"
+												/>
+											{/if}
+										</figure>
+										<div class="min-w-0 flex-1">
+											<p class="font-medium leading-tight break-words text-sm">{review.book_title}</p>
+											{#if review.book_authors.length > 0}
+												<p class="text-xs text-base-content/50 truncate">
+													{formatAuthors(review.book_authors)}
+												</p>
+											{/if}
+											{#if review.rating !== null}
+												<div class="mt-1">
+													<StarRating value={review.rating} readonly />
+												</div>
+											{/if}
+										</div>
+									</div>
+									{#if review.title}
+										<p class="text-sm font-semibold break-words line-clamp-2">{review.title}</p>
+									{/if}
+									{#if review.contains_spoiler}
+										<span class="badge badge-sm badge-warning gap-1.5 font-medium w-fit">
+											<TriangleAlert class="w-3.5 h-3.5" />
+											{$_('book.reviewSpoilerWarning')}
+										</span>
+									{:else}
+										<p class="text-xs text-base-content/70 break-words line-clamp-2">
+											{spoilerSafeExcerpt(review.body, REVIEW_TEASER_LENGTH)}
+										</p>
+									{/if}
+									<div class="flex items-end justify-between gap-2 mt-auto pt-1">
+										<p class="text-xs text-base-content/50 min-w-0 truncate">
+											{$_('book.reviewUpdated', { values: { date: formatDate(review.updated_at, tz) } })}
+										</p>
+										<button
+											type="button"
+											class="btn btn-sm btn-ghost gap-1.5 shrink-0"
+											aria-haspopup="dialog"
+											aria-label={$_('publicProfile.page.reviewOpenAria', { values: { title: review.book_title } })}
+											onclick={() => (openReview = review)}
+										>
+											<BookOpen class="w-3.5 h-3.5" />
+											{$_('publicProfile.page.reviewOpen')}
+										</button>
+									</div>
+								</div>
+							{/each}
+						</div>
+						{#if (profile.reviews ?? []).length > reviewsLimit}
+							<button
+								class="btn btn-ghost btn-sm self-center mt-2"
+								onclick={() => reviewsLimit += REVIEWS_PAGE_SIZE}
+							>{$_('common.loadMore')}</button>
+						{/if}
+					</div>
+				</section>
+			{/if}
+
 			{#if hasSection('statistics') && profile.statistics}
 				<section class="flex flex-col gap-4">
 					{#if summaryStats.length > 0}
@@ -781,6 +873,10 @@
 			{@html $_('publicProfile.page.shareHint', { values: { app: GITHUB_ANCHOR } })}
 		</div>
 	</footer>
+
+	{#if openReview}
+		<PublicReviewDialog review={openReview} timezone={tz} onClose={() => (openReview = null)} />
+	{/if}
 </div>
 
 <style>

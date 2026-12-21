@@ -104,6 +104,26 @@ def test_create_book_invalid_acquisition_status_returns_422(client: TestClient) 
     assert resp.status_code == 422
 
 
+def test_create_and_update_book_with_not_owned_anymore(client: TestClient) -> None:
+    created = _create_book(
+        client, title="Sold After Reading", reading_status="read", acquisition_status="not_owned_anymore"
+    )
+    assert created["acquisition_status"] == "not_owned_anymore"
+
+    owned = _create_book(client, title="Later Sold")
+    assert owned["acquisition_status"] == "owned"
+    updated = client.patch(
+        f"/api/books/{owned['id']}", json={"acquisition_status": "not_owned_anymore"}
+    )
+    assert updated.status_code == 200
+    assert updated.json()["acquisition_status"] == "not_owned_anymore"
+
+    rejected = client.patch(
+        f"/api/books/{owned['id']}", json={"acquisition_status": "sold"}
+    )
+    assert rejected.status_code == 422
+
+
 def test_create_book_missing_title_returns_422(client: TestClient) -> None:
     resp = client.post("/api/books", json={"author": "Frank Herbert", "page_count": 400})
     assert resp.status_code == 422
@@ -252,6 +272,19 @@ def test_list_books_filter_by_acquisition_status(client: TestClient) -> None:
 
     assert resp.status_code == 200
     assert [book["title"] for book in resp.json()["books"]] == ["To Acquire"]
+
+
+def test_list_books_filter_and_ids_by_not_owned_anymore(client: TestClient) -> None:
+    sold = _create_book(client, title="Sold", reading_status="read", acquisition_status="not_owned_anymore")
+    _create_book(client, title="Kept", reading_status="read", acquisition_status="owned")
+
+    resp = client.get("/api/books?acquisition_status=not_owned_anymore")
+    assert resp.status_code == 200
+    assert [book["title"] for book in resp.json()["books"]] == ["Sold"]
+
+    ids_resp = client.get("/api/books/ids?acquisition_status=not_owned_anymore")
+    assert ids_resp.status_code == 200
+    assert ids_resp.json()["ids"] == [sold["id"]]
 
 
 def test_list_books_search_by_title(client: TestClient) -> None:
@@ -433,6 +466,24 @@ def test_list_books_search_possession_quoted_multiword(client: TestClient) -> No
     assert resp.status_code == 200
     body = resp.json()
     assert [b["title"] for b in body["books"]] == ["Wanted"]
+
+
+def test_list_books_search_possession_not_owned_anymore_forms(client: TestClient) -> None:
+    _create_book(client, title="Sold", reading_status="read", acquisition_status="not_owned_anymore")
+    _create_book(client, title="Kept", acquisition_status="owned")
+
+    for query in (
+        "possession:not_owned_anymore",
+        'possession:"not owned anymore"',
+        'possession:"Nicht mehr im Besitz"',
+    ):
+        resp = client.get("/api/books", params={"q": query})
+        assert resp.status_code == 200, query
+        assert [b["title"] for b in resp.json()["books"]] == ["Sold"], query
+
+    negated = client.get("/api/books", params={"q": "-possession:not_owned_anymore"})
+    assert negated.status_code == 200
+    assert [b["title"] for b in negated.json()["books"]] == ["Kept"]
 
 
 def test_list_books_sort_by_rating(client: TestClient) -> None:
@@ -1872,3 +1923,83 @@ def test_update_book_commit_integrity_error(client: TestClient, monkeypatch: Mon
     book = _create_book(client, title="Book")
     with pytest.raises(SQLAIntegrityError):
         client.patch(f"/api/books/{book['id']}", json={"tags": "Tag"})
+
+
+def test_create_book_decimal_rating_rounds_to_one_place(client: TestClient) -> None:
+    created = _create_book(client, title="Decimals", rating=4.25)
+    assert created["rating"] == 4.3
+    created_down = _create_book(client, title="Decimals Down", rating=4.24)
+    assert created_down["rating"] == 4.2
+
+
+def test_create_book_rating_bounds_rejected(client: TestClient) -> None:
+    for bad in (0.9, 5.1, 0, 6):
+        resp = client.post(
+            "/api/books",
+            json={"title": "Bounds", "author": "A", "page_count": 100, "rating": bad},
+        )
+        assert resp.status_code == 422, bad
+
+
+def test_update_book_decimal_rating_and_clear(client: TestClient) -> None:
+    book = _create_book(client, title="Updatable", rating=4.5)
+    assert book["rating"] == 4.5
+    cleared = client.patch(f"/api/books/{book['id']}", json={"rating": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["rating"] is None
+
+
+def test_list_books_sort_by_decimal_rating(client: TestClient) -> None:
+    _create_book(client, title="Mid", rating=4.3)
+    _create_book(client, title="High", rating=4.5)
+    _create_book(client, title="Whole", rating=4)
+    resp = client.get("/api/books?sort=rating&order=desc")
+    assert resp.status_code == 200
+    assert [b["title"] for b in resp.json()["books"]] == ["High", "Mid", "Whole"]
+
+
+def test_list_books_search_by_rating_comparisons(client: TestClient) -> None:
+    _create_book(client, title="Rated45", rating=4.5)
+    _create_book(client, title="Rated43", rating=4.3)
+    _create_book(client, title="Rated4", rating=4)
+    _create_book(client, title="Unrated")
+
+    exact = client.get("/api/books", params={"q": "rating:4.5"})
+    assert [b["title"] for b in exact.json()["books"]] == ["Rated45"]
+
+    gte = client.get("/api/books", params={"q": "rating:>=4.5"})
+    assert [b["title"] for b in gte.json()["books"]] == ["Rated45"]
+
+    gt = client.get("/api/books", params={"q": "rating:>4.3"})
+    assert [b["title"] for b in gt.json()["books"]] == ["Rated45"]
+
+    negated = client.get("/api/books", params={"q": "-rating:>=4.5"})
+    # Negated rating terms also include unrated (NULL) books.
+    assert {b["title"] for b in negated.json()["books"]} == {"Rated43", "Rated4", "Unrated"}
+
+    for bad_query in ("rating:1e30", "rating:>1e30", "rating:0.95", "rating:<=5.1"):
+        bad = client.get("/api/books", params={"q": bad_query})
+        assert bad.json()["total"] == 0, bad_query
+
+    # Out-of-range operand is invalid, so its negation is a no-op (all books).
+    negated_invalid = client.get("/api/books", params={"q": "-rating:>=0"})
+    assert negated_invalid.json()["total"] == 4
+
+    invalid = client.get("/api/books", params={"q": "rating:bogus"})
+    assert invalid.json()["total"] == 0
+
+
+def test_create_book_rating_bool_rejected(client: TestClient) -> None:
+    for bad in (True, False):
+        resp = client.post(
+            "/api/books",
+            json={"title": "Bool", "author": "A", "page_count": 100, "rating": bad},
+        )
+        assert resp.status_code == 422, bad
+
+
+def test_update_book_rating_bool_rejected(client: TestClient) -> None:
+    book = _create_book(client, title="BoolPatch", rating=4)
+    for bad in (True, False):
+        resp = client.patch(f"/api/books/{book['id']}", json={"rating": bad})
+        assert resp.status_code == 422, bad

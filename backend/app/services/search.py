@@ -16,7 +16,7 @@ from typing import Any
 import sqlalchemy as sa
 from sqlmodel import col, or_, select
 
-from app.models import AcquisitionStatus, Author, Book, BookAuthor, BookTag, Medium, Tag, normalize_medium_key
+from app.models import AcquisitionStatus, Author, Book, BookAuthor, BookTag, Medium, Tag, normalize_medium_key, normalize_rating
 from app.i18n import translate
 
 # Fields that can be targeted with a prefix. The keys are the canonical,
@@ -34,9 +34,17 @@ POSSESSION_PREFIX = "possession"
 MEDIUM_PREFIX = "medium"
 TAG_PREFIX = "tag"
 AUTHOR_PREFIX = "author"
+RATING_PREFIX = "rating"
 
 SUPPORTED_PREFIXES: frozenset[str] = frozenset(
-    [*FIELD_COLUMNS.keys(), POSSESSION_PREFIX, MEDIUM_PREFIX, TAG_PREFIX, AUTHOR_PREFIX]
+    [
+        *FIELD_COLUMNS.keys(),
+        POSSESSION_PREFIX,
+        MEDIUM_PREFIX,
+        TAG_PREFIX,
+        AUTHOR_PREFIX,
+        RATING_PREFIX,
+    ]
 )
 
 # Default fields searched by an unprefixed term (unchanged from the previous
@@ -197,10 +205,47 @@ def _medium_condition(value: str) -> Any | None:
     return None
 
 
+def _rating_condition(value: str) -> Any | None:
+    """Build a rating comparison condition, or ``None`` if invalid.
+
+    Accepts an exact value (``rating:4``, ``rating:4.5``, ``rating:=4.5``)
+    or a comparison (``rating:>=4.5``, ``rating:>4``, ``rating:<=3.5``,
+    ``rating:<2``). The operand is normalized to one decimal place the
+    same way stored ratings are and must lie in the valid rating range,
+    so out-of-range operands such as ``rating:1e30`` or ``rating:>=0``
+    are invalid. Without an operator the comparison is exact against the
+    stored value rounded to one decimal in SQL.
+    """
+    text = value.strip()
+    operator = "eq"
+    operand = text
+    for prefix, op in ((">=", "ge"), ("<=", "le"), (">", "gt"), ("<", "lt"), ("=", "eq")):
+        if text.startswith(prefix):
+            operator = op
+            operand = text[len(prefix) :].strip()
+            break
+    try:
+        target = normalize_rating(operand)
+    except ValueError:
+        return None
+    if operator == "eq":
+        return sa.func.round(Book.rating, 1) == target
+    column = Book.rating
+    if operator == "ge":
+        return column >= target
+    if operator == "le":
+        return column <= target
+    if operator == "gt":
+        return column > target
+    return column < target
+
+
 def _field_condition(field: str, value: str, user_id: int) -> Any | None:
     """Build the condition for a single field-specific term."""
     if field == POSSESSION_PREFIX:
         return _possession_condition(value)
+    if field == RATING_PREFIX:
+        return _rating_condition(value)
     if field == MEDIUM_PREFIX:
         return _medium_condition(value)
     if field == TAG_PREFIX:
@@ -233,10 +278,15 @@ def apply_search_filter(statement: Any, query: str, user_id: int) -> Any:
 
         condition = _field_condition(term.field, term.value, user_id)
         if condition is None:
-            # Invalid possession value: positive yields no rows, negated is a no-op.
+            # Invalid field value: positive yields no rows, negated is a no-op.
             conditions.append(sa.false() if not term.negated else sa.true())
         elif term.negated:
-            conditions.append(sa.not_(condition))
+            if term.field == RATING_PREFIX:
+                # Rating is nullable: a negated rating term also matches
+                # unrated books, mirroring other nullable-field negation.
+                conditions.append(sa.or_(Book.rating.is_(None), sa.not_(condition)))
+            else:
+                conditions.append(sa.not_(condition))
         else:
             conditions.append(condition)
 

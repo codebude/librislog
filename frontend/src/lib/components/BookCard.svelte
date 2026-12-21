@@ -2,6 +2,7 @@
 	import type { Book } from '#lib/types.js';
 	import { _ } from '#lib/i18n/index.js';
 	import StarRating from './StarRating.svelte';
+	import BookCardMenu from './BookCardMenu.svelte';
 	import { ShoppingCart } from '@lucide/svelte';
 	import { formatAuthors } from '#lib/utils/authors.js';
 
@@ -9,12 +10,16 @@
 		book,
 		onClick,
 		currentPage = 0,
-		compact = false
+		compact = false,
+		onMarkRead,
+		markReadPending = false
 	}: {
 		book: Book;
 		onClick: (book: Book) => void;
 		currentPage?: number;
 		compact?: boolean;
+		onMarkRead?: (book: Book) => void;
+		markReadPending?: boolean;
 	} = $props();
 
 	const STATUS_LABEL_KEYS: Record<string, string> = {
@@ -36,10 +41,12 @@
 	);
 </script>
 
-<button
-	class="card bg-base-100 rounded-2xl {compact ? 'shadow-sm' : 'shadow-sm hover:shadow-md'} transition-shadow duration-300 cursor-pointer w-full text-left"
-	onclick={() => onClick(book)}
->
+<div class="relative w-full">
+	<button
+		type="button"
+		class="card bg-base-100 rounded-2xl {compact ? 'shadow-sm' : 'shadow-sm hover:shadow-md'} transition-shadow duration-300 cursor-pointer w-full text-left"
+		onclick={() => onClick(book)}
+	>
 	<figure class="aspect-[2/3] bg-base-200 overflow-hidden {compact ? 'm-2 mb-0 rounded-lg' : 'm-4 mb-0 rounded-xl'} relative">
 		{#if book.cover_url}
 			<img
@@ -110,4 +117,10 @@
 			{/if}
 		</div>
 	</div>
-</button>
+	</button>
+	{#if onMarkRead && (book.reading_status === 'want_to_read' || book.reading_status === 'currently_reading')}
+		<div class="absolute top-2 left-2 z-30">
+			<BookCardMenu {book} pending={markReadPending} {onMarkRead} />
+		</div>
+	{/if}
+</div>

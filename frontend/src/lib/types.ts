@@ -1,5 +1,10 @@
 export type ReadingStatus = 'want_to_read' | 'currently_reading' | 'read' | 'did_not_finish';
-export type AcquisitionStatus = 'owned' | 'borrowed' | 'digital_access' | 'to_acquire';
+export type AcquisitionStatus =
+	| 'owned'
+	| 'borrowed'
+	| 'digital_access'
+	| 'to_acquire'
+	| 'not_owned_anymore';
 export type Medium = 'Print' | 'eBook' | 'Audiobook' | 'Comic / Graphic Novel' | 'Magazine / Newspaper';
 
 export interface Book {
@@ -17,7 +22,7 @@ export interface Book {
 	tags: string | null;
 	notes: string | null;
 	blurb: string | null;
-	rating: number | null; // 1–5
+	rating: number | null; // 1.0-5.0 in 0.1 steps
 	reading_status: ReadingStatus;
 	acquisition_status: AcquisitionStatus;
 	medium: Medium | null;
@@ -140,6 +145,7 @@ export interface AcquisitionStatusDistribution {
 	borrowed: number;
 	digital_access: number;
 	to_acquire: number;
+	not_owned_anymore: number;
 }
 
 export interface MediumDistribution {
@@ -240,6 +246,10 @@ export interface User {
 	role: UserRole;
 	created_at: string;
 	avatar_url: string | null;
+	/** Admin list only: the account has a usable local password. */
+	has_local_password?: boolean;
+	/** Admin list only: the account owns a single sign-on link. */
+	has_oidc_linked?: boolean;
 }
 
 export interface UserCreateResponse {
@@ -351,6 +361,10 @@ export interface OidcLinkStatus {
 	provider_name: string | null;
 	oidc_email: string | null;
 	oidc_name: string | null;
+	/** False when unlinking would leave the account with no way to sign in. */
+	can_unlink?: boolean;
+	/** Why the unlink is blocked: 'password_login_disabled' or 'no_local_password'. */
+	unlink_blocked_reason?: string | null;
 }
 
 export interface DailyPages {
@@ -399,6 +413,26 @@ export interface ReadingSessionInput {
 	status: ReadingStatus;
 	date_started?: string | null;
 	date_finished?: string | null;
+}
+
+/** A stored markdown review of a book (at most one per book). */
+export interface BookReview {
+	id: number;
+	book_id: number;
+	title: string | null;
+	body: string;
+	quote: string | null;
+	contains_spoiler: boolean;
+	created_at: string;
+	updated_at: string;
+}
+
+/** Request body that creates or replaces a book review. */
+export interface BookReviewWrite {
+	title?: string | null;
+	body: string;
+	quote?: string | null;
+	contains_spoiler?: boolean;
 }
 
 export interface SessionMutationResponse {
@@ -589,6 +623,7 @@ export type PublicProfileSectionKey =
 	| 'last_read'
 	| 'reading_timeline'
 	| 'full_library'
+	| 'reviews'
 	| 'statistics';
 
 export type PublicProfileStatisticsKey =
@@ -659,6 +694,19 @@ export interface PublicProfileBook {
 	date_finished: string | null;
 }
 
+export interface PublicProfileReview {
+	book_id: number;
+	book_title: string;
+	book_authors: string[];
+	cover_url: string | null;
+	rating: number | null;
+	title: string | null;
+	body: string;
+	quote: string | null;
+	contains_spoiler: boolean;
+	updated_at: string;
+}
+
 export interface PublicProfileResponse {
 	owner: PublicProfileUserInfo;
 	audience: PublicProfileAudience;
@@ -666,6 +714,7 @@ export interface PublicProfileResponse {
 	expires_at: string | null;
 	visibility_config: PublicProfileVisibilityConfig;
 	books: PublicProfileBook[];
+	reviews: PublicProfileReview[];
 	statistics: Record<string, unknown> | null;
 }
 

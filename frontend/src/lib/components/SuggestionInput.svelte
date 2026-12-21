@@ -19,6 +19,9 @@
 		fetchSuggestions?: (query: string) => Promise<string[]>;
 	} = $props();
 
+	const uid = $props.id();
+	const listboxId = `suggestion-list-${uid}`;
+
 	let inputValue = $state('');
 	let suggestions: string[] = $state([]);
 	let highlightedIndex = $state(-1);
@@ -116,7 +119,7 @@
 	}
 </script>
 
-<div bind:this={containerEl} class="flex flex-col gap-1" role="combobox" aria-expanded={isOpen} aria-controls="suggestion-list">
+<div bind:this={containerEl} class="flex flex-col gap-1" role="combobox" aria-expanded={isOpen} aria-controls={listboxId}>
 	{#if label}
 		<span class="label label-text">{label}</span>
 	{/if}
@@ -136,7 +139,7 @@
 			autocomplete="off"
 			role="searchbox"
 			aria-autocomplete="list"
-			aria-controls="suggestion-list"
+			aria-controls={listboxId}
 		/>
 		{#if isLoading}
 			<div class="absolute right-2 top-1/2 -translate-y-1/2">
@@ -145,7 +148,7 @@
 		{/if}
 		{#if isOpen}
 			<ul
-				id="suggestion-list"
+				id={listboxId}
 				role="listbox"
 				class="z-50 bg-base-100 border border-base-300 rounded-lg shadow-lg max-h-48 overflow-y-auto"
 				style={dropdownStyle || 'position:absolute;left:0;right:0;margin-top:0.25rem'}

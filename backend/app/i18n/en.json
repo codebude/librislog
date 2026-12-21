@@ -20,7 +20,8 @@
     "owned": "Owned",
     "borrowed": "Borrowed",
     "digital_access": "Digital access",
-    "to_acquire": "Needs to be acquired"
+    "to_acquire": "Needs to be acquired",
+    "not_owned_anymore": "Not owned anymore"
   },
   "email": {
     "passwordResetSubject": "Password Reset – LibrisLog",

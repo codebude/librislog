@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/svelte';
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
 import BookCard from './BookCard.svelte';
 import type { Book } from '#lib/types.js';
 
@@ -177,5 +177,155 @@ describe('BookCard', () => {
 		});
 		const progress = document.querySelector('.bg-primary.rounded-full');
 		expect(progress).toHaveAttribute('style', expect.stringContaining('width: 100%'));
+	});
+
+	it('shows each card rating independently when multiple rated books are rendered without crypto.randomUUID', () => {
+		const originalCrypto = globalThis.crypto;
+		const mockCrypto = { getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto) };
+		Object.defineProperty(globalThis, 'crypto', {
+			value: mockCrypto,
+			writable: true,
+			configurable: true
+		});
+		try {
+			const first = render(BookCard, {
+				props: { book: mockBook({ id: 1, title: 'Alpha', rating: 2 }), onClick: vi.fn() }
+			});
+			const second = render(BookCard, {
+				props: { book: mockBook({ id: 2, title: 'Bravo', rating: 4.5 }), onClick: vi.fn() }
+			});
+
+			// Regression for issue #140: the old radio-based widget shared one
+			// group name per page when crypto.randomUUID was unavailable, so
+			// only the last card's rating stayed checked. The slider widget
+			// uses no radio group (and no randomUUID) at all: each card keeps
+			// its own independent partial fill.
+			expect(first.container.querySelectorAll('input')).toHaveLength(0);
+			expect(first.container.querySelectorAll('[style*="width"]')[0]).toHaveAttribute(
+				'style',
+				expect.stringContaining('width: 40%')
+			);
+			expect(second.container.querySelectorAll('[style*="width"]')[0]).toHaveAttribute(
+				'style',
+				expect.stringContaining('width: 90%')
+			);
+		} finally {
+			Object.defineProperty(globalThis, 'crypto', {
+				value: originalCrypto,
+				writable: true,
+				configurable: true
+			});
+		}
+	});
+});
+
+describe('BookCard quick mark-read menu', () => {
+	it('does not render the menu without an onMarkRead handler', () => {
+		render(BookCard, {
+			props: { book: mockBook({ reading_status: 'want_to_read' }), onClick: vi.fn() }
+		});
+		expect(screen.queryByLabelText(/Actions for The Test Book/)).toBeNull();
+	});
+
+	it('does not render the menu for read or did-not-finish books', () => {
+		for (const status of ['read', 'did_not_finish'] as const) {
+			const { unmount } = render(BookCard, {
+				props: {
+					book: mockBook({ reading_status: status }),
+					onClick: vi.fn(),
+					onMarkRead: vi.fn()
+				}
+			});
+			expect(screen.queryByLabelText(/Actions for The Test Book/)).toBeNull();
+			unmount();
+		}
+	});
+
+	it('opens the menu and calls onMarkRead without triggering the card click', async () => {
+		const onClick = vi.fn();
+		const onMarkRead = vi.fn();
+		const book = mockBook({ reading_status: 'want_to_read' });
+		render(BookCard, { props: { book, onClick, onMarkRead } });
+
+		await fireEvent.click(screen.getByLabelText(/Actions for The Test Book/));
+		const item = await screen.findByRole('menuitem', { name: /Mark as read/ });
+		expect(onClick).not.toHaveBeenCalled();
+
+		await fireEvent.click(item);
+		expect(onMarkRead).toHaveBeenCalledWith(book);
+		expect(onClick).not.toHaveBeenCalled();
+	});
+
+	it('closes on Escape and returns focus to the trigger', async () => {
+		render(BookCard, {
+			props: {
+				book: mockBook({ reading_status: 'currently_reading' }),
+				onClick: vi.fn(),
+				onMarkRead: vi.fn()
+			}
+		});
+		const trigger = screen.getByLabelText(/Actions for The Test Book/);
+		await fireEvent.click(trigger);
+		const item = await screen.findByRole('menuitem', { name: /Mark as read/ });
+		await waitFor(() => {
+			expect(document.activeElement).toBe(item);
+		});
+
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		await waitFor(() => {
+			expect(screen.queryByRole('menuitem', { name: /Mark as read/ })).toBeNull();
+		});
+		expect(document.activeElement).toBe(trigger);
+	});
+
+	it('closes on outside pointer down', async () => {
+		render(BookCard, {
+			props: {
+				book: mockBook({ reading_status: 'want_to_read' }),
+				onClick: vi.fn(),
+				onMarkRead: vi.fn()
+			}
+		});
+		await fireEvent.click(screen.getByLabelText(/Actions for The Test Book/));
+		expect(await screen.findByRole('menuitem', { name: /Mark as read/ })).toBeInTheDocument();
+
+		await fireEvent.pointerDown(document.body);
+		await waitFor(() => {
+			expect(screen.queryByRole('menuitem', { name: /Mark as read/ })).toBeNull();
+		});
+	});
+
+	it('closes on Tab and returns focus to the trigger', async () => {
+		render(BookCard, {
+			props: {
+				book: mockBook({ reading_status: 'want_to_read' }),
+				onClick: vi.fn(),
+				onMarkRead: vi.fn()
+			}
+		});
+		const trigger = screen.getByLabelText(/Actions for The Test Book/);
+		await fireEvent.click(trigger);
+		const item = await screen.findByRole('menuitem', { name: /Mark as read/ });
+		await waitFor(() => {
+			expect(document.activeElement).toBe(item);
+		});
+
+		await fireEvent.keyDown(window, { key: 'Tab' });
+		await waitFor(() => {
+			expect(screen.queryByRole('menuitem', { name: /Mark as read/ })).toBeNull();
+		});
+		expect(document.activeElement).toBe(trigger);
+	});
+
+	it('disables the trigger while a mark-read is pending', () => {
+		render(BookCard, {
+			props: {
+				book: mockBook({ reading_status: 'want_to_read' }),
+				onClick: vi.fn(),
+				onMarkRead: vi.fn(),
+				markReadPending: true
+			}
+		});
+		expect(screen.getByLabelText(/Actions for The Test Book/)).toBeDisabled();
 	});
 });

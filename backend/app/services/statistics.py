@@ -627,6 +627,7 @@ def compute_statistics(
         borrowed=acquisition_counts.get(AcquisitionStatus.borrowed, 0),
         digital_access=acquisition_counts.get(AcquisitionStatus.digital_access, 0),
         to_acquire=acquisition_counts.get(AcquisitionStatus.to_acquire, 0),
+        not_owned_anymore=acquisition_counts.get(AcquisitionStatus.not_owned_anymore, 0),
     )
 
     medium_distribution = [
@@ -1033,7 +1034,7 @@ def compute_statistics(
     rated_book_ids = [b.id for b in rated_books if b.id is not None]
     rated_authors_map = load_authors_batch(session, rated_book_ids)
 
-    def _rating_sort_key(book: Book) -> tuple[int, float]:
+    def _rating_sort_key(book: Book) -> tuple[float, float]:
         assert book.rating is not None
         return (book.rating, -(book.date_added or datetime.min).timestamp())
 

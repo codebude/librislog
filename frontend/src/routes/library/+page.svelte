@@ -4,7 +4,7 @@
 	import { _ } from '#lib/i18n/index.js';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { toasts } from '#lib/toasts.js';
 	import { shouldShowActionToast } from '#lib/errors.js';
 	import BookCard from '#lib/components/BookCard.svelte';
@@ -50,6 +50,13 @@
 
 	let books = $state<Book[]>([]);
 	let progressMap = $state<Record<number, number>>({});
+	let markingReadIds = $state<Set<number>>(new Set());
+	// Sticky conflict toasts created by this page, keyed by book id so a
+	// repeat conflict for the same book replaces rather than stacks. Their
+	// Details actions capture Library-local state (openDetailView), so they
+	// must not outlive this page: removed in onDestroy below.
+	const stickyConflictToastIds = new Map<number, number>();
+	let libraryRootEl = $state<HTMLDivElement | null>(null);
 	let statusCounts = $state<LibraryStats | null>(null);
 	let loading = $state(false);
 
@@ -154,11 +161,16 @@
 
 	async function fetchBooks() {
 		const version = ++requestVersion;
+		// A load-more started under the previous version is now stale and its
+		// finally block will not clear loadingMore (version guard), so reset it
+		// here. The stale finally must stay guarded: clearing there could
+		// clobber a newer load-more that legitimately started after this reset.
+		loadingMore = false;
 		loading = true;
 		try {
 			const response = await api.books.list({
 				status: activeStatus === 'all' ? undefined : activeStatus,
-				acquisition_status: activeStatus === 'want_to_read' && acquisitionFilter ? acquisitionFilter : undefined,
+				acquisition_status: acquisitionFilter || undefined,
 				medium: mediumFilter || undefined,
 				q: searchQuery || undefined,
 				smart_sort: smartSort,
@@ -182,7 +194,11 @@
 				toasts.add(message, 'error');
 			}
 		} finally {
-			loading = false;
+			// Guarded like loadMoreBooks: a stale fetch finishing late must not
+			// clear the loading state of the newer fetch still in flight.
+			if (version === requestVersion) {
+				loading = false;
+			}
 		}
 	}
 
@@ -193,7 +209,7 @@
 		try {
 			const response = await api.books.list({
 				status: activeStatus === 'all' ? undefined : activeStatus,
-				acquisition_status: activeStatus === 'want_to_read' && acquisitionFilter ? acquisitionFilter : undefined,
+				acquisition_status: acquisitionFilter || undefined,
 				medium: mediumFilter || undefined,
 				q: searchQuery || undefined,
 				smart_sort: smartSort,
@@ -254,20 +270,245 @@
 		drawerOpen = true;
 	}
 
-	function handleSave(updated: Book) {
-		selectedBook = updated;
-		if (activeStatus !== 'all' && updated.reading_status !== activeStatus) {
-			detailOpen = false;
-			drawerOpen = false;
+	// List-only application of a book update: removes the book when it no
+	// longer matches the active tab/filter, otherwise updates it in place,
+	// and refreshes status counts. Returns whether the book was removed.
+	// This deliberately does not touch selectedBook/detailOpen/drawerOpen,
+	// so async completions (like the quick mark-read action) can never
+	// rewrite or close a dialog the user has since opened for another book.
+	function applyBookUpdateToList(updated: Book): boolean {
+		const possessionMismatch =
+			acquisitionFilter !== '' && updated.acquisition_status !== acquisitionFilter;
+		const removed =
+			(activeStatus !== 'all' && updated.reading_status !== activeStatus) ||
+			possessionMismatch;
+		if (removed) {
 			books = books.filter((b) => b.id !== updated.id);
 		} else {
 			books = books.map((b) => b.id === updated.id ? updated : b);
 		}
 		void refreshStatusCounts();
+		return removed;
+	}
+
+	function handleSave(updated: Book) {
+		selectedBook = updated;
+		if (applyBookUpdateToList(updated)) {
+			detailOpen = false;
+			drawerOpen = false;
+		}
 	}
 
 	function handleProgressChange(bookId: number, currentPage: number) {
 		progressMap = { ...progressMap, [bookId]: currentPage };
+	}
+
+	function setMarkingReadPending(bookId: number, pending: boolean) {
+		const next = new Set(markingReadIds);
+		if (pending) {
+			next.add(bookId);
+		} else {
+			next.delete(bookId);
+		}
+		markingReadIds = next;
+	}
+
+	// After a quick mark-read, the acted-on card either leaves the filtered
+	// list or loses its menu trigger (its status is now read). Support
+	// repetitive batch processing by moving focus deterministically to the
+	// next eligible card's overflow trigger, else the previous eligible
+	// one, else the results heading. Focus that the user deliberately moved
+	// somewhere else in the meantime (for example via the toast's Details
+	// action) is left alone.
+	// Only focus on the acted-on card's own trigger (or nowhere, i.e. body
+	// after it unmounted) counts as focus still owned by this quick action.
+	// Focus deliberately moved to any other element, including another
+	// card's trigger, must never be overridden.
+	function focusIsOursFor(actedBookId: number): boolean {
+		const active = document.activeElement;
+		if (!active || active === document.body) return true;
+		return (
+			active.hasAttribute('data-overflow-trigger') &&
+			active.getAttribute('data-overflow-trigger') === String(actedBookId)
+		);
+	}
+
+	async function moveFocusAfterQuickMarkRead(actedBookId: number, candidateIds: number[]) {
+		await tick();
+		if (!libraryRootEl) return;
+		const actedTrigger = libraryRootEl.querySelector(
+			`[data-overflow-trigger="${actedBookId}"]`
+		);
+		if (actedTrigger && document.activeElement === actedTrigger) return;
+		if (!focusIsOursFor(actedBookId)) return;
+		for (const candidateId of candidateIds) {
+			const trigger = libraryRootEl.querySelector(
+				`[data-overflow-trigger="${candidateId}"]`
+			);
+			// Skip disabled triggers (e.g. a card whose own quick action is
+			// still pending) and continue to the next viable candidate.
+			if (trigger instanceof HTMLButtonElement && !trigger.disabled) {
+				trigger.focus();
+				return;
+			}
+		}
+		const heading = libraryRootEl.querySelector('#library-results-heading');
+		if (heading instanceof HTMLElement) heading.focus();
+	}
+
+	// On failure the acted-on card stays put, but pending had disabled its
+	// trigger and dropped focus to body. Give focus back to that trigger
+	// once pending clears, unless the user deliberately moved it elsewhere.
+	async function restoreFocusToActedTrigger(actedBookId: number) {
+		await tick();
+		if (!libraryRootEl || !focusIsOursFor(actedBookId)) return;
+		const trigger = libraryRootEl.querySelector(
+			`[data-overflow-trigger="${actedBookId}"]`
+		);
+		if (trigger instanceof HTMLButtonElement && !trigger.disabled) {
+			trigger.focus();
+		}
+	}
+
+	async function handleQuickMarkRead(book: Book) {
+		if (markingReadIds.has(book.id)) return;
+		const eligibleIds = books
+			.filter(
+				(b) => b.reading_status === 'want_to_read' || b.reading_status === 'currently_reading'
+			)
+			.map((b) => b.id);
+		const actedIndex = eligibleIds.indexOf(book.id);
+		const focusCandidates =
+			actedIndex >= 0
+				? [
+						...eligibleIds.slice(actedIndex + 1),
+						...eligibleIds.slice(0, actedIndex).reverse()
+					]
+				: eligibleIds;
+		setMarkingReadPending(book.id, true);
+		let actionFailed = false;
+		try {
+			// Always resolve real progress before mutating anything when the
+			// book has pages: the cached map can be stale (or not loaded
+			// yet), and guessing would duplicate a 100% entry or skip a
+			// needed one. A failed lookup aborts without a status change.
+			let knownProgress = progressMap[book.id];
+			if (book.page_count && book.page_count > 0) {
+				try {
+					const [latest] = await api.books.progress.latest([book.id]);
+					knownProgress = latest?.current_page ?? 0;
+					handleProgressChange(book.id, knownProgress);
+				} catch (e: unknown) {
+					actionFailed = true;
+					const message =
+						e instanceof Error
+							? e.message
+							: $_('common.actionFailed', { values: { action: $_('common.save') } });
+					if (shouldShowActionToast(message)) {
+						toasts.add(message, 'error');
+					}
+					return;
+				}
+			}
+
+			const transition = await api.books.transitionStatus(book.id, { new_status: 'read' });
+			if (transition.date_conflict) {
+				// Nothing was mutated server-side. Open the existing detail
+				// flow instead of forcing a date, unless the user has since
+				// opened a detail/drawer for a book: never re-target it here,
+				// just offer the book via the toast's Details action.
+				const conflictMessage = $_('book.quickMarkReadConflict', {
+					values: { title: book.title }
+				});
+				if (detailOpen || drawerOpen) {
+					// Another book's dialog/drawer is open: leave it untouched
+					// and use a persistent (sticky) toast whose Details action
+					// lets the user switch to the conflicted book deliberately.
+					// Track its id (replacing any previous sticky toast for
+					// this book) so onDestroy can remove exactly this page's
+					// sticky toasts; ordinary toasts are untouched.
+					const previousToastId = stickyConflictToastIds.get(book.id);
+					if (previousToastId !== undefined) toasts.remove(previousToastId);
+					const toastId = toasts.add(conflictMessage, 'info', Infinity, {
+						label: $_('book.quickMarkReadDetails'),
+						onClick: () => {
+							stickyConflictToastIds.delete(book.id);
+							openDetailView(transition.book);
+						}
+					});
+					stickyConflictToastIds.set(book.id, toastId);
+				} else {
+					openDetailView(transition.book);
+					toasts.add(conflictMessage, 'info', 6000);
+				}
+				return;
+			}
+
+			const updated = transition.book;
+			let progressRecorded = false;
+			let progressFailed = false;
+			if (
+				updated.page_count &&
+				updated.page_count > 0 &&
+				knownProgress !== undefined &&
+				knownProgress < updated.page_count
+			) {
+				try {
+					await api.books.progress.create(book.id, updated.page_count);
+					progressRecorded = true;
+				} catch {
+					progressFailed = true;
+				}
+			}
+
+			applyBookUpdateToList(updated);
+			// If this same book's detail dialog was opened while the action
+			// was in flight, refresh it to the returned book. An open edit
+			// drawer (even for the same book) keeps its unsaved state
+			// untouched, and another book's dialog is never re-targeted.
+			if (detailOpen && !drawerOpen && selectedBook?.id === updated.id) {
+				selectedBook = updated;
+			}
+			if (progressRecorded) handleProgressChange(book.id, updated.page_count!);
+			await moveFocusAfterQuickMarkRead(book.id, focusCandidates);
+
+			const detailsAction = {
+				label: $_('book.quickMarkReadDetails'),
+				onClick: () => openDetailView(updated)
+			};
+			if (progressFailed) {
+				toasts.add(
+					$_('book.quickMarkReadPartial', { values: { title: book.title } }),
+					'warning',
+					6000,
+					detailsAction
+				);
+			} else if (!updated.page_count) {
+				toasts.add(
+					$_('book.quickMarkReadNoPages', { values: { title: book.title } }),
+					'success',
+					6000,
+					detailsAction
+				);
+			} else {
+				toasts.add(
+					$_('book.quickMarkReadDone', { values: { title: book.title } }),
+					'success',
+					6000,
+					detailsAction
+				);
+			}
+		} catch (e: unknown) {
+			actionFailed = true;
+			const message =
+				e instanceof Error ? e.message : $_('common.actionFailed', { values: { action: $_('common.save') } });
+			if (shouldShowActionToast(message)) {
+				toasts.add(message, 'error');
+			}
+		} finally {
+			setMarkingReadPending(book.id, false);
+			if (actionFailed) await restoreFocusToActedTrigger(book.id);
+		}
 	}
 
 	function handleDelete(id: number) {
@@ -278,7 +519,10 @@
 	}
 
 	function handleAdded(book: Book) {
-		if (activeStatus === 'all' || book.reading_status === activeStatus) {
+		const matchesStatus = activeStatus === 'all' || book.reading_status === activeStatus;
+		const matchesPossession =
+			acquisitionFilter === '' || book.acquisition_status === acquisitionFilter;
+		if (matchesStatus && matchesPossession) {
 			books = [book, ...books];
 		}
 		addBookOpen = false;
@@ -307,6 +551,13 @@
 		};
 	});
 
+	onDestroy(() => {
+		for (const toastId of stickyConflictToastIds.values()) {
+			toasts.remove(toastId);
+		}
+		stickyConflictToastIds.clear();
+	});
+
 	$effect(() => {
 		const anchor = loadMoreAnchor;
 		if (!anchor || !observer) return;
@@ -315,7 +566,7 @@
 	});
 </script>
 
-<div class="flex flex-col gap-4">
+<div class="flex flex-col gap-4" bind:this={libraryRootEl}>
 	<div role="tablist" class="tabs tabs-boxed bg-base-100 overflow-x-auto">
 		{#each TABS as tab}
 			<button
@@ -330,18 +581,17 @@
 			</button>
 		{/each}
 	</div>
-	{#if activeStatus === 'want_to_read'}
-		<label class="flex items-center gap-2 text-sm">
-			<span>{$_('book.acquisitionStatus')}</span>
-			<select class="select select-bordered select-sm pr-8 min-w-fit" name="acquisition_filter" bind:value={acquisitionFilter}>
-				<option value="">{$_('common.all')}</option>
-				<option value="owned">{$_('acquisition.owned')}</option>
-				<option value="borrowed">{$_('acquisition.borrowed')}</option>
-				<option value="digital_access">{$_('acquisition.digital_access')}</option>
-				<option value="to_acquire">{$_('acquisition.to_acquire')}</option>
-			</select>
-		</label>
-	{/if}
+	<label class="flex items-center gap-2 text-sm">
+		<span>{$_('book.acquisitionStatus')}</span>
+		<select class="select select-bordered select-sm pr-8 min-w-fit" name="acquisition_filter" bind:value={acquisitionFilter}>
+			<option value="">{$_('common.all')}</option>
+			<option value="owned">{$_('acquisition.owned')}</option>
+			<option value="borrowed">{$_('acquisition.borrowed')}</option>
+			<option value="digital_access">{$_('acquisition.digital_access')}</option>
+			<option value="to_acquire">{$_('acquisition.to_acquire')}</option>
+			<option value="not_owned_anymore">{$_('acquisition.not_owned_anymore')}</option>
+		</select>
+	</label>
 	<label class="flex items-center gap-2 text-sm">
 		<span>{$_('book.medium')}</span>
 		<select class="select select-bordered select-sm pr-8 min-w-fit" name="medium_filter" bind:value={mediumFilter}>
@@ -355,7 +605,7 @@
 	</label>
 
 	<div class="flex flex-col sm:flex-row sm:items-center gap-4">
-		<h1 class="text-xl font-bold">{$_(STATUS_LABEL_KEYS[activeStatus])}</h1>
+		<h1 id="library-results-heading" tabindex="-1" class="text-xl font-bold focus:outline-none">{$_(STATUS_LABEL_KEYS[activeStatus])}</h1>
 
 		<div class="flex items-center gap-2 flex-1">
 			<SearchBar
@@ -474,6 +724,8 @@
 					book={book}
 					onClick={openDetailView}
 					currentPage={progressMap[book.id] ?? 0}
+					onMarkRead={handleQuickMarkRead}
+					markReadPending={markingReadIds.has(book.id)}
 				/>
 			{/each}
 		</div>
@@ -495,6 +747,8 @@
 					onClick={openDetailView}
 					currentPage={progressMap[book.id] ?? 0}
 					compact={viewMode === 'small'}
+					onMarkRead={handleQuickMarkRead}
+					markReadPending={markingReadIds.has(book.id)}
 				/>
 			{/each}
 		</div>

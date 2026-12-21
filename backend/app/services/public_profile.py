@@ -10,9 +10,10 @@ from typing import Any
 
 from sqlmodel import Session, col, select
 
-from app.models import Book
+from app.models import Book, BookReview
 from app.schemas import (
     PublicProfileBook,
+    PublicProfileReview,
     PublicProfileSectionKey,
     PublicProfileStatisticsKey,
     PublicProfileVisibilityConfig,
@@ -113,6 +114,56 @@ def build_public_books(
 
 
 BOOK_SECTIONS = {"currently_reading", "last_read", "reading_timeline", "full_library"}
+
+
+def build_public_reviews(
+    session: Session,
+    user_id: int,
+) -> list[PublicProfileReview]:
+    """Build the whitelisted review list for a profile owner.
+
+    Reviews are newest-change first, and each row carries only the book fields a
+    reader needs to identify it. The book's ``notes`` and ``blurb`` are never
+    read here, so a review can be published without exposing private fields.
+    """
+    reviews = session.exec(
+        select(BookReview)
+        .where(BookReview.user_id == user_id)
+        .order_by(col(BookReview.updated_at).desc(), col(BookReview.id).desc())
+    ).all()
+    if not reviews:
+        return []
+
+    books = {
+        book.id: book
+        for book in session.exec(
+            select(Book).where(col(Book.id).in_([review.book_id for review in reviews]))
+        ).all()
+        if book.id is not None
+    }
+    authors_map = load_authors_batch(session, list(books))
+
+    result: list[PublicProfileReview] = []
+    for review in reviews:
+        book = books.get(review.book_id)
+        # A review whose book is gone can no longer be attributed safely.
+        if book is None or book.user_id != user_id:
+            continue
+        result.append(
+            PublicProfileReview(
+                book_id=review.book_id,
+                book_title=book.title,
+                book_authors=authors_map.get(book.id, []),
+                cover_url=book.cover_url,
+                rating=book.rating,
+                title=review.title,
+                body=review.body,
+                quote=review.quote,
+                contains_spoiler=review.contains_spoiler,
+                updated_at=review.updated_at,
+            )
+        )
+    return result
 
 
 def load_owner_books(session: Session, user_id: int) -> list[Book]:

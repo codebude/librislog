@@ -49,6 +49,7 @@ def test_statistics_empty_library(client: Any) -> None:
         "borrowed": 0,
         "digital_access": 0,
         "to_acquire": 0,
+        "not_owned_anymore": 0,
     }
     assert data["page_buckets"] == {"pages_to_read": 0, "pages_read": 0, "pages_wasted": 0}
     assert data["pages_read_per_month"] == []
@@ -135,6 +136,7 @@ def test_statistics_acquisition_status_distribution(client: Any) -> None:
     _create_book(client, title="Borrowed 1", acquisition_status="borrowed")
     _create_book(client, title="Digital 1", acquisition_status="digital_access")
     _create_book(client, title="To Acquire 1", acquisition_status="to_acquire")
+    _create_book(client, title="Sold 1", reading_status="read", acquisition_status="not_owned_anymore")
 
     resp = client.get("/api/statistics")
     assert resp.status_code == 200
@@ -144,6 +146,7 @@ def test_statistics_acquisition_status_distribution(client: Any) -> None:
         "borrowed": 1,
         "digital_access": 1,
         "to_acquire": 1,
+        "not_owned_anymore": 1,
     }
 
 
@@ -160,6 +163,7 @@ def test_statistics_acquisition_status_defaults_to_owned(client: Any) -> None:
         "borrowed": 1,
         "digital_access": 0,
         "to_acquire": 0,
+        "not_owned_anymore": 0,
     }
 
 
@@ -784,3 +788,17 @@ def test_statistics_custom_range_and_validation(client: Any) -> None:
     assert client.get("/api/statistics?range=custom&from=2026-03-01&to=2026-02-01").status_code == 400
     assert client.get("/api/statistics?range=alltime&from=2026-01-01&to=2026-02-01").status_code == 400
     assert client.get("/api/statistics?range=custom&from=1900-01-01&to=2026-02-01").status_code == 400
+
+
+def test_statistics_decimal_rating_ordering_and_average(client: Any) -> None:
+    _create_book(client, title="Whole", reading_status="read", rating=4)
+    _create_book(client, title="Mid", reading_status="read", rating=4.3)
+    _create_book(client, title="High", reading_status="read", rating=4.5)
+
+    resp = client.get("/api/statistics")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert [b["title"] for b in data["top_rated_books"]] == ["High", "Mid", "Whole"]
+    assert [b["rating"] for b in data["top_rated_books"]] == [4.5, 4.3, 4.0]
+    assert [b["title"] for b in data["worst_rated_books"]] == ["Whole", "Mid", "High"]
+    assert data["average_rating"] == 4.27

@@ -11,7 +11,7 @@ import pydantic
 from sqlmodel import Field, SQLModel
 from sqlmodel._compat import SQLModelConfig
 
-from app.models import AcquisitionStatus, AvatarSource, Medium, ReadingStatus, PublicProfileAudience, UserRole
+from app.models import AcquisitionStatus, AvatarSource, Medium, ReadingStatus, PublicProfileAudience, UserRole, normalize_rating
 
 
 class ReadingProgressCreate(SQLModel):
@@ -77,6 +77,54 @@ class ReadingProgressLatest(SQLModel):
     current_page: int
 
 
+REVIEW_TITLE_MAX_LENGTH = 200
+REVIEW_BODY_MAX_LENGTH = 50_000
+REVIEW_QUOTE_MAX_LENGTH = 2_000
+
+
+class BookReviewWrite(SQLModel):
+    """Request body to create or replace the review of a book.
+
+    The body is stored verbatim as markdown (only a whitespace-only body is
+    rejected), so the author's formatting survives a round trip. The optional
+    title and quote are stripped, and an all-whitespace value becomes ``None``
+    instead of an empty string.
+    """
+
+    title: Optional[str] = Field(default=None, max_length=REVIEW_TITLE_MAX_LENGTH)
+    body: str = Field(max_length=REVIEW_BODY_MAX_LENGTH)
+    quote: Optional[str] = Field(default=None, max_length=REVIEW_QUOTE_MAX_LENGTH)
+    contains_spoiler: bool = False
+
+    @field_validator("title", "quote")
+    @classmethod
+    def strip_optional_text(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+    @field_validator("body")
+    @classmethod
+    def require_non_empty_body(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("A review needs a non-empty body.")
+        return value
+
+
+class BookReviewRead(SQLModel):
+    """Response schema for a single book review."""
+
+    id: int
+    book_id: int
+    title: Optional[str] = None
+    body: str
+    quote: Optional[str] = None
+    contains_spoiler: bool
+    created_at: datetime
+    updated_at: datetime
+
+
 class BookCreate(SQLModel):
     """Request body to create a new book."""
 
@@ -110,12 +158,28 @@ class BookCreate(SQLModel):
     tags: Optional[str] = None
     notes: Optional[str] = None
     blurb: Optional[str] = None
-    rating: Optional[int] = Field(default=None, ge=1, le=5)
+    rating: Optional[float] = Field(default=None, ge=1.0, le=5.0)
     reading_status: ReadingStatus = ReadingStatus.want_to_read
     acquisition_status: AcquisitionStatus = AcquisitionStatus.owned
     medium: Optional[Medium] = None
     date_started: Optional[datetime] = None
     date_finished: Optional[datetime] = None
+
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def reject_bool_rating(cls, value: object) -> object:
+        # Reject booleans before Pydantic coerces True -> 1.0 / False -> 0.0.
+        if isinstance(value, bool):
+            raise ValueError("rating must be a number between 1 and 5")
+        return value
+
+    @field_validator("rating")
+    @classmethod
+    def validate_rating(cls, value: object) -> Optional[float]:
+        if value is None:
+            return None
+        return normalize_rating(value)
 
 
 class BookUpdate(SQLModel):
@@ -133,12 +197,28 @@ class BookUpdate(SQLModel):
     tags: Optional[str] = None
     notes: Optional[str] = None
     blurb: Optional[str] = None
-    rating: Optional[int] = Field(default=None, ge=1, le=5)
+    rating: Optional[float] = Field(default=None, ge=1.0, le=5.0)
     reading_status: Optional[ReadingStatus] = None
     acquisition_status: Optional[AcquisitionStatus] = None
     medium: Optional[Medium] = None
     date_started: Optional[datetime] = None
     date_finished: Optional[datetime] = None
+
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def reject_bool_rating(cls, value: object) -> object:
+        # Reject booleans before Pydantic coerces True -> 1.0 / False -> 0.0.
+        if isinstance(value, bool):
+            raise ValueError("rating must be a number between 1 and 5")
+        return value
+
+    @field_validator("rating")
+    @classmethod
+    def validate_rating(cls, value: object) -> Optional[float]:
+        if value is None:
+            return None
+        return normalize_rating(value)
 
 
 class BookImportCandidate(SQLModel):
@@ -204,7 +284,7 @@ class BookRead(SQLModel):
     tags: Optional[str] = None
     notes: Optional[str]
     blurb: Optional[str]
-    rating: Optional[int]
+    rating: Optional[float]
     reading_status: ReadingStatus
     acquisition_status: AcquisitionStatus
     medium: Optional[Medium] = None
@@ -229,7 +309,7 @@ class TimelineSessionEntry(SQLModel):
     author: Optional[str] = None
     authors: list[str] = []
     cover_url: Optional[str] = None
-    rating: Optional[int] = None
+    rating: Optional[float] = None
     page_count: Optional[int] = None
     date_finished: Optional[datetime] = None
     read_number: Optional[int] = None
@@ -332,6 +412,7 @@ class AcquisitionStatusDistribution(SQLModel):
     borrowed: int
     digital_access: int
     to_acquire: int
+    not_owned_anymore: int
 
 
 class MediumDistribution(SQLModel):
@@ -395,7 +476,7 @@ class TopRatedBook(SQLModel):
     title: str
     author: Optional[str] = pydantic.Field(deprecated=True)
     authors: list[str] = []
-    rating: int
+    rating: float
     reading_status: ReadingStatus
     cover_url: Optional[str]
 
@@ -498,6 +579,18 @@ class UserRead(SQLModel):
     role: UserRole
     created_at: datetime
     avatar_url: Optional[str] = None
+
+
+class AdminUserRead(UserRead):
+    """User read response for the admin user table.
+
+    Adds how the account can sign in, which an administrator needs to see
+    before deleting or editing anyone: ``has_local_password`` is false for an
+    account provisioned on first single sign-on login (its stored hash is
+    empty), ``has_oidc_linked`` is true while an OIDC link row exists.
+    """
+    has_local_password: bool = True
+    has_oidc_linked: bool = False
 
 
 class UserUpdate(SQLModel):
@@ -718,6 +811,8 @@ class OidcLinkRead(SQLModel):
     provider_name: Optional[str] = None
     oidc_email: Optional[str] = None
     oidc_name: Optional[str] = None
+    can_unlink: bool = True
+    unlink_blocked_reason: Optional[str] = None
 
 
 class OidcLoginResponse(SQLModel):
@@ -943,6 +1038,7 @@ class PublicProfileSectionKey(str, Enum):
     last_read = "last_read"
     reading_timeline = "reading_timeline"
     full_library = "full_library"
+    reviews = "reviews"
     statistics = "statistics"
 
 
@@ -1049,9 +1145,28 @@ class PublicProfileBook(SQLModel):
     reading_status: ReadingStatus
     page_count: int
     language: Optional[str] = None
-    rating: Optional[int] = None
+    rating: Optional[float] = None
     date_started: Optional[datetime] = None
     date_finished: Optional[datetime] = None
+
+
+class PublicProfileReview(SQLModel):
+    """Public-safe review whitelisted for public profiles.
+
+    Built field by field from the review row plus the safe subset of its book,
+    so a private ``notes`` or ``blurb`` value can never ride along.
+    """
+
+    book_id: int
+    book_title: str
+    book_authors: list[str] = Field(default_factory=list)
+    cover_url: Optional[str] = None
+    rating: Optional[float] = None
+    title: Optional[str] = None
+    body: str
+    quote: Optional[str] = None
+    contains_spoiler: bool = False
+    updated_at: datetime
 
 
 class PublicProfileResponse(SQLModel):
@@ -1067,6 +1182,7 @@ class PublicProfileResponse(SQLModel):
     expires_at: Optional[datetime] = None
     visibility_config: PublicProfileVisibilityConfig
     books: list[PublicProfileBook] = Field(default_factory=list)
+    reviews: list[PublicProfileReview] = Field(default_factory=list)
     statistics: Optional[dict[str, Any]] = None
 
 

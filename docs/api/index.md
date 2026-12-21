@@ -88,6 +88,20 @@ curl -X POST \
 | DELETE | `/api/books/{id}` | Delete book |
 | POST | `/api/books/{id}/transition-status` | Change reading status |
 
+### Reviews
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/books/{id}/review` | Get the review, or `null` when the book has none |
+| PUT | `/api/books/{id}/review` | Create or replace the review (one per book) |
+| DELETE | `/api/books/{id}/review` | Delete the review, `204` whether or not one existed |
+
+A review holds a `body` (markdown, required, up to 50000 characters), an optional
+`title` (up to 200 characters) and `quote` (up to 2000 characters), and a
+`contains_spoiler` flag. It is a sub-resource of the book: the review never
+appears in a book payload, in the library list, or in an export. Deleting a book
+deletes its review.
+
 ### Progress
 
 | Method | Endpoint | Description |

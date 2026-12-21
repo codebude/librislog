@@ -29,6 +29,7 @@ from app.services.avatar_storage import resolve_avatar_path
 from app.services.public_profile import (
     BOOK_SECTIONS,
     build_public_books,
+    build_public_reviews,
     filter_statistics,
     load_owner_books,
     parse_visibility_config,
@@ -121,6 +122,15 @@ def get_public_profile(
     if visible_sections & set(BOOK_SECTIONS):
         books = build_public_books(session, load_owner_books(session, owner.id))
 
+    # Reviews are opt-in and carry free-text the owner wrote, so they are built
+    # only when that exact section is enabled, never as a side effect of a book
+    # section.
+    reviews = (
+        build_public_reviews(session, owner.id)
+        if PublicProfileSectionKey.reviews in visible_sections
+        else []
+    )
+
     statistics = None
     if PublicProfileSectionKey.statistics in visible_sections:
         full_stats = compute_statistics(
@@ -151,6 +161,7 @@ def get_public_profile(
         expires_at=link.expires_at,
         visibility_config=config,
         books=books,
+        reviews=reviews,
         statistics=statistics,
     )
 

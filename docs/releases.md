@@ -8,14 +8,15 @@ You can also browse the [GitHub Releases](https://github.com/codebude/librislog/
 
 ## Latest Release
 
-::: tip ⭐ v1.13.0 - Catppuccin Themes, Theme Picker & Collapsible Sidebar
-LibrisLog v1.13.0 adds the four Catppuccin color flavors (Latte, Frappé, Macchiato, Mocha) and replaces the theme dropdown with a swatch grid that previews every theme in place. The desktop sidebar can now be collapsed to an icon rail for smaller screens, and the current page is highlighted in both the sidebar and the mobile tab bar. Themes persist per user, the sidebar choice per browser. No database migration is needed.
+::: tip ⭐ v1.14.0 - Reviews, Decimal Ratings, OIDC Provisioning & Fixes
+LibrisLog v1.14.0 adds a Markdown review per book with spoiler controls and an optional **Reviews** section on shared profiles, decimal star ratings in 0.1 steps with partial star fill, a "Not owned anymore" possession state, and a quick "Mark as read" action on library cards. Single sign-on gains opt-in user provisioning, configurable claim names, and group-based role mapping, plus sign-in badges in the admin user list and unlink lockout protection. Notable fixes make account deletion remove every row the account owned and sign out all browser sessions after a backup restore. Three database migrations run automatically on startup.
 :::
 
 ### All releases
 
 | Version | Date | Type |
 |---|---|---|
+| [v1.14.0](#v1-14-0-reviews-decimal-ratings-oidc-provisioning-fixes) | 2026-12-21 | Feature release |
 | [v1.13.0](#v1-13-0-catppuccin-themes-picker-and-collapsible-sidebar) | 2026-11-05 | Feature release |
 | [v1.12.1](#v1-12-1-dst-chart-timezone-fixes) | 2026-11-03 | Maintenance |
 | [v1.12.0](#v1-12-0-mass-tag-editor-profile-pictures-authentication-methods) | 2026-11-02 | Feature release |
@@ -37,6 +38,35 @@ LibrisLog v1.13.0 adds the four Catppuccin color flavors (Latte, Frappé, Macchi
 | [v1.1.1](#v1-1-1-maintenance) | 2026-06-01 | Maintenance |
 | [v1.1.0](#v1-1-0-polish-missing-covers) | 2026-05-31 | Feature release |
 | [v1.0.0](#v1-0-0-initial-release) | 2026-05-28 | Initial release |
+
+---
+
+## v1.14.0: Reviews, Decimal Ratings, OIDC Provisioning & Fixes
+
+<Badge type="tip" text="Feature release" /> <Badge type="info" text="2026-12-21" />
+
+**Summary:** Adds per-book Markdown reviews with spoiler controls and optional public profile sharing, decimal star ratings, a "Not owned anymore" possession state, and a quick Mark as read action on library cards. Single sign-on gains opt-in user provisioning, claim mapping, and group-based roles, plus sign-in visibility in the admin user list and unlink lockout protection. Key fixes close an account-deletion data leak and sign out all browser sessions after a backup restore.
+
+**Features**
+- 📝 **Per-book reviews in Markdown.** Add one review per book (headline, Markdown body, quote, spoiler flag) in a dedicated editor inside the book detail view, with an opt-in **Reviews** section on shared profiles (teasers, pagination, and a reader dialog). Supports whole-review spoiler gates and inline `||spoiler||` passages, sanitized with `marked` and `dompurify`.
+- ⭐ **Decimal star ratings.** Ratings support 1.0 to 5.0 in 0.1 steps with partial star fill, drag to fine-tune, keyboard stepping, and a `rating:` search prefix. Existing whole-star ratings remain unchanged after the float column migration.
+- 📦 **"Not owned anymore" possession state.** Mark sold, gifted, or donated books as no longer owned across forms, imports/exports, `possession:` search, and statistics. The possession filter is now shown on all library tabs, and new books still default to "Owned".
+- ✅ **Quick "Mark as read" on library cards.** Want to Read and Currently Reading cards gain an overflow action that marks the book read and logs remaining pages without opening the detail view. Books without a page count are marked read directly, and date conflicts open the detail view instead. The current-page field in the detail view now selects its contents on click or focus, so typing replaces the number.
+- 🔑 **OIDC provisioning and group roles.** Opt-in `OIDC_AUTO_CREATE_USERS`, `OIDC_AUTO_LINK_BY_EMAIL`, configurable claim names, and `OIDC_GROUP_ROLE_MAPPING` simplify Authentik and Keycloak setups. All flags default to off with fail-closed validation; see the [configuration guide](/guide/configuration#just-in-time-user-provisioning-and-account-linking).
+- 🔐 **Sign-in visibility and unlink guard.** **Administration -> Users** now shows **Password**, **SSO**, or **None** badges per account to check before [disabling password login](/guide/using-librislog/administration#disabling-password-login). Unlinking SSO is blocked in the UI and with HTTP `409` when it would leave the user unable to sign in.
+
+**Bug fixes**
+- 🔒 **Complete account deletion.** Deleting a user now removes all owned rows (including API keys, OIDC links, share links, embed tokens, import mappings, and images), rebuilds `user.id` with SQLite `AUTOINCREMENT` so freed IDs are never reused, and sweeps pre-existing orphaned rows on startup.
+- 🔒 **Backup restores sign out all browser sessions.** Every browser session is invalidated after a successful restore so nobody stays signed in as a different restored account. API keys continue to work, and failed restores that roll back leave sessions untouched.
+- ⭐ **Ratings show on every card over plain HTTP.** Without `crypto.randomUUID`, all star ratings shared one radio group name so only one book kept its filled stars; each rating is now an independent widget.
+- ♿ **Unique combobox listbox IDs.** Tag and suggestion inputs now own unique listbox IDs so each field points assistive tech to its own suggestions.
+
+**Dependencies**
+- ⬆️ **Refreshed lockfiles.** Updated backend, frontend, and docs dependencies to the latest compatible releases (including FastAPI, Starlette, Uvicorn, SQLAlchemy, SQLModel, Pydantic, Authlib, Playwright, SvelteKit, Vite, Vitest, Tailwind CSS, DaisyUI, and viewerjs). Breaking major upgrades were deferred for a separate pass.
+
+**Breaking changes:** None for upgrading. Three automatic migrations run on startup (float ratings, `book_review`, and `user` `AUTOINCREMENT`), and the new possession value reuses `acquisition_status`. Downgrading drops `book_review` and its reviews, rounds decimal ratings back to whole stars, and cannot read `not_owned_anymore` rows (remap them before downgrading). The one intentional behavior change is that a successful backup restore signs out all browser sessions (API keys keep working).
+
+[Compare with v1.13.0](https://github.com/codebude/librislog/compare/v1.13.0...v1.14.0)
 
 ---
 

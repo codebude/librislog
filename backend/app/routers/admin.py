@@ -4,11 +4,11 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlmodel import Session
 
-from app.auth import require_admin
+from app.auth import clear_browser_session, require_admin
 from app.config import settings
 from app.database import get_session
 from app.models import User
@@ -77,6 +77,7 @@ def validate_backup(
 
 @router.post("/restore")
 def restore(
+    request: Request,
     file: UploadFile,
     _admin: User = Depends(require_admin),
 ):
@@ -108,5 +109,12 @@ def restore(
     except Exception as exc:
         logger.exception("Restore failed")
         raise HTTPException(status_code=500, detail=f"Restore failed: {exc}")
+
+    # The service already invalidates every pre-restore session persistently
+    # by bumping credentials versions in the restored DB. Clearing this
+    # browser's cookie here additionally drops it immediately in this
+    # response, so the restoring admin also has to log in explicitly (the
+    # frontend reloads right after a successful restore).
+    clear_browser_session(request)
 
     return result

@@ -858,7 +858,7 @@ async def test_execute_import_full_library_json_round_trip(
         blurb="A desert planet, a young duke, and a spice that grants prescience.",
         rating=5,
         reading_status=ReadingStatus.read,
-        acquisition_status=AcquisitionStatus.owned,
+        acquisition_status=AcquisitionStatus.not_owned_anymore,
         date_added=datetime(2024, 12, 1, 8, 0, tzinfo=timezone.utc),
         date_started=datetime(2025, 1, 10, 9, 30, tzinfo=timezone.utc),
         date_finished=datetime(2025, 1, 20, 21, 45, tzinfo=timezone.utc),
@@ -1322,6 +1322,15 @@ def test_cleanup_temp_files_oserror_on_unlink(monkeypatch: MonkeyPatch, tmp_path
 
 # ── _parse_acquisition_status ─────────────────────────────────────────────────
 
+def test_parse_acquisition_status_accepts_not_owned_anymore() -> None:
+    assert di._parse_acquisition_status("not_owned_anymore") == AcquisitionStatus.not_owned_anymore
+    assert di._parse_acquisition_status("Not owned anymore") == AcquisitionStatus.not_owned_anymore
+    assert di._parse_acquisition_status("not-owned-anymore") == AcquisitionStatus.not_owned_anymore
+    with pytest.raises(ValueError, match="not_owned_anymore") as excinfo:
+        di._parse_acquisition_status("sold")
+    assert "owned, borrowed, digital_access, to_acquire, not_owned_anymore" in str(excinfo.value)
+
+
 def test_parse_acquisition_status_missing_value() -> None:
     with pytest.raises(ValueError, match="Missing required field 'acquisition_status'"):
         di._parse_acquisition_status(None)
@@ -1500,7 +1509,8 @@ def test_preview_import_rating_out_of_range(
     result = di.preview_import(
         file_id, user, {"title": ImportFieldConfig(source="title"), "rating": ImportFieldConfig(source="rating")}
     )
-    assert any("Rating out of range" in e for e in result["preview_rows"][0]["errors"])
+    assert any("Rating out of range" in w for w in result["preview_rows"][0]["warnings"])
+    assert not any("Rating out of range" in e for e in result["preview_rows"][0]["errors"])
 
 
 def test_preview_import_invalid_page_count(
@@ -1868,3 +1878,82 @@ def test_bookstats_predefined_mapping_transforms() -> None:
     assert mapped["date_started"] == "2020-12-28"
     assert mapped["date_finished"] == ""
     assert mapped["date_added"] == "2020-12-28"
+
+
+# ── _parse_rating ──────────────────────────────────────────────────────────────
+
+def test_parse_rating_accepts_integers_and_decimals() -> None:
+    assert di._parse_rating("4") == 4.0
+    assert di._parse_rating("4.5") == 4.5
+    assert di._parse_rating(" 3.25 ") == 3.25
+    assert di._parse_rating("") is None
+    assert di._parse_rating(None) is None
+
+
+def test_parse_rating_rejects_invalid_values() -> None:
+    for bad in ("abc", "NaN", "inf"):
+        with pytest.raises(ValueError, match="rating"):
+            di._parse_rating(bad)
+
+
+def test_parse_rating_preserves_decimal_precision() -> None:
+    from decimal import Decimal
+
+    from app.models import normalize_rating
+
+    # More than 17 significant digits: a float cast would smear these onto
+    # the boundary (1.0 / 5.0 / 4.3); Decimal comparison stays exact so the
+    # callers' range checks and normalization decide correctly.
+    assert di._parse_rating("0.99999999999999999999") == Decimal("0.99999999999999999999")
+    assert di._parse_rating("0.99999999999999999999") < 1
+    assert di._parse_rating("5.00000000000000000001") > 5
+    assert normalize_rating(di._parse_rating("4.24999999999999999999")) == 4.2
+    assert normalize_rating(di._parse_rating("4.5")) == 4.5
+
+
+# ── Built-in preset rating transforms ──────────────────────────────────────────
+
+def _mapped_rating(preset_id: int, raw: object) -> object:
+    """Run a built-in preset's rating transform through the sandbox engine."""
+    from typing import cast
+
+    preset = di.get_predefined_mapping(preset_id)
+    assert preset is not None
+    mapping_raw = cast(dict[str, dict[str, Any]], preset["mapping"])
+    mapping = {target: ImportFieldConfig(**config) for target, config in mapping_raw.items()}
+    source_field = mapping["rating"].source
+    transform_cache = di._build_transform_cache(mapping)
+    mapped = di._mapped_row({source_field: raw}, mapping, transform_cache, {})
+    return mapped["rating"]
+
+
+def test_goodreads_rating_transform_zero_is_unrated() -> None:
+    # _mapped_row normalizes a None transform result to "" for rating;
+    # the parse layer then treats that as unrated.
+    for raw in ("", "0", "0.0"):
+        mapped = _mapped_rating(-1, raw)
+        assert mapped == ""
+        assert di._parse_rating(mapped) is None
+    assert _mapped_rating(-1, "4") == "4"
+    assert _mapped_rating(-1, "4.5") == "4.5"
+
+
+def test_bookstats_rating_transform_zero_and_decimal_comma() -> None:
+    for raw in ("", "0", "0.0", "0,0"):
+        mapped = _mapped_rating(-2, raw)
+        assert mapped == ""
+        assert di._parse_rating(mapped) is None
+    assert _mapped_rating(-2, "4") == "4"
+    assert _mapped_rating(-2, "4.5") == "4.5"
+    assert _mapped_rating(-2, "4,5") == "4.5"
+
+
+def test_bookstats_rating_transform_invalid_passes_through_to_parse_rating() -> None:
+    # Invalid input returns unchanged so _parse_rating rejects it cleanly
+    # instead of the transform silently dropping or mangling it.
+    assert _mapped_rating(-2, "abc") == "abc"
+    assert _mapped_rating(-2, "1,2,3") == "1,2,3"
+    with pytest.raises(ValueError, match="rating"):
+        di._parse_rating("abc")
+    with pytest.raises(ValueError, match="rating"):
+        di._parse_rating("1,2,3")

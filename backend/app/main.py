@@ -21,6 +21,7 @@ from app.routers import admin, auth, books, config, cover_candidates, covers, da
 from app.services.avatar_storage import cleanup_orphan_avatars
 from app.services.cover_storage import cleanup_orphan_covers
 from app.services.data_import import cleanup_temp_files
+from app.services.user_deletion import cleanup_orphaned_user_data
 from app.services.telemetry import send_telemetry_once
 
 _TELEMETRY_INTERVAL_SECONDS = 23 * 3600
@@ -135,6 +136,24 @@ async def lifespan(app: FastAPI):
     Path(settings.avatars_dir).mkdir(parents=True, exist_ok=True)
     Path(settings.import_temp_dir).mkdir(parents=True, exist_ok=True)
     cleanup_temp_files()
+
+    from app.database import get_session
+
+    # Sweep rows left behind by account deletions from older releases. Runs
+    # once at startup, before any request can hand an inherited id to a new
+    # account. A session-dependency override (the test suite) injects its own
+    # session, which its owner manages, so the sweep only closes a session it
+    # opened itself and can never run against a database the app is not using.
+    session_override = app.dependency_overrides.get(get_session)
+    try:
+        session = next((session_override or get_session)())
+        try:
+            cleanup_orphaned_user_data(session, settings.covers_dir, settings.avatars_dir)
+        finally:
+            if session_override is None:
+                session.close()
+    except Exception as exc:
+        logger.warning("Orphaned user data cleanup failed, continuing startup: %s", exc)
 
     if not settings.mail_server.strip() or not settings.mail_from.strip():
         logger.warning(
