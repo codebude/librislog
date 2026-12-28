@@ -1,8 +1,24 @@
 """Tests for cover import safety checks."""
 
+import hashlib
+from pathlib import Path
+from typing import Any
 from unittest.mock import patch
+from urllib.parse import urljoin
 
-from app.services.cover_import import is_external_cover_url, is_safe_cover_import_url
+import httpx
+import pytest
+
+from app.services import cover_import
+from app.services.cover_import import (
+    TooManyRedirectsError,
+    UnsafeRedirectError,
+    _get_with_safe_redirects,
+    _MAX_REDIRECT_HOPS,
+    import_cover_from_url,
+    is_external_cover_url,
+    is_safe_cover_import_url,
+)
 
 
 def test_is_external_cover_url_http_and_https() -> None:
@@ -94,3 +110,324 @@ def test_is_safe_cover_import_url_urlparse_exception() -> None:
         side_effect=ValueError("bad url"),
     ):
         assert is_safe_cover_import_url("https://example.com/cover.jpg") is False
+
+
+# ── redirect handling ────────────────────────────────────────────────────────
+
+_PUBLIC_IP: str = "93.184.216.34"
+_VALID_BODY: bytes = b"X" * 10_000
+_IMAGE_HEADERS: dict[str, str] = {"content-type": "image/jpeg"}
+_USER_ID: int = 1
+_TIMEOUT: int = 5
+_SAFE_URL: str = "https://covers.example.com/cover.jpg"
+_FAKE_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+
+
+class _FakeRedirectResponse:
+    """Minimal httpx response stub for redirect-chain tests."""
+
+    def __init__(
+        self,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+    ) -> None:
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.content = body
+        self.is_success = 200 <= status_code < 300
+
+    def raise_for_status(self) -> None:
+        if not self.is_success:
+            raise httpx.HTTPStatusError(
+                "error",
+                request=None,  # ty: ignore[invalid-argument-type]
+                response=self,  # ty: ignore[invalid-argument-type]
+            )
+
+
+class _FakeChainClient:
+    """Fake httpx.AsyncClient that serves pre-built responses and records requests.
+
+    It honours the ``follow_redirects`` flag it is constructed with: when that
+    flag is on it follows a whole redirect chain on its own, without any safety
+    check, exactly like a permissive client would. That way the restricted
+    redirect tests below still fail loudly if the production code ever hands
+    redirect handling back to the HTTP client.
+    """
+
+    def __init__(self, routes: dict[str, _FakeRedirectResponse]) -> None:
+        self._routes = routes
+        self.requested: list[str] = []
+        self.follow_redirects = False
+
+    async def __aenter__(self) -> "_FakeChainClient":
+        return self
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        return None
+
+    async def get(self, url: str, **_kwargs: Any) -> _FakeRedirectResponse:
+        current = url
+        while True:
+            self.requested.append(current)
+            response = self._routes.get(current, _FakeRedirectResponse(404, {}, b""))
+            location = response.headers.get("location")
+            if not (self.follow_redirects and location and response.status_code in _FAKE_REDIRECT_STATUSES):
+                return response
+            current = urljoin(current, location)
+
+
+def _install_fake_client(
+    monkeypatch: pytest.MonkeyPatch,
+    client: _FakeChainClient,
+) -> dict[str, Any]:
+    """Route ``cover_import``'s client construction to *client*.
+
+    Returns the kwargs cover_import built the client with, so tests can pin the
+    redirect policy it asks httpx for.
+    """
+    captured: dict[str, Any] = {}
+
+    def _factory(**kwargs: Any) -> _FakeChainClient:
+        captured.update(kwargs)
+        client.follow_redirects = bool(kwargs.get("follow_redirects", False))
+        return client
+
+    monkeypatch.setattr(cover_import.httpx, "AsyncClient", _factory)
+    return captured
+
+
+def _resolve_every_host_publicly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the DNS checks in ``cover_import`` resolve to a public address."""
+    monkeypatch.setattr(
+        cover_import.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(None, None, None, None, (_PUBLIC_IP, 443))],
+    )
+
+
+def _redirect(location: str) -> _FakeRedirectResponse:
+    """A 302 response pointing at *location*."""
+    return _FakeRedirectResponse(302, {"location": location}, b"")
+
+
+def _image() -> _FakeRedirectResponse:
+    """A successful image response."""
+    return _FakeRedirectResponse(200, _IMAGE_HEADERS, _VALID_BODY)
+
+
+def _chain(hops: int) -> tuple[dict[str, _FakeRedirectResponse], list[str]]:
+    """Build a redirect chain of *hops* redirects that ends in an image response.
+
+    Returns the route table and the ordered list of URLs in the chain.
+    """
+    urls = [f"https://covers.example.com/cover-{index}.jpg" for index in range(hops + 1)]
+    routes = {url: _redirect(urls[i + 1]) for i, url in enumerate(urls[:-1])}
+    routes[urls[-1]] = _image()
+    return routes, urls
+
+
+def _stored_cover_names(covers_dir: Path) -> list[str]:
+    """Every file name in the cover directory, for "nothing was stored" checks."""
+    return sorted(p.name for p in covers_dir.iterdir())
+
+
+@pytest.mark.anyio
+async def test_import_cover_from_url_does_not_trust_client_redirects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The httpx client must be built with redirect following switched off."""
+    client = _FakeChainClient({_SAFE_URL: _image()})
+    captured = _install_fake_client(monkeypatch, client)
+    _resolve_every_host_publicly(monkeypatch)
+
+    filename = await import_cover_from_url(_SAFE_URL, tmp_path, _USER_ID, _TIMEOUT)
+
+    assert filename is not None
+    assert captured["follow_redirects"] is False
+    assert captured["timeout"] == _TIMEOUT
+
+
+@pytest.mark.anyio
+async def test_import_cover_from_url_direct_url_still_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A safe URL that does not redirect keeps behaving exactly as before."""
+    client = _FakeChainClient({_SAFE_URL: _image()})
+    _install_fake_client(monkeypatch, client)
+    _resolve_every_host_publicly(monkeypatch)
+
+    filename = await import_cover_from_url(_SAFE_URL, tmp_path, _USER_ID, _TIMEOUT)
+
+    digest = hashlib.sha256(_SAFE_URL.encode()).hexdigest()[:32]
+    assert filename == f"{_USER_ID}__{digest}.jpg"
+    assert (tmp_path / filename).read_bytes() == _VALID_BODY
+    assert client.requested == [_SAFE_URL]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "restricted_target",
+    [
+        "http://127.0.0.1:8000/cover.jpg",
+        "http://localhost:8000/cover.jpg",
+        "http://[::1]/cover.jpg",
+        "http://10.0.0.5/cover.jpg",
+        "http://192.168.1.20/cover.jpg",
+        "http://169.254.169.254/latest/meta-data/cover.jpg",
+        "http://172.16.0.9/cover.jpg",
+    ],
+)
+async def test_import_cover_from_url_rejects_redirect_to_restricted_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restricted_target: str,
+) -> None:
+    """A public host that redirects to an internal address must not fetch it."""
+    client = _FakeChainClient({_SAFE_URL: _redirect(restricted_target)})
+    _install_fake_client(monkeypatch, client)
+    _resolve_every_host_publicly(monkeypatch)
+
+    result = await import_cover_from_url(_SAFE_URL, tmp_path, _USER_ID, _TIMEOUT)
+
+    assert result is None
+    assert client.requested == [_SAFE_URL], "the restricted redirect target was requested"
+    assert _stored_cover_names(tmp_path) == []
+
+
+@pytest.mark.anyio
+async def test_import_cover_from_url_rejects_redirect_to_disallowed_scheme(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A redirect away from http(s) is rejected and never requested."""
+    client = _FakeChainClient({_SAFE_URL: _redirect("ftp://covers.example.org/cover.jpg")})
+    _install_fake_client(monkeypatch, client)
+    _resolve_every_host_publicly(monkeypatch)
+
+    result = await import_cover_from_url(_SAFE_URL, tmp_path, _USER_ID, _TIMEOUT)
+
+    assert result is None
+    assert client.requested == [_SAFE_URL]
+    assert _stored_cover_names(tmp_path) == []
+
+
+@pytest.mark.anyio
+async def test_import_cover_from_url_follows_redirect_to_other_safe_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A redirect to another public host is followed and the cover is imported."""
+    final_url = "https://cdn.example.org/cover.jpg"
+    client = _FakeChainClient({_SAFE_URL: _redirect(final_url), final_url: _image()})
+    _install_fake_client(monkeypatch, client)
+    _resolve_every_host_publicly(monkeypatch)
+
+    filename = await import_cover_from_url(_SAFE_URL, tmp_path, _USER_ID, _TIMEOUT)
+
+    digest = hashlib.sha256(_SAFE_URL.encode()).hexdigest()[:32]
+    assert filename == f"{_USER_ID}__{digest}.jpg"
+    assert (tmp_path / filename).read_bytes() == _VALID_BODY
+    assert client.requested == [_SAFE_URL, final_url]
+
+
+@pytest.mark.anyio
+async def test_import_cover_from_url_resolves_relative_redirect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative Location header is resolved against the URL that redirected."""
+    final_url = "https://covers.example.com/cdn/cover.jpg"
+    client = _FakeChainClient({_SAFE_URL: _redirect("/cdn/cover.jpg"), final_url: _image()})
+    _install_fake_client(monkeypatch, client)
+    _resolve_every_host_publicly(monkeypatch)
+
+    filename = await import_cover_from_url(_SAFE_URL, tmp_path, _USER_ID, _TIMEOUT)
+
+    assert filename is not None
+    assert (tmp_path / filename).exists()
+    assert client.requested == [_SAFE_URL, final_url]
+
+
+@pytest.mark.anyio
+async def test_import_cover_from_url_follows_redirect_chain_up_to_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A chain of exactly the allowed number of hops still imports the cover."""
+    routes, urls = _chain(_MAX_REDIRECT_HOPS)
+    client = _FakeChainClient(routes)
+    _install_fake_client(monkeypatch, client)
+    _resolve_every_host_publicly(monkeypatch)
+
+    filename = await import_cover_from_url(urls[0], tmp_path, _USER_ID, _TIMEOUT)
+
+    assert filename is not None
+    assert (tmp_path / filename).read_bytes() == _VALID_BODY
+    assert client.requested == urls
+
+
+@pytest.mark.anyio
+async def test_import_cover_from_url_rejects_redirect_chain_beyond_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A chain longer than the hop budget fails without storing anything."""
+    routes, urls = _chain(_MAX_REDIRECT_HOPS + 1)
+    client = _FakeChainClient(routes)
+    _install_fake_client(monkeypatch, client)
+    _resolve_every_host_publicly(monkeypatch)
+
+    result = await import_cover_from_url(urls[0], tmp_path, _USER_ID, _TIMEOUT)
+
+    assert result is None
+    assert client.requested == urls[: _MAX_REDIRECT_HOPS + 1]
+    assert urls[-1] not in client.requested
+    assert _stored_cover_names(tmp_path) == []
+
+
+@pytest.mark.anyio
+async def test_get_with_safe_redirects_rejects_unsafe_initial_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first URL is validated too, so no request leaves for an unsafe URL."""
+    _resolve_every_host_publicly(monkeypatch)
+    requested: list[str] = []
+
+    async def _fetch(url: str) -> _FakeRedirectResponse:
+        requested.append(url)  # pragma: no cover
+        return _image()
+
+    with pytest.raises(UnsafeRedirectError):
+        await _get_with_safe_redirects(_fetch, "http://127.0.0.1/cover.jpg")
+
+    assert requested == []
+
+
+@pytest.mark.anyio
+async def test_get_with_safe_redirects_rejects_unsafe_hop_before_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unsafe redirect target is rejected before it is requested."""
+    _resolve_every_host_publicly(monkeypatch)
+    requested: list[str] = []
+
+    async def _fetch(url: str) -> _FakeRedirectResponse:
+        requested.append(url)
+        return _redirect("http://169.254.169.254/latest/meta-data/")
+
+    with pytest.raises(UnsafeRedirectError):
+        await _get_with_safe_redirects(_fetch, _SAFE_URL)
+
+    assert requested == [_SAFE_URL]
+
+
+@pytest.mark.anyio
+async def test_get_with_safe_redirects_raises_when_budget_exceeded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exceeding the hop budget raises instead of following the chain further."""
+    _resolve_every_host_publicly(monkeypatch)
+    routes, urls = _chain(_MAX_REDIRECT_HOPS + 2)
+    client = _FakeChainClient(routes)
+
+    with pytest.raises(TooManyRedirectsError):
+        await _get_with_safe_redirects(client.get, urls[0])
+
+    assert client.requested == urls[: _MAX_REDIRECT_HOPS + 1]

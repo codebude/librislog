@@ -10,7 +10,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Protocol
 
 import httpx
 from sqlalchemy import text
@@ -31,10 +31,23 @@ _CONTENT_TYPE_TO_EXT: dict[str, str] = {
 }
 
 
+class CoverFetcher(Protocol):
+    """The part of ``httpx.AsyncClient`` that :func:`download_cover` relies on.
+
+    Callers that need to constrain how the request is actually made, such as
+    the redirect-checking client of the cover import, can pass any object with
+    an awaitable ``get`` instead of a bare HTTP client.
+    """
+
+    async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        """Fetch *url* and return its response."""
+        ...
+
+
 async def download_cover(
     url: str,
     covers_dir: str | Path,
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | CoverFetcher,
     user_id: int,
 ) -> str | None:
     """Download a cover image and persist it locally.
@@ -42,7 +55,8 @@ async def download_cover(
     Args:
         url: External URL of the cover image.
         covers_dir: Directory where cover files are stored.
-        client: An httpx.AsyncClient to use for the download.
+        client: Anything with an awaitable ``get``, normally an
+            ``httpx.AsyncClient``, used for the download.
 
     Returns:
         The local filename (e.g. ``"abc123def456.jpg"``) on success, or

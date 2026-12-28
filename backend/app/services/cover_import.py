@@ -1,14 +1,32 @@
 """SSRF-safe external cover image import utilities."""
 
 import ipaddress
+import logging
 import socket
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 
 import httpx
 
 from app.services.cover_storage import download_cover
+
+logger = logging.getLogger(__name__)
+
+#: Maximum number of redirects followed while importing a single cover image.
+_MAX_REDIRECT_HOPS: int = 3
+
+#: Redirect status codes whose ``Location`` header may be followed.
+_REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+
+
+class UnsafeRedirectError(ValueError):
+    """Raised when a URL, or a redirect target, fails the cover import checks."""
+
+
+class TooManyRedirectsError(ValueError):
+    """Raised when a redirect chain is longer than the allowed hop budget."""
 
 
 def is_external_cover_url(url: str | None) -> bool:
@@ -77,6 +95,10 @@ async def import_cover_from_url(
 ) -> str | None:
     """Download a cover image from *url* and persist it locally.
 
+    Redirects are never followed blindly: the client is created with
+    ``follow_redirects=False`` and every hop is re-validated by
+    :func:`_get_with_safe_redirects` before the next request is issued.
+
     Delegates to :func:`download_cover` for the actual storage logic.
 
     Args:
@@ -86,7 +108,113 @@ async def import_cover_from_url(
         timeout_seconds: HTTP request timeout in seconds.
 
     Returns:
-        The local filename on success, or None on failure.
+        The local filename on success, or None on failure. A redirect that
+        points at a restricted address, a disallowed scheme, or that exceeds
+        the hop budget counts as a failure and stores nothing.
     """
-    async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True) as client:
-        return await download_cover(url, covers_dir, client, user_id)
+    async with httpx.AsyncClient(
+        timeout=timeout_seconds,
+        follow_redirects=False,
+    ) as client:
+        return await download_cover(url, covers_dir, _SafeRedirectClient(client), user_id)
+
+
+def _require_safe_cover_url(url: str) -> None:
+    """Raise :class:`UnsafeRedirectError` unless *url* passes every safety check.
+
+    Combines the scheme allowlist with the IP and DNS checks from
+    :func:`is_safe_cover_import_url`, so a redirect cannot escape to a
+    non-HTTP scheme or to a private, loopback, or otherwise restricted host.
+    """
+    if not is_external_cover_url(url):
+        raise UnsafeRedirectError(f"Cover URL has a disallowed scheme: {url}")
+    if not is_safe_cover_import_url(url):
+        raise UnsafeRedirectError(f"Cover URL points to a restricted target: {url}")
+
+
+def _resolve_redirect(current_url: str, location: str) -> str:
+    """Resolve a ``Location`` header value against *current_url*.
+
+    Relative targets are allowed, as permitted by RFC 7231, and are joined
+    with the URL that produced the redirect.
+    """
+    try:
+        target = httpx.URL(location)
+        if target.is_relative_url:
+            target = httpx.URL(current_url).join(target)
+    except httpx.InvalidURL as exc:
+        raise UnsafeRedirectError(f"Invalid redirect target {location!r}: {exc}") from exc
+
+    return str(target)
+
+
+async def _get_with_safe_redirects(
+    fetch: Callable[[str], Awaitable[Any]],
+    url: str,
+    max_hops: int = _MAX_REDIRECT_HOPS,
+) -> Any:
+    """Fetch *url* through *fetch*, following redirects one validated hop at a time.
+
+    *fetch* issues exactly one HTTP request for an already validated URL. The
+    URL of the initial request and of every redirect target is checked with
+    :func:`_require_safe_cover_url` *before* that request is issued, so a
+    publicly valid host can not redirect the client to an internal address.
+
+    Args:
+        fetch: Async callable performing a single request for one URL.
+        url: The URL the chain starts at.
+        max_hops: Maximum number of redirects to follow.
+
+    Returns:
+        The first response that is not a redirect carrying a ``Location``
+        header, which may be a terminal 3xx without one.
+
+    Raises:
+        UnsafeRedirectError: A URL in the chain is not safe to request.
+        TooManyRedirectsError: The chain is longer than *max_hops*.
+    """
+    current_url = url
+
+    for hop in range(max_hops + 1):
+        _require_safe_cover_url(current_url)
+        response = await fetch(current_url)
+
+        if response.status_code not in _REDIRECT_STATUS_CODES:
+            return response
+
+        location = response.headers.get("location")
+        if not location:
+            # Not a redirect httpx would follow either: hand it back so the
+            # caller's status and content checks decide what to do with it.
+            return response
+
+        current_url = _resolve_redirect(current_url, str(location))
+        logger.debug("Cover import follows redirect to %s", current_url)
+
+    raise TooManyRedirectsError(
+        f"Cover URL exceeded the redirect budget of {max_hops} hops: {url}"
+    )
+
+
+class _SafeRedirectClient:
+    """Adapter that makes the redirect requests of ``download_cover`` safe.
+
+    :func:`~app.services.cover_storage.download_cover` only ever calls ``get``
+    on the object it is given, so this wrapper satisfies its ``CoverFetcher``
+    protocol and interposes the SSRF check on the URL that is requested,
+    following any redirect manually. The wrapped client is created with
+    ``follow_redirects=False``, which keeps httpx from issuing a request for a
+    hop that has not been validated.
+    """
+
+    def __init__(self, client: httpx.AsyncClient, max_hops: int = _MAX_REDIRECT_HOPS) -> None:
+        self._client = client
+        self._max_hops = max_hops
+
+    async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        """Return the response for *url* after following validated redirects."""
+        return await _get_with_safe_redirects(
+            lambda target: self._client.get(target, **kwargs),
+            url,
+            self._max_hops,
+        )
