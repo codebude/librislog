@@ -246,7 +246,7 @@ def test_user_autoincrement_revision_upgrade_fresh_database(
     """A fresh database ends up with an AUTOINCREMENT user primary key."""
     cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -273,7 +273,7 @@ def test_user_autoincrement_revision_rebuild_preserves_rows_and_indexes(
     finally:
         engine.dispose()
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -303,7 +303,7 @@ def test_user_autoincrement_revision_never_reuses_a_deleted_id(
     """After the rebuild, the next user gets MAX(id) + 1, never a freed id."""
     cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
     command.upgrade(cfg, USER_AUTOINC_PARENT_REV)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -324,7 +324,7 @@ def test_user_autoincrement_email_stays_unique_after_rebuild(
     """The inline UNIQUE on email survives the table rebuild."""
     cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
     command.upgrade(cfg, USER_AUTOINC_PARENT_REV)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -340,7 +340,7 @@ def test_user_autoincrement_revision_upgrade_is_idempotent(
 ) -> None:
     """Re-running the revision on a rebuilt schema is a no-op, not an error."""
     cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -351,7 +351,7 @@ def test_user_autoincrement_revision_upgrade_is_idempotent(
     # Pretend the revision never ran: the rebuild must detect AUTOINCREMENT and
     # leave the existing table (and its row) exactly as it is.
     command.stamp(cfg, USER_AUTOINC_PARENT_REV)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -371,7 +371,7 @@ def test_user_autoincrement_revision_downgrade_is_clean_and_idempotent(
 ) -> None:
     """Downgrade rebuilds without AUTOINCREMENT and keeps rows; a re-run is safe."""
     cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -400,3 +400,47 @@ def test_user_autoincrement_revision_downgrade_is_clean_and_idempotent(
     command.stamp(cfg, USER_AUTOINC_REV)
     command.downgrade(cfg, USER_AUTOINC_PARENT_REV)
     assert _alembic_version(db_path) == USER_AUTOINC_PARENT_REV
+
+
+DATE_INPUT_AUTO_ADVANCE_REV = "a6b7c8d9e0f1"
+
+
+def test_date_input_auto_advance_revision_defaults_existing_rows_to_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
+    command.upgrade(cfg, USER_AUTOINC_REV)
+
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("INSERT INTO usersettings (user_id, language) VALUES (1, 'en')")
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(cfg, DATE_INPUT_AUTO_ADVANCE_REV)
+
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        columns = {column["name"] for column in sa.inspect(engine).get_columns("usersettings")}
+        assert "date_input_auto_advance" in columns
+        with engine.connect() as conn:
+            value = conn.execute(
+                sa.text("SELECT date_input_auto_advance FROM usersettings WHERE user_id = 1")
+            ).scalar()
+        assert value == 0
+    finally:
+        engine.dispose()
+    assert _alembic_version(db_path) == DATE_INPUT_AUTO_ADVANCE_REV
+
+    command.downgrade(cfg, USER_AUTOINC_REV)
+
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        columns = {column["name"] for column in sa.inspect(engine).get_columns("usersettings")}
+        assert "date_input_auto_advance" not in columns
+    finally:
+        engine.dispose()
+    assert _alembic_version(db_path) == USER_AUTOINC_REV

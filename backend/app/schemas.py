@@ -656,6 +656,7 @@ class UserSettingsRead(SQLModel):
     gamification_enabled: bool
     auto_set_date_started: bool
     auto_set_date_finished: bool
+    date_input_auto_advance: bool
     statistics_range: StatisticsRange
     statistics_custom_from: Optional[date] = None
     statistics_custom_to: Optional[date] = None
@@ -679,6 +680,7 @@ class UserSettingsUpdate(SQLModel):
     gamification_enabled: Optional[bool] = None
     auto_set_date_started: Optional[bool] = None
     auto_set_date_finished: Optional[bool] = None
+    date_input_auto_advance: Optional[bool] = None
     statistics_range: Optional[StatisticsRange] = None
     statistics_custom_from: Optional[date] = None
     statistics_custom_to: Optional[date] = None
@@ -688,6 +690,13 @@ class UserSettingsUpdate(SQLModel):
     def validate_date_automation_setting(cls, value: Optional[bool]) -> Optional[bool]:
         if value is None:
             raise ValueError("Reading date automation settings cannot be null")
+        return value
+
+    @field_validator("date_input_auto_advance")
+    @classmethod
+    def validate_date_input_auto_advance(cls, value: Optional[bool]) -> Optional[bool]:
+        if value is None:
+            raise ValueError("date_input_auto_advance cannot be null")
         return value
 
     @field_validator("timezone")

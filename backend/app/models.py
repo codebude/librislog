@@ -273,6 +273,7 @@ class UserSettings(SQLModel, table=True):
     gamification_enabled: bool = Field(default=True)
     auto_set_date_started: bool = Field(default=True)
     auto_set_date_finished: bool = Field(default=True)
+    date_input_auto_advance: bool = Field(default=False)
     statistics_range: str = Field(default="alltime", max_length=20)
     statistics_custom_from: Optional[date] = Field(default=None)
     statistics_custom_to: Optional[date] = Field(default=None)
