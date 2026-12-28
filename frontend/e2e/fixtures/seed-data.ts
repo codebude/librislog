@@ -10,7 +10,12 @@ export interface SeedBook {
 	author: string;
 	authors?: string[];
 	isbn?: string;
-	page_count?: number;
+	/**
+	 * Required by `BookCreate`: omitting it makes `POST /api/books` answer 422.
+	 * The app stores 0 for "page count not known", so seed a 0 to create a book
+	 * that is missing its page count.
+	 */
+	page_count: number;
 	reading_status: 'want_to_read' | 'currently_reading' | 'read' | 'did_not_finish';
 	rating?: number;
 	tags?: string;

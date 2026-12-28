@@ -1,4 +1,5 @@
 import type { Page, Locator } from '@playwright/test';
+import { BookDrawerPage } from './book-drawer.page';
 
 export class LibraryPage {
 	constructor(private page: Page) {}
@@ -42,6 +43,16 @@ export class LibraryPage {
 	async openBookDetail(title: string) {
 		await this.page.locator(`text="${title}"`).first().click();
 		await this.page.waitForSelector('[role="dialog"]');
+	}
+
+	/** Opens a book's detail dialog and switches to its edit drawer. */
+	async openBookDrawer(title: string): Promise<BookDrawerPage> {
+		await this.openBookDetail(title);
+		const dialog = this.page.locator('[role="dialog"]').first();
+		await dialog.getByRole('button', { name: 'Edit', exact: true }).click();
+		const drawer = new BookDrawerPage(this.page);
+		await drawer.waitForDrawer();
+		return drawer;
 	}
 
 	async search(query: string) {

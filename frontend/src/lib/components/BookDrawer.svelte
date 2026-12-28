@@ -1,6 +1,6 @@
 	<script lang="ts">
 	import { onMount } from 'svelte';
-	import type { AcquisitionStatus, Book, Medium, ReadingStatus } from '#lib/types.js';
+	import type { AcquisitionStatus, Book, BookMetadataPatch, Medium, ReadingStatus } from '#lib/types.js';
 	import { api } from '#lib/api.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
@@ -16,6 +16,7 @@
 	import DateConflictDialog from './DateConflictDialog.svelte';
 	import AutoSearchCoverModal from './AutoSearchCoverModal.svelte';
 	import BarcodeScanner from './BarcodeScanner.svelte';
+	import MetadataLookupPanel from './MetadataLookupPanel.svelte';
 	import { ScanBarcode, X } from '@lucide/svelte';
 
 	let {
@@ -87,6 +88,11 @@
 	let dateStartedHasInput = $state(false);
 	let dateFinishedHasInput = $state(false);
 	let cover_url = $state<string | null>(null);
+	// The metadata panel reports these two: whether its panel is open, and whether
+	// an apply is still writing. Both keep Save and Escape from acting underneath
+	// a running apply or in front of a panel the user is still reading.
+	let metadataApplying = $state(false);
+	let metadataPanelOpen = $state(false);
 
 	const hasReadingSessions = $derived((book?.session_count ?? 0) > 0);
 
@@ -97,8 +103,18 @@
 		if (open) {
 			history.pushState(null, '');
 			_popClosed = false;
+			metadataApplying = false;
+			metadataPanelOpen = false;
 
 			const onPop = () => {
+				if (metadataApplying) {
+					// An apply that is still writing must not be cut short, so back behaves
+					// like Escape, the close button, and Cancel: it does nothing here. The
+					// press consumed the drawer's own history entry, so an identical one goes
+					// back to keep the next press from navigating away and discarding the form.
+					history.pushState(null, '');
+					return;
+				}
 				_popClosed = true;
 				open = false;
 			};
@@ -151,6 +167,13 @@
 			}
 			if (pendingProgressBook) {
 				pendingProgressBook = null;
+				return;
+			}
+			// An apply that is still writing must not be cut short: the drawer would
+			// close and its result would be thrown away.
+			if (metadataApplying) return;
+			if (metadataPanelOpen) {
+				metadataPanelOpen = false;
 				return;
 			}
 			open = false;
@@ -260,6 +283,10 @@
 
 	async function save({ skipAutoDateStarted = false } = {}) {
 		if (!book) return;
+		// Every path into a save comes through here, the implicit form submission of
+		// Enter in a text field included, so the busy check lives in the function and
+		// not only in the disabled attributes of the footer buttons.
+		if (saving || metadataApplying) return;
 		if (authors.length === 0) {
 			toasts.add($_('error.authorRequired'), 'error');
 			return;
@@ -445,7 +472,7 @@
 	}
 
 	async function importAutoSearchCandidate(candidate: CoverCandidate) {
-		if (saving) return;
+		if (saving || metadataApplying) return;
 		saving = true;
 		try {
 			cover_url = await api.covers.importFromUrl(candidate.url);
@@ -456,6 +483,14 @@
 		} finally {
 			saving = false;
 		}
+	}
+
+	function applyMetadataPatch(patch: BookMetadataPatch) {
+		if (patch.publisher !== undefined) publisher = patch.publisher;
+		if (patch.published_year !== undefined) published_year = String(patch.published_year);
+		if (patch.page_count !== undefined) page_count = String(patch.page_count);
+		if (patch.language !== undefined) language = patch.language;
+		if (patch.cover_url !== undefined) cover_url = patch.cover_url;
 	}
 
 	async function startNewReadFromConflict() {
@@ -489,6 +524,7 @@
 			<button
 				class="btn btn-ghost btn-sm btn-circle"
 				onclick={() => (open = false)}
+				disabled={saving || metadataApplying}
 				aria-label={$_('common.close')}
 			><X class="w-4 h-4" /></button>
 		</div>
@@ -528,6 +564,19 @@
 					</button>
 				</div>
 			</label>
+
+			<MetadataLookupPanel
+				isbn={isbn}
+				currentPublisher={publisher}
+				currentPublishedYear={published_year}
+				currentPageCount={page_count}
+				currentLanguage={language}
+				currentCoverUrl={cover_url}
+				disabled={saving}
+				bind:applying={metadataApplying}
+				bind:open={metadataPanelOpen}
+				onApply={applyMetadataPatch}
+			/>
 
 			<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
 				<SuggestionInput
@@ -639,7 +688,10 @@
 				<textarea class="textarea textarea-bordered text-sm" name="blurb" rows="4" bind:value={blurb}></textarea>
 			</label>
 
-			<CoverPicker bind:value={cover_url} disabled={saving} />
+			<!-- The cover controls stay out of the way while the panel is still writing
+			     its chosen cover, because the pending patch owns cover_url. The text
+			     fields stay editable on purpose: there the last write simply wins. -->
+			<CoverPicker bind:value={cover_url} disabled={saving || metadataApplying} />
 			<div class="-mt-1">
 				<div class="flex flex-wrap gap-2">
 					<a href={coverSearchUrl} target="_blank" rel="noreferrer" class="btn btn-outline btn-xs">
@@ -648,7 +700,7 @@
 					<button
 						type="button"
 						class="btn btn-outline btn-xs"
-						disabled={!isIsbnFilled || saving}
+						disabled={!isIsbnFilled || saving || metadataApplying}
 						onclick={openAutoSearchModal}
 					>
 						{$_('book.autoSearchCovers')}
@@ -666,10 +718,21 @@
 			/>
 
 			<div class="sticky bottom-0 bg-base-100 py-3 border-t border-base-200 flex gap-2">
-				<button type="button" class="btn btn-ghost btn-sm" onclick={() => (open = false)} disabled={saving}>
+				<button
+					type="button"
+					class="btn btn-ghost btn-sm"
+					onclick={() => (open = false)}
+					disabled={saving || metadataApplying}
+				>
 					{$_('common.cancel')}
 				</button>
-				<button type="submit" class="btn btn-primary btn-sm flex-1" disabled={saving}>
+				<!-- Saving while a cover import is still running would persist the form as
+				     it looked before Apply, so Save waits for the apply to settle. -->
+				<button
+					type="submit"
+					class="btn btn-primary btn-sm flex-1"
+					disabled={saving || metadataApplying}
+				>
 					{saving ? $_('common.saving') : $_('common.save')}
 				</button>
 			</div>
