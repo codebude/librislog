@@ -11,6 +11,7 @@
 	import { currentUser, csrfToken, loadAuthFromStorage, initAuthSync } from '#lib/stores/auth.js';
 	import { _, setupI18n } from '#lib/i18n/index.js';
 	import { setTimezone, setQuoteServiceEnabled } from '#lib/stores/timezone.js';
+	import { captureUserSettingsToken, commitUserSettings, clearUserSettings } from '#lib/stores/userSettings.js';
 	import { loadThemeFromStorage, applyThemeToDocument, setThemeMode, setCustomTheme, saveThemeToStorage, sanitizeThemeMode, THEME_MODE_KEY, CUSTOM_THEME_KEY } from '#lib/stores/theme.js';
 	import { sidebarCollapsed, loadSidebarFromStorage, toggleSidebar, SIDEBAR_COLLAPSED_KEY } from '#lib/stores/sidebar.js';
 	import { isActivePath } from '#lib/utils/nav.js';
@@ -69,6 +70,7 @@
 		initAuthSync(() => {
 			currentUser.set(null);
 			csrfToken.set(null);
+			clearUserSettings();
 			window.location.href = '/login';
 		});
 
@@ -126,11 +128,13 @@
 
 			if (!setup.required && !isPublic) {
 				try {
+					const settingsToken = captureUserSettingsToken();
 					const me = await api.auth.me();
 					currentUser.set(me);
 					const csrf = await api.auth.csrf();
 					csrfToken.set(csrf.csrf_token);
 					const settings = await api.profile.getSettings();
+					commitUserSettings(settingsToken, settings);
 					setTimezone(settings.timezone);
 					const appConfig = await api.app.config();
 					setQuoteServiceEnabled(appConfig.dashboard_quote_enabled);

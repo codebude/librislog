@@ -652,6 +652,20 @@
       "saveSuccess": "Leseziele gespeichert",
       "invalidTarget": "{name} muss eine ganze Zahl von mindestens 1 sein."
     },
+    "dates": {
+      "title": "Datums-Einstellungen",
+      "subtitle": "Lege fest, wie LibrisLog Lesedaten automatisch einträgt und wie Tages-, Monats- und Jahresfelder beim Tippen reagieren.",
+      "saveReadingAutomation": "Automatische Lesedaten speichern",
+      "saveDateInput": "Verhalten der Datumseingabe speichern"
+    },
+    "dateInput": {
+      "title": "Verhalten der Datumseingabe",
+      "subtitle": "Lege fest, wie sich die Felder für Tag, Monat und Jahr beim Tippen verhalten.",
+      "autoAdvance": "Automatisch zum nächsten Datumsfeld wechseln",
+      "autoAdvanceDescription": "Standardmäßig deaktiviert. Gib das vollständige Datum ein, ohne Tag, Monat und Jahr einzeln auszuwählen. Trennzeichen bleiben sichtbar, und der Fokus wechselt nach einem vollständigen Feld automatisch. Deaktiviere dies, um die Felder wie bisher mit Tab, Pfeiltasten oder Tippen einzeln auszuwählen.",
+      "saveSuccess": "Verhalten der Datumseingabe gespeichert",
+      "saveUnsupported": "Der Server hat diese Einstellung nicht bestätigt, die Änderung wurde nicht gespeichert. Bitte versuche es erneut."
+    },
     "readingDates": {
       "title": "Automatische Lesedaten",
       "subtitle": "Lege fest, ob LibrisLog beim Ändern des Lesestatus automatisch Daten eintragen soll.",

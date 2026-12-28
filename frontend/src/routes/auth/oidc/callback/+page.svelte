@@ -6,16 +6,19 @@
 	import { currentUser, csrfToken } from '#lib/stores/auth.js';
 	import { _, setLocale } from '#lib/i18n/index.js';
 	import { setTimezone, detectTimezone } from '#lib/stores/timezone.js';
+	import { captureUserSettingsToken, commitUserSettings } from '#lib/stores/userSettings.js';
 
 	let error = $state('');
 
 	onMount(async () => {
 		try {
+			const settingsToken = captureUserSettingsToken();
 			const me = await api.auth.me();
 			currentUser.set(me);
 			const csrf = await api.auth.csrf();
 			csrfToken.set(csrf.csrf_token);
 			const settings = await api.profile.getSettings();
+			commitUserSettings(settingsToken, settings);
 			setLocale((settings.language as 'en' | 'de') ?? 'en');
 			const detected = detectTimezone();
 			// Same fallback as the login page for an older backend.

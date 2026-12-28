@@ -282,6 +282,7 @@ export interface UserSettings {
 	gamification_enabled: boolean;
 	auto_set_date_started: boolean;
 	auto_set_date_finished: boolean;
+	date_input_auto_advance: boolean;
 	statistics_range: StatisticsRange;
 	statistics_custom_from: string | null;
 	statistics_custom_to: string | null;

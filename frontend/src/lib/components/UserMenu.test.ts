@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/svelte';
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import UserMenu from './UserMenu.svelte';
 
 const mockGoto = vi.fn();
@@ -30,12 +30,27 @@ vi.mock('#lib/api.js', () => ({
 }));
 
 import { currentUser, csrfToken } from '#lib/stores/auth.js';
+import { userSettings, clearUserSettings, captureUserSettingsToken, commitUserSettings } from '#lib/stores/userSettings.js';
+import type { UserSettings } from '#lib/types.js';
+
+const settingsFixture = {
+	user_id: 1,
+	language: 'en',
+	timezone: 'UTC',
+	timezone_configured: true,
+	date_input_auto_advance: true
+} as UserSettings;
+
+function setUserSettingsForTest() {
+	commitUserSettings(captureUserSettingsToken(), settingsFixture);
+}
 
 describe('UserMenu', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		currentUser.set(null);
 		csrfToken.set(null);
+		clearUserSettings();
 	});
 
 	afterEach(() => {
@@ -107,6 +122,8 @@ describe('UserMenu', () => {
 	it('clears stores on logout', async () => {
 		currentUser.set(mockUser);
 		csrfToken.set('test-csrf');
+		setUserSettingsForTest();
+		expect(get(userSettings)).not.toBeNull();
 		render(UserMenu);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'User menu' }));
@@ -119,6 +136,8 @@ describe('UserMenu', () => {
 		let csrfValue: unknown;
 		csrfToken.subscribe((v) => { csrfValue = v; })();
 		expect(csrfValue).toBeNull();
+
+		expect(get(userSettings)).toBeNull();
 	});
 
 	it('handles logout API failure gracefully', async () => {

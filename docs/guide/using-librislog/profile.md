@@ -57,6 +57,16 @@ Switch the UI language between available locales. The change applies immediately
 
 Set your preferred timezone for date/time displays (e.g., for the calendar heatmap and progress log timestamps). Your browser's detected timezone is shown as a reference. Saving a timezone pins that choice, including UTC, so the app will not replace it with the detected zone on the next login. Use **Use detected timezone** to switch back to automatic detection, which follows the browser's zone on each login. Accounts that never saved a timezone follow the detected zone automatically.
 
+## Date Input Behavior
+
+Both date preferences live together in the **Date Settings** card on your profile page, under the **Date Input Behavior** and **Reading Date Automation** option groups. Each group saves on its own.
+
+Date fields use separate day, month, and year segments in the order and punctuation of your browser locale. By default, each segment stays selected until you move to another one with Tab, the arrow keys, or a tap. This preserves predictable keyboard entry.
+
+Enable **Advance to the next segment automatically** in the **Date Input Behavior** group if you prefer to type a complete date without selecting each segment. A completed segment advances to the next one automatically. A single day digit above 3 or month digit above 1 is zero-padded before advancing, so typing `9` produces `09` and moves on. Deletion, cut, and undo never move focus. The calendar picker, whole-date paste and copy, and validation work in both modes.
+
+This preference is stored per user and applies to reading dates, reading-session dates, statistics custom ranges, and expiration date fields. It is disabled for new and existing accounts until you opt in.
+
 ## Theme
 
 Choose a custom DaisyUI theme from the swatch grid. Each tile previews the theme's surfaces and accent colors, and picking one applies it immediately. Press **Save** to keep it on your profile; leaving the page without saving restores the previous theme.
@@ -89,7 +99,7 @@ By default, LibrisLog fills in missing reading dates when you change a book's st
 
 Existing dates entered by you are preserved and are never overwritten automatically.
 
-You can disable these behaviors independently in the **Reading Date Automation** section of your profile. When disabled, the status still changes, but the corresponding date remains empty. This is useful when you know a book's status but do not know when you started or finished it.
+You can disable these behaviors independently in the **Reading Date Automation** group of the **Date Settings** card on your profile. When disabled, the status still changes, but the corresponding date remains empty. This is useful when you know a book's status but do not know when you started or finished it.
 
 Books without the relevant dates are omitted from date-based views and calculations, such as the reading timeline, finished-books-by-month charts, reading duration, and date-based goals. They remain included in status-based totals, such as the number of books marked **Read**.
 

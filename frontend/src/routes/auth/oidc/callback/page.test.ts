@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, waitFor } from '@testing-library/svelte';
+import { get } from 'svelte/store';
 import CallbackPage from './+page.svelte';
 
 const mockMe = vi.fn();
@@ -7,6 +8,8 @@ const mockCsrf = vi.fn();
 const mockGetSettings = vi.fn();
 const mockUpdateSettings = vi.fn();
 const mockSetTimezone = vi.fn();
+
+import { userSettings, clearUserSettings } from '#lib/stores/userSettings.js';
 
 vi.mock('#lib/api.js', () => ({
 	api: {
@@ -50,6 +53,7 @@ describe('OIDC callback timezone handling', () => {
 	});
 
 	it('auto-detects the timezone when the user has not configured one', async () => {
+		clearUserSettings();
 		mockSettings({ timezone: 'UTC', timezone_configured: false });
 		render(CallbackPage);
 
@@ -60,6 +64,8 @@ describe('OIDC callback timezone handling', () => {
 			timezone_configured: false
 		});
 		expect(mockSetTimezone).toHaveBeenCalledWith('Europe/Berlin');
+		// The callback commits the fetched settings through the guarded store path.
+		await waitFor(() => expect(get(userSettings)).toEqual(expect.objectContaining({ language: 'en' })));
 	});
 
 	it('keeps an explicitly configured UTC timezone', async () => {

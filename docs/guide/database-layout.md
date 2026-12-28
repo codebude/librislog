@@ -446,6 +446,7 @@ Per-user settings such as language, timezone, and theme.
 | `gamification_enabled` | `BOOLEAN` | NOT NULL | default True |
 | `auto_set_date_started` | `BOOLEAN` | NOT NULL | default True |
 | `auto_set_date_finished` | `BOOLEAN` | NOT NULL | default True |
+| `date_input_auto_advance` | `BOOLEAN` | NOT NULL | default False; advance completed date segments automatically while typing |
 | `statistics_range` | `VARCHAR(20)` | NOT NULL | default `alltime` |
 | `statistics_custom_from` | `DATE` |  |  |
 | `statistics_custom_to` | `DATE` |  |  |
