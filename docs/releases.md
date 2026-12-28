@@ -16,7 +16,7 @@ LibrisLog v1.14.0 adds a Markdown review per book with spoiler controls and an o
 
 | Version | Date | Type |
 |---|---|---|
-| [Unreleased](#unreleased-optional-automatic-date-input) | Unreleased | In development |
+| [Unreleased](#unreleased-optional-automatic-date-input-and-missing-metadata-lookup) | Unreleased | In development |
 | [v1.14.0](#v1-14-0-reviews-decimal-ratings-oidc-provisioning-fixes) | 2026-12-21 | Feature release |
 | [v1.13.0](#v1-13-0-catppuccin-themes-picker-and-collapsible-sidebar) | 2026-11-05 | Feature release |
 | [v1.12.1](#v1-12-1-dst-chart-timezone-fixes) | 2026-11-03 | Maintenance |
@@ -42,18 +42,20 @@ LibrisLog v1.14.0 adds a Markdown review per book with spoiler controls and an o
 
 ---
 
-## Unreleased: Optional Automatic Date Input
+## Unreleased: Optional Automatic Date Input and Missing Metadata Lookup
 
 <Badge type="warning" text="In development" />
 
-**Summary:** Adds an optional per-user date input mode for typing a complete date with automatic segment advancement, gathered with the reading date automation options into one **Date Settings** profile card. The current segment-by-segment behavior remains the default.
+**Summary:** Adds an optional per-user date input mode for typing a complete date with automatic segment advancement, gathered with the reading date automation options into one **Date Settings** profile card. The current segment-by-segment behavior remains the default. Also adds a **Find missing metadata** action to the book edit drawer, which fills publisher, publication year, page count, language, and cover from an edition the user picks for the book's ISBN.
 
 **Features**
 - 📅 **Optional automatic date input advancement.** Enable **Advance to the next segment automatically** in the **Date Settings** card on the profile page to type reading dates and other shared date fields without selecting day, month, and year separately. Completed segments advance automatically, unambiguous single digits are zero-padded, and localized separators remain visible. Deletion, cut, and undo never move focus. Tab, arrow keys, paste, copy, validation, and the calendar picker continue to work in both modes. Existing accounts keep manual segment navigation until they opt in.
 - 🗂️ **Merged Date Settings profile card.** The **Date Input Behavior** and **Reading Date Automation** options now share one **Date Settings** card with clearly separated option groups. Each group keeps its own save button and messages, and the card has a single shared entry in the profile section navigation. The two saves are serialized: starting one disables both save buttons until the settings response is stored, so an overlapping save cannot cache a stale copy of the other preference.
+- 🔎 **Fill missing metadata for a book you already own.** Open a book, click **Edit**, and use **Find missing metadata** under the **ISBN** field to search the same sources the import search uses for editions of that ISBN. Pick one edition, then tick the fields you want: publisher, publication year, page count, language, and cover. Fields that are still empty are pre-ticked, a field that already has a value only changes when you tick it, and a field the edition does not report is left alone. **Apply selected fields** writes into the form without saving, so you review and press **Save** yourself. A chosen cover is downloaded through the same validated cover import as elsewhere, so the book keeps a local copy. Changing the ISBN drops the results, and nothing is looked up until you ask. **Save**, **Cancel**, **Escape**, and browser back wait while a cover is being imported, and the cover controls stay disabled for that moment, so an apply cannot be cut short. An apply whose edition or ticks changed while its cover was loading is dropped rather than mixing two editions into the form. See [filling in missing metadata](/guide/using-librislog/library#filling-in-missing-metadata).
 
 **Fixes**
 - 🧹 **Settings cache cleared and guarded across sessions.** Signing out, locally or from another tab, now clears the shared user-settings cache, and a failed OIDC account-link callback clears it too. Every settings request, including direct fetches and saves from the login, single sign-on, layout, and profile screens, carries a request token, so a response that arrives after a logout, repeats a commit, or is older than a newer request can no longer repopulate or overwrite the store. Saving the reading date automation preferences now also refreshes the shared cache, so the book editor picks up the change without a reload.
+- 🔒 **Cover import validates redirects hop by hop.** Cover URLs are now checked again at every redirect instead of only at the URL that was submitted, and redirects are followed manually up to three hops. A cover URL on a public host that redirects to a loopback, private, link-local, multicast, or otherwise restricted address, or to a non-HTTP scheme, is refused and nothing is stored, which closes a server side request forgery path in cover imports from the cover picker, the missing covers flow, and the missing metadata lookup. Cover URLs that do not redirect behave exactly as before.
 
 **Breaking changes:** None. One automatic migration adds `usersettings.date_input_auto_advance` with a default of false. Downgrading removes this preference column.
 

@@ -115,6 +115,39 @@ If the barcode scan button is hidden or the scanner shows a black box, your brow
 
 Click the "Edit" button in the detail view to modify any book property. Changes are saved immediately.
 
+### Filling In Missing Metadata
+
+Imported books sometimes arrive without a publisher, a publication year, a page count, a
+language, or a cover. Open the book, click **Edit**, and use **Find missing metadata** under the
+**ISBN** field.
+
+1. The search runs against the ISBN currently in the field, using the same sources as the
+   [import search](#import-search). Nothing is looked up until you press the button, and a search
+   that takes too long can be cancelled.
+2. Pick one of the returned editions. Each one shows its source, year, page count, publisher, and
+   language, so the printings are easy to tell apart.
+3. Tick the fields you want. A field that is still empty on the book is pre-ticked. A field that
+   already holds a value is not, and only changes when you tick it yourself. A field the edition
+   does not report is dimmed and keeps whatever you have.
+4. Press **Apply selected fields**. The values land in the form only, nothing is stored yet. Check
+   them, adjust anything by hand, then press **Save**.
+
+The cover follows the same rule with one extra step. Applying it downloads the candidate image
+through the same validated cover import used elsewhere, so the book keeps a local copy instead of
+a link to an external server, and it is still not saved until you press **Save**.
+
+A cover can take a moment to arrive. While it does, **Save**, **Cancel**, **Escape**, and the
+browser back button all wait, and the cover controls stay disabled, so the book cannot be stored
+in the state it had before you pressed **Apply** and the import cannot be cut short. If you pick
+another edition or change a tick while the cover is still loading, that apply is dropped and the
+panel says the selection changed, so nothing from the edition you moved away from ever lands in
+the form.
+
+Two limits are deliberate. LibrisLog stores the publication year rather than a full publication
+date, so a candidate offers its year and nothing more. The lookup is per book and runs only when
+you ask for it: there is no automatic lookup on save and no bulk metadata editor. Changing the
+ISBN while the panel is open drops the results, since they belong to the previous ISBN.
+
 ## Review
 
 Every book can hold one review: a longer write-up of your own, in Markdown. It is
