@@ -652,6 +652,20 @@
       "saveSuccess": "阅读目标已保存",
       "invalidTarget": "{name} 必须是至少为 1 的整数。"
     },
+    "dates": {
+      "title": "日期设置",
+      "subtitle": "选择 LibrisLog 如何自动填写阅读日期，以及输入时日、月、年字段的行为。",
+      "saveReadingAutomation": "保存自动阅读日期设置",
+      "saveDateInput": "保存日期输入设置"
+    },
+    "dateInput": {
+      "title": "日期输入行为",
+      "subtitle": "选择输入时日、月和年字段的行为。",
+      "autoAdvance": "自动前进到下一个字段",
+      "autoAdvanceDescription": "默认关闭。无需分别选择日、月和年即可输入完整日期。分隔符始终可见，当前字段输入完成后焦点会自动移动。关闭此选项可继续使用 Tab、方向键或轻触逐字段输入。",
+      "saveSuccess": "日期输入行为已保存",
+      "saveUnsupported": "服务器未确认此设置，因此更改未保存。请重试。"
+    },
     "readingDates": {
       "title": "自动设置阅读日期",
       "subtitle": "选择 LibrisLog 是否在更改阅读状态时自动填写日期。",

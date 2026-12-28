@@ -652,6 +652,20 @@
       "saveSuccess": "Reading goals saved",
       "invalidTarget": "{name} must be a whole number of at least 1."
     },
+    "dates": {
+      "title": "Date Settings",
+      "subtitle": "Choose how LibrisLog fills in reading dates automatically and how day, month, and year segments behave while you type.",
+      "saveReadingAutomation": "Save reading date automation settings",
+      "saveDateInput": "Save date input settings"
+    },
+    "dateInput": {
+      "title": "Date Input Behavior",
+      "subtitle": "Choose how day, month, and year segments behave while you type.",
+      "autoAdvance": "Advance to the next segment automatically",
+      "autoAdvanceDescription": "Off by default. Type a complete date without selecting day, month, and year separately. Separators stay visible, and focus moves when a segment is complete. Turn this off to keep manual segment entry with Tab, arrow keys, or taps.",
+      "saveSuccess": "Date input behavior saved",
+      "saveUnsupported": "The server did not confirm this setting, so the change was not saved. Please try again."
+    },
     "readingDates": {
       "title": "Reading Date Automation",
       "subtitle": "Choose whether LibrisLog should fill in dates automatically when a book changes reading status.",

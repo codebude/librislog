@@ -652,6 +652,20 @@
       "saveSuccess": "Metas de lectura guardadas",
       "invalidTarget": "{name} debe ser un número entero de al menos 1."
     },
+    "dates": {
+      "title": "Ajustes de fecha",
+      "subtitle": "Elige cómo completa LibrisLog las fechas de lectura automáticamente y cómo se comportan los campos de día, mes y año al escribir.",
+      "saveReadingAutomation": "Guardar los ajustes de fechas de lectura automáticas",
+      "saveDateInput": "Guardar los ajustes de entrada de fecha"
+    },
+    "dateInput": {
+      "title": "Comportamiento de la entrada de fecha",
+      "subtitle": "Elige cómo se comportan los campos de día, mes y año mientras escribes.",
+      "autoAdvance": "Pasar automáticamente al siguiente campo",
+      "autoAdvanceDescription": "Desactivada de forma predeterminada. Escribe la fecha completa sin seleccionar el día, el mes y el año por separado. Los separadores permanecen visibles y el foco avanza al completar cada campo. Desactívala para seguir introduciendo cada campo manualmente con Tab, las flechas o toques.",
+      "saveSuccess": "Comportamiento de la entrada de fecha guardado",
+      "saveUnsupported": "El servidor no confirmó este ajuste, así que el cambio no se guardó. Inténtalo de nuevo."
+    },
     "readingDates": {
       "title": "Fechas de lectura automáticas",
       "subtitle": "Elige si LibrisLog debe completar las fechas automáticamente al cambiar el estado de lectura.",

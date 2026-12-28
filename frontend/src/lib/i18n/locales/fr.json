@@ -652,6 +652,20 @@
       "saveSuccess": "Objectifs de lecture enregistrés",
       "invalidTarget": "{name} doit être un nombre entier d'au moins 1."
     },
+    "dates": {
+      "title": "Paramètres de date",
+      "subtitle": "Choisissez comment LibrisLog remplit automatiquement les dates de lecture et comment les champs jour, mois et année se comportent pendant la saisie.",
+      "saveReadingAutomation": "Enregistrer les paramètres d'automatisation des dates de lecture",
+      "saveDateInput": "Enregistrer les paramètres de saisie de date"
+    },
+    "dateInput": {
+      "title": "Comportement de la saisie de date",
+      "subtitle": "Choisissez le comportement des champs jour, mois et année pendant la saisie.",
+      "autoAdvance": "Passer automatiquement au champ suivant",
+      "autoAdvanceDescription": "Désactivée par défaut. Saisissez une date complète sans sélectionner séparément le jour, le mois et l'année. Les séparateurs restent visibles et le focus avance lorsqu'un champ est complet. Désactivez cette option pour conserver la saisie manuelle avec Tab, les flèches ou le toucher.",
+      "saveSuccess": "Comportement de la saisie de date enregistré",
+      "saveUnsupported": "Le serveur n'a pas confirmé ce paramètre ; la modification n'a pas été enregistrée. Veuillez réessayer."
+    },
     "readingDates": {
       "title": "Automatisation des dates de lecture",
       "subtitle": "Choisissez si LibrisLog doit renseigner automatiquement les dates lors d'un changement de statut.",
