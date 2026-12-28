@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { api } from '#lib/api.js';
 	import { currentUser, csrfToken } from '#lib/stores/auth.js';
+	import { clearUserSettings } from '#lib/stores/userSettings.js';
 	import { _ } from '#lib/i18n/index.js';
 
 	let error = $state('');
@@ -24,6 +25,7 @@
 		} catch {
 			currentUser.set(null);
 			csrfToken.set(null);
+			clearUserSettings();
 			await goto('/login');
 			return;
 		}

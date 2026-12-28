@@ -1,9 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/svelte';
+import { render, screen, waitFor, fireEvent } from '@testing-library/svelte';
+import { get } from 'svelte/store';
 import LoginPage from './+page.svelte';
 
 const mockOidcConfig = vi.fn();
 const mockAppConfig = vi.fn();
+const mockLogin = vi.fn();
+const mockCsrf = vi.fn();
+const mockGetSettings = vi.fn();
+const mockUpdateSettings = vi.fn();
+
+vi.mock('$app/navigation', () => ({
+	goto: vi.fn(async () => {})
+}));
 
 vi.mock('#lib/api.js', () => ({
 	api: {
@@ -15,16 +24,18 @@ vi.mock('#lib/api.js', () => ({
 			config: (...args: unknown[]) => mockAppConfig(...args)
 		},
 		auth: {
-			login: vi.fn(),
-			csrf: vi.fn(),
+			login: (...args: unknown[]) => mockLogin(...args),
+			csrf: (...args: unknown[]) => mockCsrf(...args),
 			forgotPassword: vi.fn()
 		},
 		profile: {
-			getSettings: vi.fn(),
-			updateSettings: vi.fn()
+			getSettings: (...args: unknown[]) => mockGetSettings(...args),
+			updateSettings: (...args: unknown[]) => mockUpdateSettings(...args)
 		}
 	}
 }));
+
+import { userSettings, clearUserSettings } from '#lib/stores/userSettings.js';
 
 function mockConfig({
 	passwordLoginEnabled = true,
@@ -147,5 +158,33 @@ describe('Login page authentication methods', () => {
 			expect(screen.getByText(/managed by your reverse proxy/i)).toBeInTheDocument();
 		});
 		expect(screen.queryByText(/No sign-in method is currently configured/i)).not.toBeInTheDocument();
+	});
+
+	it('commits the fetched settings into the shared settings store after a successful login', async () => {
+		clearUserSettings();
+		const settings = {
+			user_id: 1,
+			language: 'en',
+			timezone: 'Europe/Berlin',
+			timezone_configured: true,
+			theme: null,
+			custom_theme: null,
+			date_input_auto_advance: false
+		};
+		mockConfig({ oidcEnabled: false });
+		mockLogin.mockResolvedValue({ user: { id: 1, email: 'a@b.c', firstname: 'A', lastname: 'B', role: 'user' } });
+		mockCsrf.mockResolvedValue({ csrf_token: 'tok' });
+		mockGetSettings.mockResolvedValue(settings);
+		mockUpdateSettings.mockResolvedValue(settings);
+
+		render(LoginPage);
+		await waitFor(() => expect(screen.getByLabelText('Password')).toBeInTheDocument());
+
+		await fireEvent.input(screen.getAllByLabelText('Email')[0]!, { target: { value: 'a@b.c' } });
+		await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'secret123' } });
+		await fireEvent.click(screen.getByRole('button', { name: /login/i }));
+
+		await waitFor(() => expect(get(userSettings)).toEqual(expect.objectContaining({ timezone: 'Europe/Berlin' })));
+		expect(get(userSettings)!.date_input_auto_advance).toBe(false);
 	});
 });

@@ -10,7 +10,8 @@ const mockSuggestionsPublishers = vi.fn(async (_q: string) => ['Publisher 1']);
 const mockSuggestionsTags = vi.fn(async (_q: string) => ['Tag 1']);
 const mockGetSettings = vi.fn(async () => ({
 	auto_set_date_started: true,
-	auto_set_date_finished: true
+	auto_set_date_finished: true,
+	date_input_auto_advance: false
 }));
 const mockToastsAdd = vi.fn();
 
