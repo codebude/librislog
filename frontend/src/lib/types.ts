@@ -62,6 +62,21 @@ export interface BookImportCandidateGroup {
 	variants: BookImportCandidate[];
 }
 
+/**
+ * Fields the book drawer copies from a chosen import candidate into its form.
+ *
+ * A key is present only when the user ticked that field, so applying metadata
+ * can never blank a field the candidate happens to lack. `cover_url` holds the
+ * already imported local cover URL, never the external candidate URL.
+ */
+export interface BookMetadataPatch {
+	publisher?: string;
+	published_year?: number;
+	page_count?: number;
+	language?: string;
+	cover_url?: string;
+}
+
 export interface BasketItem {
 	id: string;
 	candidate: BookImportCandidate;

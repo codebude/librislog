@@ -8,6 +8,8 @@ const mockTransitionStatus = vi.fn(async (_id: number, _data: unknown) => ({ boo
 const mockSuggestionsAuthors = vi.fn(async (_q: string) => ['Author 1']);
 const mockSuggestionsPublishers = vi.fn(async (_q: string) => ['Publisher 1']);
 const mockSuggestionsTags = vi.fn(async (_q: string) => ['Tag 1']);
+const mockSearchStream = vi.fn();
+const mockCoverImportFromUrl = vi.fn(async (_url: string) => '/api/covers/applied.jpg');
 const mockGetSettings = vi.fn(async () => ({
 	auto_set_date_started: true,
 	auto_set_date_finished: true,
@@ -25,6 +27,12 @@ vi.mock('#lib/api.js', () => ({
 				publishers: (q: string) => mockSuggestionsPublishers(q),
 				tags: (q: string) => mockSuggestionsTags(q)
 			}
+		},
+		covers: {
+			importFromUrl: (url: string) => mockCoverImportFromUrl(url)
+		},
+		import: {
+			searchStream: (...args: unknown[]) => mockSearchStream(...args)
 		},
 		profile: {
 			getSettings: () => mockGetSettings()
@@ -252,5 +260,246 @@ describe('BookDrawer', () => {
 		await fireEvent.blur(day);
 
 		expect(screen.getByText('Please enter a valid date.')).toBeInTheDocument();
+	});
+
+	describe('metadata lookup', () => {
+		function metadataCandidate() {
+			return {
+				title: 'Test Book',
+				subtitle: null,
+				author: 'Author Name',
+				authors: ['Author Name'],
+				isbn: '9781234567890',
+				cover_url: 'https://covers.test/book.jpg',
+				publisher: 'Found Press',
+				published_year: 1998,
+				page_count: 421,
+				language: 'EN',
+				tags: null,
+				blurb: null,
+				source: 'open_library'
+			};
+		}
+
+		function streamWith(results: unknown[]) {
+			return async function* () {
+				yield { stage: 'complete', results };
+			};
+		}
+
+		// A book with nothing known about its metadata. `page_count` is 0 rather
+		// than null because that is what the API stores and the form shows for "not
+		// known", which is also the state the panel is meant to offer to fill.
+		const sparseBook = {
+			...mockBook,
+			publisher: null,
+			published_year: null,
+			page_count: 0,
+			language: null,
+			cover_url: null
+		};
+
+		it('disables the metadata action when the book has no ISBN', () => {
+			render(BookDrawer, { props: { book: { ...mockBook, isbn: '' }, open: true } });
+			expect(screen.getByRole('button', { name: 'Find missing metadata' })).toBeDisabled();
+		});
+
+		it('enables the metadata action when the book has an ISBN', () => {
+			render(BookDrawer, { props: { book: mockBook, open: true } });
+			expect(screen.getByRole('button', { name: 'Find missing metadata' })).toBeEnabled();
+		});
+
+		function gate<T>(value: T) {
+			let resolve!: (value: T) => void;
+			const promise = new Promise<T>((res) => {
+				resolve = res;
+			});
+			return { promise, resolve };
+		}
+
+		function settle() {
+			return new Promise((resolve) => setTimeout(resolve, 0));
+		}
+
+		it('keeps Save and Cancel idle while an apply is importing a cover', async () => {
+			const loading = gate('/api/covers/applied.jpg');
+			mockSearchStream.mockImplementation(streamWith([metadataCandidate()]));
+			mockCoverImportFromUrl.mockImplementation(() => loading.promise);
+			const onSave = vi.fn();
+			render(BookDrawer, { props: { book: sparseBook, open: true, onSave } });
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Find missing metadata' }));
+			await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+			await fireEvent.click(screen.getByRole('radio'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+			await waitFor(() => expect(mockCoverImportFromUrl).toHaveBeenCalledTimes(1));
+
+			expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+			expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+
+			// Escape must not cut a running apply short, either.
+			await fireEvent.keyDown(window, { key: 'Escape' });
+			expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument();
+
+			// Implicit form submission, which is the path that never touches the
+			// disabled Save button, is refused by the same guard.
+			await fireEvent.submit(document.querySelector('form') as HTMLFormElement);
+			expect(mockBooksUpdate).not.toHaveBeenCalled();
+
+			// The cover controls stay out of the way, since cover_url belongs to the
+			// apply that is still writing.
+			expect(screen.getByRole('button', { name: 'Auto-search covers' })).toBeDisabled();
+			expect(document.querySelector('input[name="cover-url"]')).toBeDisabled();
+			expect(screen.getByRole('button', { name: /Drag & drop an image/ })).toHaveAttribute(
+				'aria-disabled',
+				'true'
+			);
+
+			loading.resolve('/api/covers/applied.jpg');
+			await settle();
+			await settle();
+
+			expect(mockBooksUpdate).not.toHaveBeenCalled();
+			expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+			expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+			expect(screen.getByRole('button', { name: 'Auto-search covers' })).toBeEnabled();
+			expect(screen.getByRole('img', { name: 'Cover preview' })).toBeInTheDocument();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+			await waitFor(() =>
+				expect(mockBooksUpdate).toHaveBeenCalledWith(
+					1,
+					expect.objectContaining({ cover_url: '/api/covers/applied.jpg' })
+				)
+			);
+		});
+
+		it('refuses browser back while an apply is importing a cover', async () => {
+			const loading = gate('/api/covers/applied.jpg');
+			mockSearchStream.mockImplementation(streamWith([metadataCandidate()]));
+			mockCoverImportFromUrl.mockImplementation(() => loading.promise);
+			const push = vi.spyOn(history, 'pushState');
+			const pushesAtOpen = push.mock.calls.length;
+			render(BookDrawer, { props: { book: sparseBook, open: true, onSave: vi.fn() } });
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Find missing metadata' }));
+			await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+			await fireEvent.click(screen.getByRole('radio'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+			await waitFor(() => expect(mockCoverImportFromUrl).toHaveBeenCalledTimes(1));
+
+			// Opening the drawer pushed its single history guard entry.
+			expect(push.mock.calls.length - pushesAtOpen).toBe(1);
+
+			await fireEvent(window, new PopStateEvent('popstate'));
+
+			// Back is refused while the apply writes, and the entry the press consumed
+			// is replaced, so the next press closes the drawer rather than leaving the
+			// page and throwing the form away.
+			expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument();
+			expect(push.mock.calls.length - pushesAtOpen).toBe(2);
+
+			loading.resolve('/api/covers/applied.jpg');
+			await settle();
+			await settle();
+
+			await fireEvent(window, new PopStateEvent('popstate'));
+			await waitFor(() =>
+				expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument()
+			);
+			push.mockRestore();
+		});
+
+		it('collapses the metadata panel before Escape closes the drawer', async () => {
+			mockSearchStream.mockImplementation(streamWith([metadataCandidate()]));
+			render(BookDrawer, { props: { book: sparseBook, open: true } });
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Find missing metadata' }));
+			await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+
+			await fireEvent.keyDown(window, { key: 'Escape' });
+			expect(screen.queryByText('Suggested metadata')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument();
+
+			await fireEvent.keyDown(window, { key: 'Escape' });
+			await waitFor(() => expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument());
+		});
+
+		it('treats a stored page count of 0 as unknown and offers to fill it', async () => {
+			mockSearchStream.mockImplementation(streamWith([metadataCandidate()]));
+			render(BookDrawer, { props: { book: sparseBook, open: true } });
+
+			// 0 is what the API stores and the form shows for "not known", so the
+			// panel has to read it as empty rather than as a value to keep.
+			const pages = () => document.querySelector('input[name="page_count"]') as HTMLInputElement;
+			expect(pages().value).toBe('0');
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Find missing metadata' }));
+			await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+			await fireEvent.click(screen.getByRole('radio'));
+
+			expect(screen.getByRole('checkbox', { name: /Pages/ })).toBeChecked();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+			await waitFor(() => expect(pages().value).toBe('421'));
+		});
+
+		it('fills the form from a chosen edition and only saves on Save', async () => {
+			mockSearchStream.mockImplementation(streamWith([metadataCandidate()]));
+			const onSave = vi.fn();
+			render(BookDrawer, { props: { book: sparseBook, open: true, onSave } });
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Find missing metadata' }));
+			await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+			await fireEvent.click(screen.getByRole('radio'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+
+			await waitFor(() => expect(mockCoverImportFromUrl).toHaveBeenCalledWith('https://covers.test/book.jpg'));
+			expect(mockBooksUpdate).not.toHaveBeenCalled();
+
+			const value = (name: string) =>
+				(document.querySelector(`input[name="${name}"]`) as HTMLInputElement | null)?.value;
+			expect(value('publisher')).toBe('Found Press');
+			expect(value('published_year')).toBe('1998');
+			expect(value('page_count')).toBe('421');
+			expect(value('language')).toBe('EN');
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+			await waitFor(() =>
+				expect(mockBooksUpdate).toHaveBeenCalledWith(
+					1,
+					expect.objectContaining({
+						publisher: 'Found Press',
+						published_year: 1998,
+						page_count: 421,
+						language: 'EN',
+						cover_url: '/api/covers/applied.jpg'
+					})
+				)
+			);
+		});
+
+		it('leaves fields the user unticked untouched', async () => {
+			mockSearchStream.mockImplementation(streamWith([metadataCandidate()]));
+			render(BookDrawer, { props: { book: sparseBook, open: true, onSave: vi.fn() } });
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Find missing metadata' }));
+			await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+			await fireEvent.click(screen.getByRole('radio'));
+
+			for (const name of [/Publisher/, /Year/, /Pages/, /Cover/]) {
+				await fireEvent.click(screen.getByRole('checkbox', { name }));
+			}
+			await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+
+			await waitFor(() => expect(screen.getByText(/Metadata applied/)).toBeInTheDocument());
+			expect(mockCoverImportFromUrl).not.toHaveBeenCalled();
+
+			const value = (name: string) =>
+				(document.querySelector(`input[name="${name}"]`) as HTMLInputElement | null)?.value;
+			expect(value('publisher')).toBe('');
+			expect(value('language')).toBe('EN');
+		});
 	});
 });
