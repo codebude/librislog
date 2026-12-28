@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { loginViaUi } from '../fixtures/auth.fixture';
-import { deleteAllBooks, getBookId, getReview, seedBooks, seedReview } from '../fixtures/seed.api';
+import { deleteAllBooks, getBookId, getReview, seedBooks, seedReview, updateProfileSettings } from '../fixtures/seed.api';
 import { SEED_USER, SEED_BOOKS } from '../fixtures/seed-data';
 import { LibraryPage } from '../fixtures/pages/library.page';
 
@@ -314,5 +314,81 @@ test.describe('Book reviews', () => {
 
 		await expect(dialog.getByText('No review yet.')).toBeVisible({ timeout: 5000 });
 		await expect.poll(async () => await getReview(page, bookId)).toBeNull();
+	});
+});
+
+test.describe('Date input preferences', () => {
+	test.beforeEach(async ({ page }) => {
+		await loginViaUi(page, SEED_USER.email, SEED_USER.password);
+		await deleteAllBooks(page);
+		await seedBooks(page, SEED_BOOKS);
+	});
+
+	test('5.11 date input preference supports manual and automatic typing on mobile-sized screens', async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		const disablePreference = () => updateProfileSettings(page, { date_input_auto_advance: false });
+		await disablePreference();
+
+		const openDuneEditor = async () => {
+			const library = new LibraryPage(page);
+			await library.goto();
+			await library.switchTab('want to read');
+			await library.openBookDetail('Dune');
+			const dialog = page.locator('[role="dialog"]').filter({ hasText: 'Dune' }).first();
+			await dialog.locator('button.btn-primary', { hasText: 'Edit' }).click();
+			await expect(segmentsFor('date_started').first()).toBeVisible();
+		};
+		const segmentsFor = (name: string) => page.locator(`input[type="hidden"][name="${name}"]`).locator('xpath=..').locator('input[data-field]');
+		const dateValues = (day: string) => ({ day, month: '12', year: '2026' });
+		const activeField = () => page.evaluate(() => document.activeElement?.getAttribute('data-field') ?? '');
+
+		const typeManually = async (name: string, day: string) => {
+			const segments = segmentsFor(name);
+			const fields = await segments.evaluateAll((inputs) => inputs.map((input) => input.getAttribute('data-field') ?? ''));
+			const values = dateValues(day) as Record<string, string>;
+			await segments.first().click();
+			for (const [index, field] of fields.entries()) {
+				if (index > 0) await page.keyboard.press('Tab');
+				await page.keyboard.type(values[field]);
+				expect(await activeField()).toBe(field);
+			}
+			await expect(page.locator(`input[type="hidden"][name="${name}"]`)).toHaveValue(`2026-12-${day}`);
+		};
+
+		const typeAutomatically = async (name: string, day: string) => {
+			const segments = segmentsFor(name);
+			const fields = await segments.evaluateAll((inputs) => inputs.map((input) => input.getAttribute('data-field') ?? ''));
+			const values = dateValues(day) as Record<string, string>;
+			const completeDate = fields.map((field) => values[field]).join('');
+			await expect(segments.first()).toHaveAttribute('inputmode', 'numeric');
+			await expect(segments.first().locator('xpath=..').locator('span.select-none')).toHaveCount(2);
+			await segments.first().click();
+			await page.keyboard.type(completeDate);
+			await expect(page.locator(`input[type="hidden"][name="${name}"]`)).toHaveValue(`2026-12-${day}`);
+			expect(await activeField()).toBe(fields[fields.length - 1]);
+		};
+
+		try {
+			await openDuneEditor();
+			await typeManually('date_started', '09');
+			await typeManually('date_finished', '10');
+
+			await page.goto('/profile');
+			const section = page.locator('#group-date-input');
+			const toggle = section.locator('input[name="date-input-auto-advance"]');
+			await expect(toggle).not.toBeChecked();
+			await toggle.check();
+			await section.locator('button.btn-primary').click();
+			await expect(section.locator('.alert')).toContainText(/saved|gespeichert/i);
+
+			await page.reload();
+			await expect(page.locator('input[name="date-input-auto-advance"]')).toBeChecked();
+
+			await openDuneEditor();
+			await typeAutomatically('date_started', '09');
+			await typeAutomatically('date_finished', '10');
+		} finally {
+			await disablePreference();
+		}
 	});
 });
