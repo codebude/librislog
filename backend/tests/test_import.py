@@ -5,6 +5,7 @@ HTTP calls are intercepted with monkeypatch — no real network requests are mad
 All test functions are modular (no classes).
 """
 
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -1387,6 +1388,44 @@ def test_import_book_refuses_candidate_cover_url_with_malformed_port(
     assert resp.status_code == 201
     assert resp.json()["cover_url"] is None
     assert fake.requested == [], "a malformed cover URL must never be requested"
+
+
+# ── import_book cover URL that cannot be encoded ─────────────────────────────
+
+#: Candidate cover URL whose path carries a lone surrogate escape. The escape is
+#: deliberate: it stands for the ``\ud800`` code point that provider or imported
+#: JSON data can legitimately contain. The host is public, so the address checks
+#: let it through, and only the UTF-8 encoding for the storage digest fails.
+_SURROGATE_COVER_URL: str = "https://covers.example.com/\ud800.jpg"
+
+
+def test_import_book_refuses_candidate_cover_url_that_cannot_be_encoded(
+    client: TestClient, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unencodable candidate cover URL refuses the cover, it does not 500."""
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    fake = _FakeRedirectClient({})
+    _install_fake_client(monkeypatch, fake)
+
+    # The body is serialised by hand because httpx would refuse to encode a lone
+    # surrogate client side. ``json.dumps`` escapes it to pure ASCII, and the
+    # server-side parser turns the escape back into the code point, which is how
+    # such a value reaches a string field over HTTP.
+    body = json.dumps(
+        _import_payload("Surrogate Cover", "9780000000009", _SURROGATE_COVER_URL)
+    ).encode("ascii")
+
+    resp = client.post(
+        "/api/import",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["cover_url"] is None
+    assert fake.requested == [], "an unencodable cover URL must never be requested"
+    assert _stored_cover_names(tmp_path) == []
 
 
 # ── import router unit tests for uncovered lines ───────────────────────────────

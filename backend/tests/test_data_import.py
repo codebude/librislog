@@ -1574,6 +1574,52 @@ async def test_execute_import_rejects_cover_redirect_chain_beyond_cap(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("import_mode", ["continue_on_error", "rollback_all"])
+async def test_execute_import_rolls_back_nothing_for_unencodable_cover_url(
+    session: Session,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    import_mode: str,
+) -> None:
+    """A cover URL that cannot be encoded refuses that row's cover only.
+
+    Regression guard for the storage digest raising ``UnicodeEncodeError`` on
+    the URL, which lands in the per-row ``ValueError`` handler and therefore
+    fails the row and aborts a ``rollback_all`` import (the frontend default).
+    """
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    # The escape is deliberate: it is the lone surrogate code point a JSON cover
+    # cell can carry. The host is public, so only the encoding fails.
+    surrogate_url = "https://covers.example.com/\ud800.jpg"
+    good_url = "https://covers.example.org/good.jpg"
+    _write_cover_upload(
+        user,
+        "exec_surrogate",
+        [
+            {"title": "Unencodable", "cover": surrogate_url},
+            {"title": "Fine", "cover": good_url},
+        ],
+    )
+    fake = _FakeRedirectClient({good_url: _image()})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("exec_surrogate", user, session, import_mode)
+
+    assert [e["event"] for e in events if e["event"] == "error"] == []
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 2
+    assert complete["failed"] == 0
+    books = _books_by_title(session, user)
+    assert books["Unencodable"].cover_url is None
+    assert books["Fine"].cover_url is not None
+    assert books["Fine"].cover_url.startswith("/api/covers/")
+    assert fake.requested == [good_url], "the unencodable cover URL must never be requested"
+
+
+@pytest.mark.anyio
 async def test_execute_import_progress_date_naive_tz_fix(session: Session, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
     user = _create_test_user(session)

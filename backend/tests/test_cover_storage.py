@@ -142,6 +142,58 @@ async def test_download_cover_network_error(tmp_path: Path) -> None:
     assert result is None
 
 
+#: A cover URL whose path carries a lone surrogate escape. The escape is
+#: deliberate: it stands for the ``\ud800`` code point that a JSON cover cell or
+#: a provider response can legitimately contain. The host is public so the SSRF
+#: checks pass, but the string cannot be UTF-8 encoded, so neither the digest
+#: nor the derived filename can be built.
+_SURROGATE_URL: str = "https://covers.example.com/\ud800.jpg"
+
+
+@pytest.mark.anyio
+async def test_download_cover_unencodable_url_returns_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A URL that cannot be encoded is a refused cover, it never raises UnicodeEncodeError."""
+    from app.services import cover_storage
+
+    class _RecordingClient:
+        """Records the URLs it is asked for, which must stay empty here."""
+
+        def __init__(self) -> None:
+            self.requested: list[str] = []
+
+        async def get(self, url: str, **_kwargs: Any) -> _FakeCoverResponse:
+            self.requested.append(url)
+            return _FakeCoverResponse(200, _IMAGE_HEADERS, _VALID_BODY)
+
+    # The warning is captured through the module logger instead of caplog,
+    # because the backup restore flow runs alembic, and alembic calls
+    # logging.config.fileConfig, which disables the "app" logger for the rest of
+    # the pytest session and would make a caplog assertion order dependent.
+    logged: list[str] = []
+
+    class _RecordingLogger:
+        def warning(self, message: str, *args: Any) -> None:
+            logged.append(message % args if args else str(message))
+
+        def debug(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def error(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    monkeypatch.setattr(cover_storage, "logger", _RecordingLogger())
+
+    client = _RecordingClient()
+    result = await download_cover(_SURROGATE_URL, tmp_path, client, _USER_ID)  # ty: ignore[invalid-argument-type]
+
+    assert result is None
+    assert client.requested == [], "the unencodable URL must not even be requested"
+    assert list(tmp_path.iterdir()) == []
+    assert any("can not be encoded" in message for message in logged)
+
+
 @pytest.mark.anyio
 async def test_download_cover_atomic_write(tmp_path: Path) -> None:
     """After a successful download, no leftover .tmp file remains."""

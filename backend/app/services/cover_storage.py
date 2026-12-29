@@ -60,11 +60,22 @@ async def download_cover(
 
     Returns:
         The local filename (e.g. ``"abc123def456.jpg"``) on success, or
-        None if the download failed or the image did not pass validation.
+        None if the download failed or the image did not pass validation. A
+        URL that can not be encoded at all is treated as a failed download.
     """
     covers_path = Path(covers_dir)
 
-    digest = hashlib.sha256(url.encode()).hexdigest()[:32]
+    try:
+        # The digest doubles as the local filename, so a URL that can not be
+        # encoded, such as one whose path carries a lone surrogate, has neither
+        # a deduplication key nor a filename. Refuse it with the same warning
+        # plus None policy as any other unfetchable cover, rather than letting
+        # UnicodeEncodeError escape into the caller's request or import loop.
+        digest = hashlib.sha256(url.encode()).hexdigest()[:32]
+    except UnicodeEncodeError as exc:
+        logger.warning("Cover URL can not be encoded (%s), skipping cover: %s", exc, repr(url))
+        return None
+
     prefix = f"{user_id}__"
 
     # Deduplication: if any file with this digest already exists, skip download.
