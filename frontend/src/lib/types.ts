@@ -68,12 +68,17 @@ export interface BookImportCandidateGroup {
  * A key is present only when the user ticked that field, so applying metadata
  * can never blank a field the candidate happens to lack. `cover_url` holds the
  * already imported local cover URL, never the external candidate URL.
+ * `authors` replaces the whole author list of the book.
  */
 export interface BookMetadataPatch {
+	title?: string;
+	subtitle?: string;
+	authors?: string[];
 	publisher?: string;
 	published_year?: number;
 	page_count?: number;
 	language?: string;
+	blurb?: string;
 	cover_url?: string;
 }
 

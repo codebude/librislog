@@ -84,6 +84,22 @@ export class BookDrawerPage {
 		return this.page.locator('#book-metadata-panel input[name="metadata-candidate"]');
 	}
 
+	/**
+	 * The control stating how many editions with nothing new sit collapsed
+	 * under the main list. A collapsed edition has no radio in the DOM, so
+	 * `editionRadios()` counts only the main list until this is expanded.
+	 */
+	exhaustedControl(): Locator {
+		return this.panel().getByRole('button', { name: /with nothing new/ });
+	}
+
+	/** Open the collapsed section so its edition radios render. */
+	async expandExhausted() {
+		const control = this.exhaustedControl();
+		await this.reveal(control);
+		await control.click();
+	}
+
 	async selectEdition(index: number) {
 		const radio = this.editionRadios().nth(index);
 		await this.reveal(radio);

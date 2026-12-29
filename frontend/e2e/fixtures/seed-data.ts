@@ -22,6 +22,13 @@ export interface SeedBook {
 	date_started?: string;
 	date_finished?: string;
 	acquisition_status?: 'owned' | 'borrowed' | 'digital_access' | 'to_acquire' | 'not_owned_anymore';
+	/** Fields the metadata lookup can fill; seeded to test the diffing rules. */
+	subtitle?: string;
+	blurb?: string;
+	publisher?: string;
+	published_year?: number;
+	language?: string;
+	cover_url?: string;
 }
 
 export const SEED_BOOKS: SeedBook[] = [

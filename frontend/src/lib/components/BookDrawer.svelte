@@ -486,10 +486,14 @@
 	}
 
 	function applyMetadataPatch(patch: BookMetadataPatch) {
+		if (patch.title !== undefined) title = patch.title;
+		if (patch.subtitle !== undefined) subtitle = patch.subtitle;
+		if (patch.authors !== undefined) authors = [...patch.authors];
 		if (patch.publisher !== undefined) publisher = patch.publisher;
 		if (patch.published_year !== undefined) published_year = String(patch.published_year);
 		if (patch.page_count !== undefined) page_count = String(patch.page_count);
 		if (patch.language !== undefined) language = patch.language;
+		if (patch.blurb !== undefined) blurb = patch.blurb;
 		if (patch.cover_url !== undefined) cover_url = patch.cover_url;
 	}
 
@@ -567,6 +571,10 @@
 
 			<MetadataLookupPanel
 				isbn={isbn}
+				currentTitle={title}
+				currentSubtitle={subtitle}
+				currentAuthors={authors}
+				currentBlurb={blurb}
 				currentPublisher={publisher}
 				currentPublishedYear={published_year}
 				currentPageCount={page_count}

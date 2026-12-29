@@ -309,6 +309,55 @@ describe('BookDrawer', () => {
 			expect(screen.getByRole('button', { name: 'Find missing metadata' })).toBeEnabled();
 		});
 
+		it('applies duplicate candidate authors as one chip and saves each author once', async () => {
+			// The Open Library and Google Books mappers can hand back the same
+			// author twice. Chip lists are keyed by name, so a duplicate would
+			// break the drawer render; the applied list must already be deduped.
+			mockSearchStream.mockImplementation(
+				streamWith([
+					metadataCandidate(),
+					{ ...metadataCandidate(), authors: ['Frank Herbert', 'Frank Herbert'] }
+				])
+			);
+			mockBooksUpdate.mockResolvedValue({ id: 1, title: 'Updated' });
+			const onSave = vi.fn();
+			render(BookDrawer, { props: { book: sparseBook, open: true, onSave } });
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Find missing metadata' }));
+			await waitFor(() => expect(screen.getAllByRole('radio').length).toBeGreaterThan(0));
+			// Choose the duplicate-author edition (the second listing).
+			await fireEvent.click(screen.getAllByRole('radio')[1]);
+			// The book already holds an author, so the authors row starts
+			// offered unticked: tick it to make the apply carry the list.
+			await fireEvent.click(screen.getByRole('checkbox', { name: /Author/ }));
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+
+			// The drawer survived the apply and shows exactly one author chip.
+			expect(await screen.findByText('Frank Herbert')).toBeInTheDocument();
+			await waitFor(() => {
+				const authorInput = document.querySelector('input[name="author"]') as HTMLInputElement;
+				expect(document.querySelectorAll('input[name="author"]')).toHaveLength(1);
+				expect(authorInput).toBeTruthy();
+			});
+			// Chips are the spans wrapping the author text before the free-text
+			// input in the same box: locate them structurally, via the input.
+			const authorInput = document.querySelector('input[name="author"]') as HTMLInputElement;
+			expect(authorInput).toBeTruthy();
+			const chipTexts = Array.from(authorInput.parentElement?.querySelectorAll('span') ?? []).filter(
+				(el) => el.textContent?.trim() === 'Frank Herbert'
+			);
+			expect(chipTexts).toHaveLength(1);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+			await waitFor(() => {
+				expect(mockBooksUpdate).toHaveBeenCalledWith(
+					1,
+					expect.objectContaining({ authors: ['Frank Herbert'] })
+				);
+			});
+		});
+
 		function gate<T>(value: T) {
 			let resolve!: (value: T) => void;
 			const promise = new Promise<T>((res) => {
