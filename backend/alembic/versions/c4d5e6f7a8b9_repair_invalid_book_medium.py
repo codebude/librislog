@@ -11,10 +11,16 @@ name, so this nulls only values outside the ``Medium`` enum names, values the
 application could never have displayed. The downgrade is a no-op: a data
 cleanup cannot be reversed.
 
+The cleanup itself lives in ``app.services.data_repairs`` because a restore into
+a database that is stamped rather than migrated never runs this revision, and
+that is exactly the backup that needs healing. Both paths call one function.
+
 """
 from typing import Sequence, Union
 
 from alembic import op
+
+from app.services.data_repairs import repair_invalid_medium_values
 
 
 # revision identifiers, used by Alembic.
@@ -24,25 +30,9 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
-# The Medium enum member names, exactly as the ORM and the bulk update path
-# store them (see app/models.py).
-VALID_MEDIUM_NAMES = (
-    "print",
-    "ebook",
-    "audiobook",
-    "comic_graphic_novel",
-    "magazine_newspaper",
-)
-
-
 def upgrade() -> None:
     """Null medium values that are not valid enum names."""
-    quoted = ", ".join(f"'{name}'" for name in VALID_MEDIUM_NAMES)
-    op.execute(
-        "UPDATE book SET medium = NULL "
-        "WHERE medium IS NOT NULL AND medium NOT IN "
-        f"({quoted})"
-    )
+    repair_invalid_medium_values(op.get_bind())
 
 
 def downgrade() -> None:
