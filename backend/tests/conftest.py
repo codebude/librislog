@@ -2,21 +2,118 @@
 
 import os
 from collections.abc import Generator
+from functools import wraps
 from typing import Any
 
+import pydantic_settings
 import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, SQLModel, create_engine
 from sqlmodel.pool import StaticPool
 
+# ── Hermetic configuration ────────────────────────────────────────────────────
+# A test run must see exactly the configuration the application would use with
+# nothing of the developer's in the way: the defaults declared in app/config.py
+# plus the few variables set here. Two channels can break that, and both are
+# closed below: the dotenv file (see _settings_ignore_dotenv_files) and the
+# surrounding shell (see _hermetic_environment).
+#
+# The encryption key is required and no assertion depends on which value it holds,
+# so it keeps a setdefault and a CI job may keep providing it.
 os.environ.setdefault("API_KEY_ENCRYPTION_KEY", "test-api-key-encryption-secret")
-# OIDC frontend redirects stay relative in tests (single-origin assumption);
-# local dev sets PUBLIC_APP_URL in .env for split-origin setups.
-os.environ.setdefault("PUBLIC_APP_URL", "")
-# OIDC callback URIs follow the request in tests; local dev may pin a base URL.
-os.environ.setdefault("OIDC_CALLBACK_BASE_URL", "")
 # Telemetry must never fire during the test suite (no network, no dev-DB writes).
+# Forced rather than defaulted: the declared default is false, which is the wrong
+# way round for tests.
 os.environ["TELEMETRY_DISABLED"] = "true"
+
+#: Environment variables that must fall back to the declared default in a test run.
+_HERMETIC_ENV_KEYS: tuple[str, ...] = ("LOG_LEVEL", "PUBLIC_APP_URL")
+#: Same, matched by prefix: sign-in and account-linking policy, and cookie scope.
+_HERMETIC_ENV_PREFIXES: tuple[str, ...] = ("OIDC_", "AUTH_COOKIE_")
+
+
+def _hermetic_environment() -> None:
+    """Delete every environment variable that could override a declared default.
+
+    ``os.environ.setdefault`` was not enough: an exported variable outranks it, so a
+    developer shell or a CI job that happened to export ``OIDC_AUTO_LINK_BY_EMAIL``,
+    ``OIDC_REQUIRE_VERIFIED_EMAIL``, ``OIDC_DEFAULT_ROLE``, ``AUTH_COOKIE_NAME`` or
+    ``LOG_LEVEL`` flipped ``app.config.settings`` through the same failure class that
+    ``backend/.env`` had been causing, with tests such as
+    ``tests/test_oidc_provisioning.py::test_settings_defaults_are_safe`` failing on
+    that one machine and passing everywhere else. Deleting is enough, because
+    ``Settings`` then uses the default it declares, which is what the tests assert
+    against: a test that needs a different value builds its own ``Settings`` or
+    monkeypatches the singleton.
+
+    No allowlist for legitimate CI injection is needed today: nothing in the
+    repository supplies these keys through the environment (checked: no ``setenv``
+    call anywhere in ``backend/tests``, and the only writes to these variables are
+    the ones in this module), and every OIDC variant the suite exercises arrives as
+    an explicit ``Settings`` argument. If a CI job ever has to inject one, the fix
+    is a test-only prefix such as ``LIBRISLOG_TEST_OIDC_...`` mapped onto the field,
+    not relaxing this.
+
+    ``API_KEY_ENCRYPTION_KEY`` and ``TELEMETRY_DISABLED`` are deliberately outside
+    this list: the first has no declared default to fall back to, the second must be
+    forced on rather than defaulted off.
+    """
+    for name in [
+        key
+        for key in os.environ
+        if key in _HERMETIC_ENV_KEYS or key.startswith(_HERMETIC_ENV_PREFIXES)
+    ]:
+        del os.environ[name]
+
+
+_hermetic_environment()
+
+
+def _without_dotenv(init: Any) -> Any:
+    """Wrap a ``BaseSettings.__init__`` so that it defaults to reading no dotenv file.
+
+    Returned as ``Any``: re-declaring pydantic-settings' twenty-odd private
+    parameters to satisfy a type checker would only drift from upstream, and what
+    happens here is a runtime patch, not a redefinition.
+    """
+
+    @wraps(init)
+    def _init(self: Any, *args: Any, **kwargs: Any) -> None:
+        if not args and "_env_file" not in kwargs:
+            kwargs["_env_file"] = None
+        init(self, *args, **kwargs)
+
+    return _init
+
+
+def _settings_ignore_dotenv_files() -> None:
+    """Make every Settings built in this process read no dotenv file.
+
+    ``app.config.Settings`` declares ``SettingsConfigDict(env_file=".env")``, and
+    pydantic-settings resolves that path against the working directory. A pytest
+    run started in ``backend/`` therefore folded the developer's gitignored
+    ``backend/.env`` (live OIDC provider config, ``PUBLIC_APP_URL``, ``LOG_LEVEL``)
+    into the ``app.config.settings`` singleton, overriding the defaults this
+    module establishes. That is what the eight long-standing failures in
+    ``tests/test_oidc.py`` and ``tests/test_oidc_provisioning.py`` came from, and
+    ``tests/test_config.py::test_settings_never_reads_a_dotenv_file`` keeps the
+    property pinned.
+
+    ``_env_file=None`` is pydantic-settings' documented opt-out, applied to
+    ``BaseSettings.__init__`` so it also covers the singleton that ``app.config``
+    builds at import time. This runs at conftest import, which is the earliest
+    point that can reach it: pytest loads this file before any test module, and
+    the import below is the first thing in the session that pulls in
+    ``app.config``. Application code is untouched, a real run still reads a
+    ``.env``; only this test process ignores it. Callers that name a file
+    themselves keep their choice, see the dotenv-parsing assertions in
+    ``tests/test_oidc_provisioning.py``.
+    """
+    base = pydantic_settings.BaseSettings
+    base.__init__ = _without_dotenv(base.__init__)
+
+
+_settings_ignore_dotenv_files()
 
 from app.auth import encrypt_api_key, generate_api_key, get_api_key_prefix, get_password_hash, hash_api_key
 from app.models import ApiKey, User, UserRole, UserSettings
