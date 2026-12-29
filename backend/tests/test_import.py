@@ -877,8 +877,9 @@ _IMAGE_HEADERS = {"content-type": "image/jpeg", "content-length": "50000"}
 
 
 @pytest.mark.anyio
-async def test_best_cover_prefers_large_over_thumbnail() -> None:
+async def test_best_cover_prefers_large_over_thumbnail(monkeypatch: MonkeyPatch) -> None:
     """When the volume record has a 'large' URL and it validates, use it."""
+    _resolve_every_host_publicly(monkeypatch)
     volume_resp = _FakeResponse(200, body={
         "volumeInfo": {
             "imageLinks": {
@@ -898,8 +899,9 @@ async def test_best_cover_prefers_large_over_thumbnail() -> None:
 
 
 @pytest.mark.anyio
-async def test_best_cover_falls_back_when_large_too_small() -> None:
+async def test_best_cover_falls_back_when_large_too_small(monkeypatch: MonkeyPatch) -> None:
     """If the large URL returns a tiny file (placeholder), fall back to medium."""
+    _resolve_every_host_publicly(monkeypatch)
     volume_resp = _FakeResponse(200, body={
         "volumeInfo": {
             "imageLinks": {
@@ -920,8 +922,9 @@ async def test_best_cover_falls_back_when_large_too_small() -> None:
 
 
 @pytest.mark.anyio
-async def test_best_cover_falls_back_when_large_not_image() -> None:
+async def test_best_cover_falls_back_when_large_not_image(monkeypatch: MonkeyPatch) -> None:
     """If the large URL returns non-image content-type (book page), skip it."""
+    _resolve_every_host_publicly(monkeypatch)
     volume_resp = _FakeResponse(200, body={
         "volumeInfo": {
             "imageLinks": {
@@ -942,8 +945,9 @@ async def test_best_cover_falls_back_when_large_not_image() -> None:
 
 
 @pytest.mark.anyio
-async def test_best_cover_uses_fallback_when_volume_fetch_fails() -> None:
+async def test_best_cover_uses_fallback_when_volume_fetch_fails(monkeypatch: MonkeyPatch) -> None:
     """If the volume GET fails, fall back to the search-result thumbnail."""
+    _resolve_every_host_publicly(monkeypatch)
     fake_client = _FakeClient(
         get_map={},  # volume fetch → 404
         head_map={
@@ -955,8 +959,9 @@ async def test_best_cover_uses_fallback_when_volume_fetch_fails() -> None:
 
 
 @pytest.mark.anyio
-async def test_best_cover_upgrades_http_to_https() -> None:
+async def test_best_cover_upgrades_http_to_https(monkeypatch: MonkeyPatch) -> None:
     """http:// URLs are upgraded to https:// before being returned."""
+    _resolve_every_host_publicly(monkeypatch)
     http_thumb = "http://books.google.com/thumbnail.jpg"
     volume_resp = _FakeResponse(200, body={"volumeInfo": {"imageLinks": {}}})
     fake_client = _FakeClient(

@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Literal, Optional
+from urllib.parse import urlparse
 
 import httpx
 import pycountry
@@ -28,7 +29,15 @@ from defusedxml.common import DefusedXmlException
 
 from app.config import settings
 from app.schemas import BookImportCandidate
-from app.services.cover_import import is_safe_cover_import_url
+# ``_get_with_safe_redirects`` is private to the cover import module but is the
+# repo's one implementation of hop-by-hop validated redirects; the Google Books
+# cover probe reuses it instead of re-implementing the redirect walk.
+from app.services.cover_import import (
+    TooManyRedirectsError,
+    UnsafeRedirectError,
+    _get_with_safe_redirects,
+    is_safe_cover_import_url,
+)
 from app.services.isbn_utils import normalize_isbn
 
 logger = logging.getLogger(__name__)
@@ -711,6 +720,36 @@ async def _search_google_books(
     return candidates
 
 
+def _upgrade_cover_url_scheme(url: object) -> str | None:
+    """Return *url* with an ``http`` scheme upgraded to ``https``, case-insensitively.
+
+    Returns None when *url* is not a string or does not use http or https, so
+    a malformed or hostile payload value is dropped rather than requested. A
+    plain substring ``replace("http://", "https://")`` is bypassable by an
+    uppercase ``HTTP://`` value, which httpx would still treat as http, so the
+    scheme is compared via ``urlparse`` instead. The returned URL always
+    carries a lowercase ``https`` prefix: httpx normalises scheme case, but
+    this repo's own scheme gate :func:`is_external_cover_url` does not, so an
+    uppercase ``HTTPS://`` value must be normalised here rather than reach the
+    request checks.
+    """
+    if not isinstance(url, str):
+        return None
+
+    try:
+        scheme = urlparse(url).scheme.lower()
+    except ValueError:
+        return None
+
+    if scheme not in {"http", "https"}:
+        return None
+
+    _prefix, sep, rest = url.partition("://")
+    if not sep:  # pragma: no cover - urlparse only yields an http(s) scheme after a "://"
+        return None
+    return "https://" + rest
+
+
 async def _best_google_books_cover(
     item_id: str | None,
     fallback_url: str | None,
@@ -723,6 +762,13 @@ async def _best_google_books_cover(
       - a content-type of image/* and no content-length (CDN omits it), or
       - a content-length exceeding _MIN_COVER_BYTES (filters placeholder pages).
     Falls back to the search-result thumbnail when nothing better is available.
+
+    Every URL taken from the Google Books payload is checked with
+    :func:`~app.services.cover_import.is_safe_cover_import_url` before it is
+    requested, and redirects are followed by
+    :func:`~app.services.cover_import._get_with_safe_redirects` one validated
+    hop at a time, never by httpx. A refused candidate never raises: it is
+    skipped, and the function keeps its "no cover found" fallback behaviour.
     """
     # ── 1. Fetch full volume to get all imageLink sizes ────────────────────────
     image_links: dict = {}
@@ -735,42 +781,89 @@ async def _best_google_books_cover(
         except httpx.HTTPError as exc:
             logger.debug("Could not fetch volume %s for cover resolution: %s", item_id, exc)
 
-    # ── 2. Build candidate list in preference order ───────────────────────────
+    # ── 2. Build candidate list in preference order, enforcing the scheme ──────
     candidates: list[str] = []
     for size in _COVER_SIZE_PREFERENCE:
         url = image_links.get(size)
-        if url:
-            candidates.append(url.replace("http://", "https://"))
+        if not url:
+            continue
+        upgraded = _upgrade_cover_url_scheme(url)
+        if upgraded is None:
+            logger.warning(
+                "Volume %s: imageLink %s=%r has a disallowed URL scheme, skipping",
+                item_id, size, url,
+            )
+            continue
+        candidates.append(upgraded)
 
     # Ensure the search-result thumbnail is always available as last resort
-    if fallback_url:
-        clean_fallback = fallback_url.replace("http://", "https://")
-        if clean_fallback not in candidates:
-            candidates.append(clean_fallback)
+    clean_fallback = _upgrade_cover_url_scheme(fallback_url) if fallback_url else None
+    if fallback_url and clean_fallback is None:
+        logger.warning(
+            "Volume %s: thumbnail %r has a disallowed URL scheme, dropping it",
+            item_id, fallback_url,
+        )
+    if clean_fallback and clean_fallback not in candidates:
+        candidates.append(clean_fallback)
 
-    # ── 3. Probe each candidate with a HEAD request ───────────────────────────
+    # ── 3. Probe each candidate with a HEAD request over validated redirects ───
     for url in candidates:
+        if not is_safe_cover_import_url(url):
+            logger.warning(
+                "Volume %s: cover URL %s points to a restricted or unresolvable "
+                "target, skipping",
+                item_id, url,
+            )
+            continue
         try:
-            head = await client.head(url, follow_redirects=True)
-            if head.status_code != 200:
-                logger.debug("Cover %s → HTTP %d, skipping", url, head.status_code)
-                continue
-            content_type = head.headers.get("content-type", "")
-            if not content_type.startswith("image/"):
-                logger.debug("Cover %s → non-image content-type %r, skipping", url, content_type)
-                continue
-            content_length = int(head.headers.get("content-length", 0))
-            if 0 < content_length < _MIN_COVER_BYTES:
-                logger.debug("Cover %s → too small (%d bytes), skipping", url, content_length)
-                continue
-            logger.debug("Best cover for volume %s: %s (%d bytes)", item_id, url, content_length)
-            return url
+            head = await _get_with_safe_redirects(
+                lambda target: client.head(target, follow_redirects=False),
+                url,
+            )
+        except (UnsafeRedirectError, TooManyRedirectsError) as exc:
+            logger.warning("Volume %s: cover probe for %s refused: %s", item_id, url, exc)
+            continue
         except httpx.HTTPError as exc:
             logger.debug("HEAD %s failed: %s", url, exc)
             continue
 
-    # Nothing validated — return raw fallback (may be None)
-    return fallback_url.replace("http://", "https://") if fallback_url else None
+        if head.status_code != 200:
+            logger.debug("Cover %s → HTTP %d, skipping", url, head.status_code)
+            continue
+        content_type = head.headers.get("content-type", "")
+        if not content_type.startswith("image/"):
+            logger.debug("Cover %s → non-image content-type %r, skipping", url, content_type)
+            continue
+        raw_content_length = head.headers.get("content-length")
+        try:
+            # A missing header keeps its existing "unknown size" meaning: the
+            # size gate below passes, as some CDNs omit it. A present but
+            # unparsable value skips this candidate instead of raising, so one
+            # garbage header cannot take down the whole search.
+            content_length = int(raw_content_length or 0)
+        except (TypeError, ValueError):
+            logger.debug(
+                "Cover %s → unparsable content-length %r, skipping", url, raw_content_length
+            )
+            continue
+        if 0 < content_length < _MIN_COVER_BYTES:
+            logger.debug("Cover %s → too small (%d bytes), skipping", url, content_length)
+            continue
+        logger.debug("Best cover for volume %s: %s (%d bytes)", item_id, url, content_length)
+        return url
+
+    # Nothing validated — return the fallback, but only when it is a safe URL
+    # in its own right (may be None).
+    if clean_fallback is None:
+        return None
+    if not is_safe_cover_import_url(clean_fallback):
+        logger.warning(
+            "Volume %s: fallback cover URL %s points to a restricted or "
+            "unresolvable target, returning no cover",
+            item_id, clean_fallback,
+        )
+        return None
+    return clean_fallback
 
 
 def map_google_books(item: dict) -> BookImportCandidate:
@@ -787,11 +880,11 @@ def map_google_books(item: dict) -> BookImportCandidate:
     isbns_10 = [i["identifier"] for i in identifiers if i.get("type") == "ISBN_10"]
     isbn = (isbns_13 or isbns_10 or [None])[0]
 
-    # Cover image: use thumbnail, upgrade to https
+    # Cover image: use thumbnail, upgraded to https through the same strict
+    # scheme helper the cover probe uses, so a non-string or non-http payload
+    # value yields no cover instead of raising.
     image_links: dict = vi.get("imageLinks") or {}
-    cover_url = image_links.get("thumbnail")
-    if cover_url:
-        cover_url = cover_url.replace("http://", "https://")
+    cover_url = _upgrade_cover_url_scheme(image_links.get("thumbnail"))
 
     # Published year: publishedDate can be "YYYY", "YYYY-MM", or "YYYY-MM-DD"
     published_date: Optional[str] = vi.get("publishedDate")
