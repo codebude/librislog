@@ -11,7 +11,7 @@ import pytest
 from app.schemas import BookImportCandidate
 from app.services import book_import as bi
 from app.services import cover_import
-from app.services.cover_import import _MAX_REDIRECT_HOPS
+from app.services.cover_import import MAX_REDIRECT_HOPS
 
 
 @pytest.fixture(autouse=True)
@@ -667,7 +667,7 @@ class _ProbeClient:
 
     Every HEAD URL is recorded. The client raises when ``head`` is called with
     ``follow_redirects=True`` and when any unexpected URL is requested:
-    redirect handling must stay with ``_get_with_safe_redirects``, which
+    redirect handling must stay with ``get_with_safe_redirects``, which
     validates each hop before requesting it, and never with httpx.
     """
 
@@ -762,7 +762,7 @@ async def test_best_cover_redirect_chain_beyond_hop_budget_is_refused() -> None:
     for that candidate, and the remaining candidates behave normally."""
     urls = [
         f"https://covers.example.com/cover-{index}.jpg"
-        for index in range(_MAX_REDIRECT_HOPS + 2)
+        for index in range(MAX_REDIRECT_HOPS + 2)
     ]
     client = _ProbeClient(
         head_routes={url: _redirect(urls[i + 1]) for i, url in enumerate(urls[:-1])}
@@ -772,7 +772,7 @@ async def test_best_cover_redirect_chain_beyond_hop_budget_is_refused() -> None:
 
     result = await bi._best_google_books_cover(_VOLUME_ID, _FALLBACK_URL, client)  # ty: ignore[invalid-argument-type]
 
-    assert client.head_requested == urls[: _MAX_REDIRECT_HOPS + 1] + [_FALLBACK_URL]
+    assert client.head_requested == urls[: MAX_REDIRECT_HOPS + 1] + [_FALLBACK_URL]
     assert urls[-1] not in client.head_requested
     assert result == _FALLBACK_URL
 

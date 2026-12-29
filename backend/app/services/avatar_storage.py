@@ -21,7 +21,17 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.models import UserImage
-from app.services.cover_import import is_safe_cover_import_url
+
+# The redirect walk and its hop budget are shared with the cover paths on purpose:
+# those two names are how one policy, "every external image download revalidates
+# each hop and stops at the same hop budget", is stated exactly once.
+from app.services.cover_import import (
+    carries_readable_body,
+    get_with_safe_redirects,
+    MAX_REDIRECT_HOPS,
+    is_safe_cover_import_url,
+)
+from app.services.cover_storage import RedirectSafetyError
 
 logger = logging.getLogger(__name__)
 
@@ -234,6 +244,106 @@ def is_safe_oidc_picture_url(
     return is_safe_cover_import_url(url)
 
 
+class UnsafeAvatarUrlError(RedirectSafetyError, ValueError):
+    """Raised when an OIDC picture URL, or a redirect hop of one, is unsafe."""
+
+
+class AvatarTooLargeError(Exception):
+    """Raised when one avatar download passes its byte budget."""
+
+
+def _require_safe_oidc_picture_url(
+    url: str,
+    trusted_private_host: str | None,
+) -> None:
+    """Raise :class:`UnsafeAvatarUrlError` unless *url* may be requested.
+
+    This is :func:`is_safe_oidc_picture_url` in guard form, so the redirect walk of
+    :func:`cache_oidc_avatar` applies the HTTPS-only, no-credentials and address
+    rules to every hop rather than only to the URL the provider asserted. The
+    ``trusted_private_host`` allowance means the same thing on every hop: the
+    provider's own host is trusted, any other private host is not.
+    """
+    if not is_safe_oidc_picture_url(url, trusted_private_host):
+        raise UnsafeAvatarUrlError(f"OIDC picture URL is not safe to request: {url}")
+
+
+@dataclass
+class _PictureResponse:
+    """What one hop of the redirect walk leaves behind: its status, headers and body.
+
+    The body is empty for a hop
+    :func:`~app.services.cover_import.carries_readable_body` refuses, since such a
+    hop is never read.
+    """
+
+    status_code: int
+    #: Kept so the shared redirect walk can find the ``Location`` header of a hop;
+    #: the avatar itself is taken from ``body`` alone.
+    headers: httpx.Headers
+    body: bytes
+
+
+class _BudgetedPictureFetch:
+    """Requests one URL per hop for a whole avatar download, under one byte budget.
+
+    :func:`~app.services.cover_import.get_with_safe_redirects` owns the hop budget
+    and asks for exactly one request per hop, so the byte budget lives here:
+    ``_consumed`` is never reset between hops, which makes the cap the ceiling of
+    one avatar download rather than the ceiling of each of its hops. The declared
+    length of a response is checked against what is left of that budget, so a host
+    that announces more than fits is refused before its bytes are read. So is its
+    status: the body of a hop that answers with neither a success nor a redirect that
+    names a target is never read, which keeps a provider's error page out of the
+    download entirely. The body of a hop that does name a target is read, and counts
+    against this one budget, because the download follows it.
+    """
+
+    def __init__(self, client: httpx.AsyncClient, limit: int) -> None:
+        self._client = client
+        self._limit = limit
+        self._consumed = 0
+
+    async def fetch(self, url: str) -> _PictureResponse:
+        """Stream *url* and return its status, headers and body.
+
+        A hop that answers with neither a success nor a redirect that names a target
+        comes back with an empty body, unread. A provider's error page is not an
+        avatar, and checking that only after the walk would stream it up to the byte
+        budget in the course of refusing it.
+        """
+        async with self._client.stream("GET", url) as response:
+            if not carries_readable_body(response.status_code, response.headers):
+                return _PictureResponse(
+                    status_code=response.status_code,
+                    headers=response.headers,
+                    body=b"",
+                )
+
+            declared = response.headers.get("content-length")
+            if declared and declared.isdigit() and self._consumed + int(declared) > self._limit:
+                raise AvatarTooLargeError(
+                    f"OIDC picture declares {declared} bytes, which does not fit "
+                    f"in the {self._limit} byte budget left of this download"
+                )
+
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                self._consumed += len(chunk)
+                if self._consumed > self._limit:
+                    raise AvatarTooLargeError(
+                        f"OIDC picture passed the {self._limit} byte budget of "
+                        f"this download at {self._consumed} bytes"
+                    )
+
+            return _PictureResponse(
+                status_code=response.status_code,
+                headers=response.headers,
+                body=bytes(body),
+            )
+
+
 async def cache_oidc_avatar(
     picture_url: str,
     avatars_dir: str | Path,
@@ -243,6 +353,13 @@ async def cache_oidc_avatar(
     trusted_private_host: str | None = None,
 ) -> StoredAvatar | None:
     """Download an OIDC picture and store it as a normalised WebP avatar.
+
+    A provider whose picture URL redirects, to a CDN or to a second path on its own
+    host, is followed instead of lost. It is never followed blindly: the client is
+    built with ``follow_redirects=False`` and every hop is re-validated by
+    :func:`_require_safe_oidc_picture_url` before the next request is issued, under
+    the same hop budget the cover paths use. The byte cap covers the download as a
+    whole, so a redirect chain cannot multiply it.
 
     Any failure returns ``None`` and is logged; callers must never fail an OIDC
     login because of an avatar problem.
@@ -259,36 +376,33 @@ async def cache_oidc_avatar(
             follow_redirects=False,
             timeout=request_timeout,
         ) as client:
-            async with client.stream("GET", picture_url) as response:
-                if response.status_code < 200 or response.status_code >= 300:
-                    logger.warning(
-                        "OIDC avatar download returned %s for %s",
-                        response.status_code,
-                        picture_url,
-                    )
-                    return None
-
-                declared_length = response.headers.get("content-length")
-                if declared_length and declared_length.isdigit() and int(declared_length) > limit:
-                    logger.warning(
-                        "OIDC avatar exceeds size limit: %s bytes",
-                        declared_length,
-                    )
-                    return None
-
-                body = bytearray()
-                async for chunk in response.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > limit:
-                        logger.warning("OIDC avatar exceeded download limit")
-                        return None
+            fetch = _BudgetedPictureFetch(client, limit)
+            response = await get_with_safe_redirects(
+                fetch.fetch,
+                picture_url,
+                MAX_REDIRECT_HOPS,
+                guard=lambda target: _require_safe_oidc_picture_url(
+                    target, trusted_private_host
+                ),
+            )
+    except (RedirectSafetyError, AvatarTooLargeError) as exc:
+        logger.warning("OIDC avatar download refused for %s: %s", picture_url, exc)
+        return None
     except (httpx.HTTPError, OSError) as exc:
         logger.warning("OIDC avatar download failed for %s: %s", picture_url, exc)
         return None
 
+    if response.status_code < 200 or response.status_code >= 300:
+        logger.warning(
+            "OIDC avatar download returned %s for %s",
+            response.status_code,
+            picture_url,
+        )
+        return None
+
     return await run_in_threadpool(
         _store_normalised_avatar,
-        bytes(body),
+        response.body,
         avatars_dir,
         user_id,
         "oidc",

@@ -11,11 +11,12 @@ import pytest
 
 from app.services import cover_import
 from app.services.cover_import import (
+    carries_readable_body,
     classify_cover_url,
     TooManyRedirectsError,
     UnsafeRedirectError,
-    _get_with_safe_redirects,
-    _MAX_REDIRECT_HOPS,
+    get_with_safe_redirects,
+    MAX_REDIRECT_HOPS,
     _require_safe_cover_url,
     _resolve_redirect,
     import_cover_from_url,
@@ -458,7 +459,7 @@ async def test_import_cover_from_url_follows_redirect_chain_up_to_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A chain of exactly the allowed number of hops still imports the cover."""
-    routes, urls = _chain(_MAX_REDIRECT_HOPS)
+    routes, urls = _chain(MAX_REDIRECT_HOPS)
     client = _FakeChainClient(routes)
     _install_fake_client(monkeypatch, client)
     _resolve_every_host_publicly(monkeypatch)
@@ -475,7 +476,7 @@ async def test_import_cover_from_url_rejects_redirect_chain_beyond_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A chain longer than the hop budget fails without storing anything."""
-    routes, urls = _chain(_MAX_REDIRECT_HOPS + 1)
+    routes, urls = _chain(MAX_REDIRECT_HOPS + 1)
     client = _FakeChainClient(routes)
     _install_fake_client(monkeypatch, client)
     _resolve_every_host_publicly(monkeypatch)
@@ -483,7 +484,7 @@ async def test_import_cover_from_url_rejects_redirect_chain_beyond_cap(
     result = await import_cover_from_url(urls[0], tmp_path, _USER_ID, _TIMEOUT)
 
     assert result is None
-    assert client.requested == urls[: _MAX_REDIRECT_HOPS + 1]
+    assert client.requested == urls[: MAX_REDIRECT_HOPS + 1]
     assert urls[-1] not in client.requested
     assert _stored_cover_names(tmp_path) == []
 
@@ -501,7 +502,7 @@ async def test_get_with_safe_redirects_rejects_unsafe_initial_url(
         return _image()
 
     with pytest.raises(UnsafeRedirectError):
-        await _get_with_safe_redirects(_fetch, "http://127.0.0.1/cover.jpg")
+        await get_with_safe_redirects(_fetch, "http://127.0.0.1/cover.jpg")
 
     assert requested == []
 
@@ -519,7 +520,7 @@ async def test_get_with_safe_redirects_rejects_unsafe_hop_before_request(
         return _redirect("http://169.254.169.254/latest/meta-data/")
 
     with pytest.raises(UnsafeRedirectError):
-        await _get_with_safe_redirects(_fetch, _SAFE_URL)
+        await get_with_safe_redirects(_fetch, _SAFE_URL)
 
     assert requested == [_SAFE_URL]
 
@@ -530,13 +531,91 @@ async def test_get_with_safe_redirects_raises_when_budget_exceeded(
 ) -> None:
     """Exceeding the hop budget raises instead of following the chain further."""
     _resolve_every_host_publicly(monkeypatch)
-    routes, urls = _chain(_MAX_REDIRECT_HOPS + 2)
+    routes, urls = _chain(MAX_REDIRECT_HOPS + 2)
     client = _FakeChainClient(routes)
 
     with pytest.raises(TooManyRedirectsError):
-        await _get_with_safe_redirects(client.get, urls[0])
+        await get_with_safe_redirects(client.get, urls[0])
 
-    assert client.requested == urls[: _MAX_REDIRECT_HOPS + 1]
+    assert client.requested == urls[: MAX_REDIRECT_HOPS + 1]
+
+
+# ── which responses may be read at all ────────────────────────────────────────
+
+
+def test_carries_readable_body_allows_successes_and_redirects_that_name_a_target() -> None:
+    """A success carries the asset, a located redirect carries bytes worth budgeting."""
+    located = httpx.Headers({"location": "https://covers.example.com/next.jpg"})
+
+    assert carries_readable_body(200, httpx.Headers()) is True
+    assert carries_readable_body(204, httpx.Headers()) is True
+    assert carries_readable_body(301, located) is True
+    assert carries_readable_body(308, located) is True
+
+
+def test_carries_readable_body_refuses_error_pages_and_redirects_without_a_target() -> None:
+    """A provider's 404 or 500 page is never worth streaming, nor a redirect that leads nowhere."""
+    assert carries_readable_body(404, httpx.Headers()) is False
+    assert carries_readable_body(403, httpx.Headers()) is False
+    assert carries_readable_body(500, httpx.Headers()) is False
+    assert carries_readable_body(304, httpx.Headers()) is False
+    assert carries_readable_body(302, httpx.Headers()) is False
+
+
+def test_carries_readable_body_ignores_the_case_of_the_location_header() -> None:
+    """The Location test is case-insensitive, because every other header test is.
+
+    ``httpx`` headers compare names without regard to case, and so does the walk's
+    own ``if not location`` check, so a hop that spells its header differently is a
+    redirect the walk follows. A predicate that asked for lower case instead would
+    stream the body of a hop that is mid-transfer, rather than of an error.
+    """
+    mixed_case = httpx.Headers({"lOcAtIoN": "https://covers.example.com/next.jpg"})
+
+    assert carries_readable_body(302, mixed_case) is True
+
+
+def test_carries_readable_body_refuses_the_informational_responses_with_no_body() -> None:
+    """Only a 2xx carries a body, so the 1xx range, 101 upgrade among them, is refused.
+
+    A ``100`` or ``103`` interim response, or a ``101`` the client would refuse to
+    read at all, has nothing to stream: the walk would take its status as terminal
+    and hand it to the caller, which is a refusal either way, but the whole point of
+    this predicate is that nothing outside a success or a located redirect is read.
+    """
+    for status in (100, 101, 102, 103, 199):
+        assert carries_readable_body(status, httpx.Headers()) is False, status
+
+
+def test_carries_readable_body_refuses_a_redirect_whose_location_is_empty() -> None:
+    """A ``Location`` that is present but empty names no target, and is not readable.
+
+    The walk itself tests the value, ``if not location``, and hands such a hop back
+    as a terminal response. Were the predicate to ask only whether the header is
+    present, it would call a hop the walk is about to refuse readable, which is the
+    one thing this predicate exists to prevent.
+    """
+    assert carries_readable_body(302, httpx.Headers({"location": ""})) is False
+    assert carries_readable_body(307, httpx.Headers({"location": "   "})) is True
+
+
+def test_carries_readable_body_needs_a_redirect_status_for_a_location_to_count() -> None:
+    """A ``Location`` on a status that is not a redirect does not make it readable.
+
+    300 names a target the walk does not follow and 199 is not a completion, so
+    neither is a hop whose body is worth streaming. A 299 with a stray ``Location``
+    is still a success, and a success carries the asset the caller asked for.
+    """
+    located = httpx.Headers({"location": "https://covers.example.com/next.jpg"})
+
+    assert carries_readable_body(404, located) is False
+    assert carries_readable_body(304, located) is False
+    assert carries_readable_body(500, located) is False
+    assert carries_readable_body(300, located) is False
+    assert carries_readable_body(199, located) is False
+    assert carries_readable_body(299, located) is True
+    assert carries_readable_body(303, located) is True
+    assert carries_readable_body(307, located) is True
 
 
 # ── garbled Location headers ──────────────────────────────────────────────────
@@ -571,7 +650,7 @@ async def test_get_with_safe_redirects_rejects_surrogate_location(
         return _FakeRedirectResponse(302, {"location": _SURROGATE_LOCATION}, b"")
 
     with pytest.raises(UnsafeRedirectError):
-        await _get_with_safe_redirects(_fetch, _SAFE_URL)
+        await get_with_safe_redirects(_fetch, _SAFE_URL)
 
     assert requested == [_SAFE_URL]
 

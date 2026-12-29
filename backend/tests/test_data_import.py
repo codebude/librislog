@@ -22,7 +22,7 @@ from app.models import AcquisitionStatus, Book, ReadingStatus, User, UserRole
 from app.schemas import ImportFieldConfig
 from app.services import cover_import
 from app.services import data_import as di
-from app.services.cover_import import _MAX_REDIRECT_HOPS
+from app.services.cover_import import MAX_REDIRECT_HOPS
 from app.services.cover_storage import CoverDownload, CoverRefusal
 from app.services.authors import authors_list_for_book, sync_book_authors
 from app.services.data_export import _serialize_datetime, build_export_zip
@@ -1720,7 +1720,7 @@ async def test_execute_import_rejects_cover_redirect_chain_beyond_cap(
     monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
     _resolve_every_host_publicly(monkeypatch)
     user = _create_test_user(session)
-    urls = [f"https://covers.example.com/cover-{index}.jpg" for index in range(_MAX_REDIRECT_HOPS + 2)]
+    urls = [f"https://covers.example.com/cover-{index}.jpg" for index in range(MAX_REDIRECT_HOPS + 2)]
     routes = {url: _redirect(urls[i + 1]) for i, url in enumerate(urls[:-1])}
     routes[urls[-1]] = _image()
     _write_cover_upload(user, "exec_chain", [{"title": "Book", "cover": urls[0]}])
@@ -1732,7 +1732,7 @@ async def test_execute_import_rejects_cover_redirect_chain_beyond_cap(
     complete = [e for e in events if e["event"] == "complete"][0]
     assert complete["imported"] == 1
     assert _books_by_title(session, user)["Book"].cover_url is None
-    assert fake.requested == urls[: _MAX_REDIRECT_HOPS + 1]
+    assert fake.requested == urls[: MAX_REDIRECT_HOPS + 1]
     assert urls[-1] not in fake.requested
     assert _stored_cover_names(tmp_path) == []
 
@@ -1924,7 +1924,7 @@ async def test_execute_import_reports_redirect_budget_as_redirect_refused(
     monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
     _resolve_every_host_publicly(monkeypatch)
     user = _create_test_user(session)
-    urls = [f"https://covers.example.com/hop-{index}.jpg" for index in range(_MAX_REDIRECT_HOPS + 2)]
+    urls = [f"https://covers.example.com/hop-{index}.jpg" for index in range(MAX_REDIRECT_HOPS + 2)]
     routes = {url: _redirect(urls[i + 1]) for i, url in enumerate(urls[:-1])}
     routes[urls[-1]] = _image()
     _write_cover_upload(user, "warn_chain", [{"title": "Book", "cover": urls[0]}])

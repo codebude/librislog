@@ -15,10 +15,17 @@ from app.services.cover_storage import CoverRefusal, RedirectSafetyError, downlo
 logger = logging.getLogger(__name__)
 
 #: Maximum number of redirects followed while importing a single cover image.
-_MAX_REDIRECT_HOPS: int = 3
+#: Public because the hop budget is one policy for every external image download:
+#: the cover paths, the book import cover probe and the OIDC avatar cache share it.
+MAX_REDIRECT_HOPS: int = 3
 
 #: Redirect status codes whose ``Location`` header may be followed.
 _REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+
+#: A guard refuses a URL that must not be requested at all, by raising a
+#: :class:`~app.services.cover_storage.RedirectSafetyError`. See
+#: :func:`get_with_safe_redirects`.
+UrlGuard = Callable[[str], None]
 
 
 class UnsafeRedirectError(RedirectSafetyError, ValueError):
@@ -245,7 +252,7 @@ async def import_cover_from_url(
 
     Redirects are never followed blindly: the client is created with
     ``follow_redirects=False`` and every hop is re-validated by
-    :func:`_get_with_safe_redirects` before the next request is issued.
+    :func:`get_with_safe_redirects` before the next request is issued.
 
     Delegates to :func:`download_cover` for the actual storage logic.
 
@@ -303,22 +310,50 @@ def _resolve_redirect(current_url: str, location: str) -> str:
     return str(target)
 
 
-async def _get_with_safe_redirects(
+def carries_readable_body(status_code: int, headers: httpx.Headers) -> bool:
+    """Whether the body of a response with *status_code* may be read.
+
+    A success carries the asset the caller asked for. A redirect that names a target
+    also has a body worth reading, because the redirect walk below reads every hop
+    it follows and a caller with one byte budget for a whole download has to count
+    them. Every other status, the error page of a 404 or a 500 among them, carries
+    nothing a caller wants, so code that streams a response must refuse it before it
+    touches the body rather than read up to its byte budget and only then look at the
+    status.
+
+    A redirect that names no target is refused here too, judged by the value of its
+    ``Location`` exactly as the walk judges it, so a header that is present but empty
+    is no more a target here than it is there. The body of such a hop is of no use to
+    anyone: the walk hands the hop back to the caller as a terminal response.
+    """
+    if 200 <= status_code <= 299:
+        return True
+    return status_code in _REDIRECT_STATUS_CODES and bool(headers.get("location"))
+
+
+async def get_with_safe_redirects(
     fetch: Callable[[str], Awaitable[Any]],
     url: str,
-    max_hops: int = _MAX_REDIRECT_HOPS,
+    max_hops: int = MAX_REDIRECT_HOPS,
+    guard: UrlGuard = _require_safe_cover_url,
 ) -> Any:
     """Fetch *url* through *fetch*, following redirects one validated hop at a time.
 
     *fetch* issues exactly one HTTP request for an already validated URL. The
-    URL of the initial request and of every redirect target is checked with
-    :func:`_require_safe_cover_url` *before* that request is issued, so a
-    publicly valid host can not redirect the client to an internal address.
+    URL of the initial request and of every redirect target is passed to *guard*
+    *before* that request is issued, so a publicly valid host can not redirect
+    the client to an internal address.
 
     Args:
         fetch: Async callable performing a single request for one URL.
         url: The URL the chain starts at.
         max_hops: Maximum number of redirects to follow.
+        guard: Callable that refuses a URL that must not be requested, by raising
+            a :class:`~app.services.cover_storage.RedirectSafetyError`. It defaults
+            to :func:`_require_safe_cover_url`, the cover rule. A caller with
+            stricter or simply different URL semantics passes its own: the OIDC
+            avatar download requires HTTPS and allows the provider's own
+            :func:`~app.services.avatar_storage.is_safe_oidc_picture_url` host.
 
     Returns:
         The first response that is not a redirect carrying a ``Location``
@@ -331,7 +366,7 @@ async def _get_with_safe_redirects(
     current_url = url
 
     for hop in range(max_hops + 1):
-        _require_safe_cover_url(current_url)
+        guard(current_url)
         response = await fetch(current_url)
 
         if response.status_code not in _REDIRECT_STATUS_CODES:
@@ -344,10 +379,10 @@ async def _get_with_safe_redirects(
             return response
 
         current_url = _resolve_redirect(current_url, str(location))
-        logger.debug("Cover import follows redirect to %s", current_url)
+        logger.debug("Following a validated redirect to %s", current_url)
 
     raise TooManyRedirectsError(
-        f"Cover URL exceeded the redirect budget of {max_hops} hops: {url}"
+        f"Redirect chain exceeded the budget of {max_hops} hops: {url}"
     )
 
 
@@ -367,13 +402,13 @@ class SafeRedirectClient:
     the book import endpoint, and the CSV/JSON data import.
     """
 
-    def __init__(self, client: httpx.AsyncClient, max_hops: int = _MAX_REDIRECT_HOPS) -> None:
+    def __init__(self, client: httpx.AsyncClient, max_hops: int = MAX_REDIRECT_HOPS) -> None:
         self._client = client
         self._max_hops = max_hops
 
     async def get(self, url: str, **kwargs: Any) -> httpx.Response:
         """Return the response for *url* after following validated redirects."""
-        return await _get_with_safe_redirects(
+        return await get_with_safe_redirects(
             lambda target: self._client.get(target, **kwargs),
             url,
             self._max_hops,
