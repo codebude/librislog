@@ -118,30 +118,47 @@ Click the "Edit" button in the detail view to modify any book property. Changes 
 ### Filling In Missing Metadata
 
 Imported books sometimes arrive without a publisher, a publication year, a page count, a
-language, or a cover. Open the book, click **Edit**, and use **Find missing metadata** under the
+language, or a cover, and sometimes even a stored title, subtitle, author list, or description
+could be improved. Open the book, click **Edit**, and use **Find missing metadata** under the
 **ISBN** field.
 
 1. The search runs against the ISBN currently in the field, using the same sources as the
    [import search](#import-search). Nothing is looked up until you press the button, and a search
    that takes too long can be cancelled.
 2. Pick one of the returned editions. Each one shows its source, year, page count, publisher, and
-   language, so the printings are easy to tell apart.
-3. Tick the fields you want. A field that is still empty on the book is pre-ticked. A field that
-   already holds a value is not, and only changes when you tick it yourself. A field the edition
-   does not report is dimmed and keeps whatever you have.
-4. Press **Apply selected fields**. The values land in the form only, nothing is stored yet. Check
-   them, adjust anything by hand, then press **Save**.
+   language, so the printings are easy to tell apart. Editions that have nothing this book does not
+   already hold are folded into a collapsed line below the list that names how many they are, so
+   the useful ones are not buried; open the line to reach them anyway, for example to take a look
+   at a cover. When no returned edition has anything to offer, the panel says so plainly instead of
+   showing an empty list. The edition you are working with never moves out from under you while it
+   is selected, even after you apply its fields.
+3. Tick the fields you want from the ones the panel lists: title, subtitle, author list,
+   publisher, publication year, page count, language, and description. A field appears only when
+   the chosen edition reports a value for it and that value differs from what the book already
+   holds. A field that is still empty on the book is pre-ticked. A field that already holds a
+   value is not, and only changes when you tick it yourself. The ticks follow the form: fill a
+   field in by hand while the panel is open and its pre-tick goes away, and a tick you gave
+   yourself survives further edits until you pick another edition or search again. Text values are
+   compared ignoring letter case and extra spaces, and the author list is compared as a set, so the
+   same authors in another order are not offered as a change. Applying an author list also drops
+   duplicates: the same name twice in a source becomes one author. When the edition has nothing new
+   to offer, the panel says so instead of listing empty checkboxes.
+4. Press **Apply selected fields**. The values land in the form only, nothing is stored yet.
+   Applying the author list replaces the whole list. Check the values, adjust anything by hand,
+   then press **Save**.
 
-The cover follows the same rule with one extra step. Applying it downloads the candidate image
-through the same validated cover import used elsewhere, so the book keeps a local copy instead of
-a link to an external server, and it is still not saved until you press **Save**.
+The cover follows its own rule with one extra step. A cover image cannot be compared for
+equality, so the cover is offered whenever the chosen edition has one, and it is unticked when
+the book already has a cover. Applying it downloads the candidate image through the same
+validated cover import used elsewhere, so the book keeps a local copy instead of a link to an
+external server, and it is still not saved until you press **Save**.
 
 A cover can take a moment to arrive. While it does, **Save**, **Cancel**, **Escape**, and the
 browser back button all wait, and the cover controls stay disabled, so the book cannot be stored
 in the state it had before you pressed **Apply** and the import cannot be cut short. If you pick
-another edition or change a tick while the cover is still loading, that apply is dropped and the
-panel says the selection changed, so nothing from the edition you moved away from ever lands in
-the form.
+another edition, change a tick, or type into one of the fields the apply was about to write while
+the cover is still loading, that apply is dropped and the panel says the selection changed, so
+nothing from the edition you moved away from ever overwrites what you typed.
 
 Two limits are deliberate. LibrisLog stores the publication year rather than a full publication
 date, so a candidate offers its year and nothing more. The lookup is per book and runs only when
