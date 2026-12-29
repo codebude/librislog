@@ -16,7 +16,7 @@ LibrisLog v1.14.0 adds a Markdown review per book with spoiler controls and an o
 
 | Version | Date | Type |
 |---|---|---|
-| [Unreleased](#unreleased-optional-automatic-date-input-and-missing-metadata-lookup) | Unreleased | In development |
+| [Unreleased](#unreleased-optional-automatic-date-input-missing-metadata-lookup-data-hygiene-fixes) | Unreleased | In development |
 | [v1.14.0](#v1-14-0-reviews-decimal-ratings-oidc-provisioning-fixes) | 2026-12-21 | Feature release |
 | [v1.13.0](#v1-13-0-catppuccin-themes-picker-and-collapsible-sidebar) | 2026-11-05 | Feature release |
 | [v1.12.1](#v1-12-1-dst-chart-timezone-fixes) | 2026-11-03 | Maintenance |
@@ -42,11 +42,11 @@ LibrisLog v1.14.0 adds a Markdown review per book with spoiler controls and an o
 
 ---
 
-## Unreleased: Optional Automatic Date Input and Missing Metadata Lookup
+## Unreleased: Optional Automatic Date Input, Missing Metadata Lookup & Data Hygiene Fixes
 
 <Badge type="warning" text="In development" />
 
-**Summary:** Adds an optional per-user date input mode for typing a complete date with automatic segment advancement, gathered with the reading date automation options into one **Date Settings** profile card. The current segment-by-segment behavior remains the default. Also adds a **Find missing metadata** action to the book edit drawer, which fills publisher, publication year, page count, language, and cover from an edition the user picks for the book's ISBN.
+**Summary:** Adds an optional per-user date input mode for typing a complete date with automatic segment advancement, gathered with the reading date automation options into one **Date Settings** profile card. The current segment-by-segment behavior remains the default. Also adds a **Find missing metadata** action to the book edit drawer, which fills publisher, publication year, page count, language, and cover from an edition the user picks for the book's ISBN. Two data hygiene fixes round this out: batch medium updates are now validated against the five known formats and a migration repairs rows the unvalidated endpoint already poisoned, and page count or year batch entries now actually reach the server instead of dying on a client-side type error.
 
 **Features**
 - 📅 **Optional automatic date input advancement.** Enable **Advance to the next segment automatically** in the **Date Settings** card on the profile page to type reading dates and other shared date fields without selecting day, month, and year separately. Completed segments advance automatically, unambiguous single digits are zero-padded, and localized separators remain visible. Deletion, cut, and undo never move focus. Tab, arrow keys, paste, copy, validation, and the calendar picker continue to work in both modes. Existing accounts keep manual segment navigation until they opt in.
@@ -62,7 +62,10 @@ LibrisLog v1.14.0 adds a Markdown review per book with spoiler controls and an o
 - 📖 **Application logging survives a backup restore.** A restore runs its schema migration inside the running server, and that step used to leave the application's own loggers switched off for the life of the process: afterwards the server kept serving requests while writing no application log lines at all, and only a restart brought logging back. Logging now comes through a restore unchanged, in the application's own format, and application log lines are no longer written twice afterwards.
 - 🔒 **The Google Books cover probe no longer follows blind redirects.** The search-result cover size probe, the last cover path that let the HTTP client follow Google Books image links wherever they pointed, now validates every URL from the API response against the same cover import checks before sending a request, follows redirects itself with the same hop-by-hop validation and three-hop budget, and upgrades `http` to `https` with a real scheme comparison so an uppercase `HTTP://` value can no longer slip past the scheme handling. A candidate that fails any of these checks is skipped, so search and import keep returning their results with one less cover choice rather than failing. The probe is also hardened against malformed API payloads: a non-string image link or an unreadable content-length header now costs that one candidate its cover instead of failing the whole book search with an unhandled error.
 
-**Breaking changes:** None. One automatic migration adds `usersettings.date_input_auto_advance` with a default of false. Downgrading removes this preference column.
+- 🛡️ **Data hygiene medium updates are validated and repaired.** Setting a book's medium in bulk from the Data Hygiene page used to write any text straight into the database, and one unknown value broke every later read of the library: the list, the book itself, and the Data Hygiene page itself all returned server errors, and nothing inside the app could undo the damage. Unknown mediums are now rejected with a message naming the five valid formats, the batch bar offers medium only as a closed dropdown of those formats, and an automatic migration nulls the medium of any row already poisoned this way, so existing installations recover on their own (a poisoned backup heals when it is restored).
+- 🔢 **Page count and year batch updates actually apply.** On the Data Hygiene page, entering a page count or a publication year and clicking **Apply to selected** did nothing at all: the number box's value reached the confirmation code as the wrong JavaScript type, the code threw before opening the dialog, and no request was ever sent. Both fields now open the confirmation dialog and save the value. Emptying a year box still clears the year, entering `0` as a year now stores `0` instead of silently clearing it (leaving the box empty still clears), decimals, exponent notation, and absurdly large integers in either box are refused before they can fail in the database (the browser refuses them with a whole-number message, and the server rejects page counts beyond its integer range), and switching the selected field no longer carries a previously typed value into the new field.
+
+**Breaking changes:** None. Two automatic migrations run: one adds `usersettings.date_input_auto_advance` with a default of false, and downgrading removes this preference column; the other is a data repair for the data hygiene medium bug. That repair clears `book.medium` only where the stored value is one the application could not read back, which is what the unvalidated endpoint had written there. Every format the application can display keeps its stored value untouched, and downgrading cannot undo the clearing.
 
 ---
 

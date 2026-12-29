@@ -603,6 +603,8 @@
     "dateStartedAfterFinished": "Start date cannot be after finish date.",
     "dateFinishedRequiredForRead": "A finished book must have an end date. Change the status if you want to remove the finish date.",
     "invalidLanguageCode": "Language must be a 2-letter ISO code (for example: EN, DE, FR).",
+    "invalidMediumValue": "Medium must be one of: Print, eBook, Audiobook, Comic / Graphic Novel, Magazine / Newspaper.",
+    "publishedYearRange": "The publication year must be a whole number no greater than 2099.",
     "invalidConfirmationPhrase": "Confirmation phrase does not match.",
     "cannotDeleteLastAdmin": "Cannot delete account: you are the last administrator",
     "cannotDeleteOwnAccountHere": "You cannot delete your own account here. Use Profile > Danger Zone.",
@@ -951,6 +953,7 @@
   "dataHygiene": {
     "authorRequired": "Author cannot be empty.",
     "pageCountPositive": "Page count must be greater than 0.",
+    "integerRequired": "Enter a whole number.",
     "title": "Data Hygiene",
     "description": "Find and fix books with missing metadata in your library.",
     "attributes": {

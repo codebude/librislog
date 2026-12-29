@@ -603,6 +603,8 @@
     "dateStartedAfterFinished": "La date de début ne peut pas être postérieure à la date de fin.",
     "dateFinishedRequiredForRead": "Un livre terminé doit avoir une date de fin. Modifie le statut si tu veux supprimer la date de fin.",
     "invalidLanguageCode": "La langue doit être un code ISO à 2 lettres (par exemple : EN, DE, FR).",
+    "invalidMediumValue": "Le format doit être l’un des suivants : Imprimé, eBook, Livre audio, Bande dessinée / Roman graphique, Magazine / Journal.",
+    "publishedYearRange": "L’année de publication doit être un nombre entier inférieur ou égal à 2099.",
     "invalidConfirmationPhrase": "La phrase de confirmation ne correspond pas.",
     "cannotDeleteLastAdmin": "Impossible de supprimer le compte : tu es le dernier administrateur",
     "cannotDeleteOwnAccountHere": "Tu ne peux pas supprimer ton propre compte ici. Utilise Profil > Zone de danger.",
@@ -951,6 +953,7 @@
   "dataHygiene": {
     "authorRequired": "L'auteur ne peut pas être vide.",
     "pageCountPositive": "Le nombre de pages doit être supérieur à 0.",
+    "integerRequired": "Saisis un nombre entier.",
     "title": "Hygiène des données",
     "description": "Trouve et corrige les livres avec des métadonnées manquantes dans ta bibliothèque.",
     "attributes": {

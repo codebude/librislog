@@ -603,6 +603,8 @@
     "dateStartedAfterFinished": "开始日期不能晚于完成日期。",
     "dateFinishedRequiredForRead": "已读完的书必须有结束日期。如果要移除结束日期，请更改状态。",
     "invalidLanguageCode": "语言必须是 2 位 ISO 代码（例如：EN、DE、FR）。",
+    "invalidMediumValue": "媒介必须为以下之一：纸质书、电子书、有声书、漫画 / 图像小说、杂志 / 报纸。",
+    "publishedYearRange": "出版年份必须是不大于 2099 的整数。",
     "invalidConfirmationPhrase": "确认短语不匹配。",
     "cannotDeleteLastAdmin": "无法删除账户：你是最后一个管理员",
     "cannotDeleteOwnAccountHere": "你不能在这里删除自己的账户。请使用“个人资料” > “危险区域”。",
@@ -951,6 +953,7 @@
   "dataHygiene": {
     "authorRequired": "作者不能为空。",
     "pageCountPositive": "页数必须大于 0。",
+    "integerRequired": "请输入一个整数。",
     "title": "数据清理",
     "description": "查找并修复书库中缺少元数据的图书。",
     "attributes": {

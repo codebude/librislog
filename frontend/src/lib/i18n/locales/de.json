@@ -603,6 +603,8 @@
     "dateStartedAfterFinished": "Startdatum darf nicht nach dem Enddatum liegen.",
     "dateFinishedRequiredForRead": "Ein gelesenes Buch muss ein Enddatum haben. Ändere den Status, wenn du das Enddatum entfernen möchtest.",
     "invalidLanguageCode": "Sprache muss ein 2-stelliger ISO-Code sein (z. B. EN, DE, FR).",
+    "invalidMediumValue": "Das Medium muss eines der folgenden sein: Print, eBook, Hörbuch, Comic / Graphic Novel, Magazin / Zeitung.",
+    "publishedYearRange": "Das Erscheinungsjahr muss eine ganze Zahl sein, die nicht größer als 2099 ist.",
     "invalidConfirmationPhrase": "Bestätigungsphrase stimmt nicht überein.",
     "cannotDeleteLastAdmin": "Konto kann nicht gelöscht werden: du bist der letzte Administrator",
     "cannotDeleteOwnAccountHere": "Das eigene Konto kann hier nicht gelöscht werden. Verwende Profil > Gefahrenbereich.",
@@ -951,6 +953,7 @@
   "dataHygiene": {
     "authorRequired": "Autor darf nicht leer sein.",
     "pageCountPositive": "Seitenzahl muss größer als 0 sein.",
+    "integerRequired": "Gib eine ganze Zahl ein.",
     "title": "Datenpflege",
     "description": "Finde und korrigiere Bücher mit fehlenden Metadaten in deiner Bibliothek.",
     "attributes": {
