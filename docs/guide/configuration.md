@@ -355,7 +355,7 @@ on-demand **Search Google Books too** button.
 | `AVATAR_MAX_DIMENSION` | Maximum width and height of a stored avatar, in pixels | `512` |
 | `AVATAR_QUALITY` | WebP quality used when normalising avatars (1-100) | `90` |
 | `AVATAR_FETCH_TIMEOUT_SECONDS` | Timeout when downloading an OIDC picture | `10` |
-| `AVATAR_FETCH_MAX_BYTES` | Maximum size of a downloaded OIDC picture | `20000000` |
+| `AVATAR_FETCH_MAX_BYTES` | Maximum bytes one OIDC picture download may fetch in total, across all of its redirects | `20000000` |
 
 ## Cover Scraping
 

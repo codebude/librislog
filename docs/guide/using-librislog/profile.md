@@ -34,6 +34,8 @@ Click **Save picture** to upload the result. The server validates the image, res
 
 When you link an OIDC account, LibrisLog caches the provider's `picture` claim if present. While the OIDC picture is the selected avatar, it is refreshed automatically on every OIDC login. If the provider temporarily omits the picture, the cached image is kept. Use **Refresh OIDC picture** to fetch it again without signing out.
 
+A `picture` URL that redirects is followed one hop at a time, up to three hops, so a provider sending the download to a CDN or to a second path on its own host still gets its picture cached. Each hop is checked with the same URL rules as the first one before it is requested: HTTPS only, no embedded credentials, and no address the server may not reach. The trusted-host allowance covers your provider's own host, not any private address. A longer chain, a hop that fails a check, or a download passing `AVATAR_FETCH_MAX_BYTES` in total is refused and logged, and signing in continues without a refreshed picture.
+
 Unlinking OIDC removes the cached OIDC picture and falls back to your uploaded picture, or to the animal avatar when no upload exists.
 
 ### Profile picture settings
@@ -45,7 +47,7 @@ Unlinking OIDC removes the cached OIDC picture and falls back to your uploaded p
 | `AVATAR_MAX_DIMENSION` | Maximum stored width and height. |
 | `AVATAR_QUALITY` | WebP quality used when normalising avatars. |
 | `AVATAR_FETCH_TIMEOUT_SECONDS` | Timeout for downloading an OIDC picture. |
-| `AVATAR_FETCH_MAX_BYTES` | Maximum size of a downloaded OIDC picture. |
+| `AVATAR_FETCH_MAX_BYTES` | Maximum bytes one OIDC picture download may fetch in total, across all of its redirects. |
 
 See [Configuration → Profile Pictures](/guide/configuration#profile-pictures) for defaults and examples.
 

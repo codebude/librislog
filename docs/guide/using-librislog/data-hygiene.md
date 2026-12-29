@@ -13,6 +13,8 @@ The page lists books that are missing one or more of the tracked attributes. Use
 
 Tracked attributes: author, ISBN, publisher, published year, blurb, language, subtitle, page count, cover, and medium.
 
+An attribute counts as missing when its field is empty or holds nothing but whitespace (spaces, tabs, or line breaks), and for page count and published year when it holds `0`. One definition drives all three views on the page: the missing count on each chip, the filter behind that chip, and the badges in the **Missing** column. A book a chip counts is therefore always a book that chip lists, so a book with a publication year of `0` appears under the published year chip and can be corrected from here.
+
 ## Reviewing Missing Data
 
 Each row in the table shows:
@@ -32,6 +34,10 @@ The batch action bar lets you update multiple books at once:
 5. **Confirm** to apply the change
 
 The page count and year boxes take whole numbers only: decimals, signed values, and absurdly long digit strings are refused with a message and nothing is sent. Switching the selected field discards a value you typed for the previous field. For the year, entering `0` stores `0`, while an empty box clears the year.
+
+### ISBN
+
+Each of your books must have a different ISBN. Bulk-setting an ISBN that another of your books already holds is refused with "This ISBN is already used by another book." and the whole batch is rolled back, so no selected book is left half-updated.
 
 ### Cover URL
 
