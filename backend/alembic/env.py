@@ -17,8 +17,16 @@ config = context.config
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
+# disable_existing_loggers=False is deliberate: the default sets disabled=True on
+# every logger that already exists when alembic is invoked. A plain `alembic
+# upgrade head` process has none worth keeping, but this module also runs inside
+# the server, because app.services.backup_restore drives alembic after a
+# database restore. There the app.* loggers all exist, so the default silenced
+# application logging for the rest of the process' life (and, in a pytest
+# session, for whichever test files happened to run afterwards). Migration
+# output itself is unaffected: alembic's own loggers are configured by the ini.
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Import SQLModel metadata and all models so Alembic can autogenerate migrations.
 from sqlmodel import SQLModel  # noqa: E402

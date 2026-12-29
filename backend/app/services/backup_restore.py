@@ -6,6 +6,8 @@ import os
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -40,6 +42,82 @@ def _remove_wal_files(db_path: str) -> None:
             os.remove(path)
 
 
+#: Loggers that ``backend/alembic.ini`` reconfigures, besides the root logger.
+_ALEMBIC_INI_LOGGERS: tuple[str, ...] = ("alembic", "sqlalchemy.engine")
+
+#: A logger name plus its handlers, level, disabled flag and propagate flag.
+_LoggerState = dict[str, Any]
+
+
+def _snapshot_logging() -> dict[str, _LoggerState]:
+    """Capture the logging state an in-process alembic run is about to overwrite.
+
+    Scoped to what ``logging.config.fileConfig`` actually touches for this
+    project: the root logger (key ``""``), whose existing handlers it clears,
+    closes and replaces with the ini console handler, the whole ``app`` subtree,
+    which is the application's own console logging, and the two loggers named in
+    the ini. Handlers, level, ``disabled`` and ``propagate`` are recorded per
+    logger, which is the complete picture of what the restore puts back.
+    """
+    state: dict[str, _LoggerState] = {}
+    names = ["", "app", *_ALEMBIC_INI_LOGGERS]
+    names += [name for name in logging.Logger.manager.loggerDict if name.startswith("app.")]
+    for name in names:
+        # logging.getLogger only creates a name that does not exist yet, and a
+        # freshly created logger snapshots to "no handlers, NOTSET, enabled,
+        # propagating", which the restore puts back as a no-op.
+        logger = logging.getLogger(name)
+        state[name] = {
+            "handlers": list(logger.handlers),
+            "level": logger.level,
+            "disabled": logger.disabled,
+            "propagate": logger.propagate,
+        }
+    return state
+
+
+def _restore_logging(state: dict[str, _LoggerState]) -> None:
+    """Put every snapshotted logger back the way it was found.
+
+    Handlers alembic installed in the meantime are closed rather than left
+    attached, so a repeated restore does not accumulate console handlers.
+    """
+    for name, saved in state.items():
+        logger = logging.getLogger(name)
+        for handler in list(logger.handlers):
+            if handler not in saved["handlers"]:
+                handler.close()
+        logger.handlers = list(saved["handlers"])
+        logger.setLevel(saved["level"])
+        logger.disabled = saved["disabled"]
+        logger.propagate = saved["propagate"]
+
+
+@contextmanager
+def _keeping_app_logging() -> Iterator[None]:
+    """Let alembic configure logging for itself, then hand the server's setup back.
+
+    Both alembic calls below run inside the long-lived server process, because a
+    backup restore upgrades or stamps the schema in place. ``alembic/env.py``
+    passes ``alembic.ini`` to ``logging.config.fileConfig``, which unconditionally
+    clears and closes the root logger's handlers, attaches the ini console handler
+    and sets root to WARNING. The application's own handler sits on the ``app``
+    logger with ``propagate`` left at its default True, so from that moment every
+    application record is written twice: once in the app format and once in the
+    migration tool's format. Before the ``disable_existing_loggers=False`` argument
+    in ``alembic/env.py`` the same rewrite silenced the app loggers completely.
+
+    Snapshot first, let alembic have its own logging while it runs, and restore in
+    a ``finally`` so a failing migration cannot leave the server with the migration
+    tool's root handlers either.
+    """
+    state = _snapshot_logging()
+    try:
+        yield
+    finally:
+        _restore_logging(state)
+
+
 def _run_alembic_migrations() -> None:
     """Run all pending alembic migrations to bring the database schema up to date.
 
@@ -50,7 +128,8 @@ def _run_alembic_migrations() -> None:
     from alembic.command import upgrade
 
     alembic_cfg = Config(os.path.join(os.path.dirname(__file__), "..", "..", "alembic.ini"))
-    upgrade(alembic_cfg, "head")
+    with _keeping_app_logging():
+        upgrade(alembic_cfg, "head")
 
 
 def _stamp_alembic_head_if_fresh() -> None:
@@ -89,7 +168,8 @@ def _stamp_alembic_head_if_fresh() -> None:
     script = ScriptDirectory.from_config(alembic_cfg)
     head = script.get_current_head()
     if head:
-        command.stamp(alembic_cfg, head)
+        with _keeping_app_logging():
+            command.stamp(alembic_cfg, head)
 
 
 def _recreate_engine() -> None:
