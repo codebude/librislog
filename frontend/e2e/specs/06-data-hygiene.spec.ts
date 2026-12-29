@@ -1,7 +1,47 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import { loginViaUi } from '../fixtures/auth.fixture';
 import { deleteAllBooks, seedBooks } from '../fixtures/seed.api';
 import { SEED_USER } from '../fixtures/seed-data';
+
+/**
+ * Where the visual evidence of the two regression specs below is written.
+ * A run that mounts a host directory for it collects the screenshots there:
+ *   docker compose -f docker-compose.e2e.yml run --rm \
+ *     -v "$PWD/screenshots-e2e:/artifacts" -e E2E_SCREENSHOT_DIR=/artifacts \
+ *     test-runner npx playwright test ... e2e/specs/06-data-hygiene.spec.ts
+ * Without that variable the ordinary suite run keeps them in test-results.
+ */
+function evidencePath(name: string): string {
+	const dir = process.env.E2E_SCREENSHOT_DIR?.trim();
+	return dir ? `${dir.replace(/\/+$/, '')}/${name}` : `test-results/${name}`;
+}
+
+/**
+ * Collect console errors of one test so a run can report what the browser
+ * saw. They are logged, not asserted: a deliberate 409 response shows up in
+ * the console as a failed resource by design.
+ */
+function collectConsoleErrors(page: Page): string[] {
+	const errors: string[] = [];
+	page.on('console', (msg) => {
+		if (msg.type() === 'error') errors.push(msg.text());
+	});
+	return errors;
+}
+
+/**
+ * The attribute filter chip with the given English label, once it carries a
+ * numeric count. The chips read "(?)" until the hygiene response has landed,
+ * so matching a digit is the page's own "data loaded" signal. Waiting for it
+ * matters beyond the label: the counts change the chips' width, which re-wraps
+ * the filter row and shifts the table below it.
+ */
+function attributeChip(page: Page, label: string): Locator {
+	return page
+		.locator('button')
+		.filter({ hasText: new RegExp(`^\\s*${label}\\s*\\(\\d+\\)\\s*$`) })
+		.first();
+}
 
 test.describe('Data Hygiene', () => {
 	test.beforeEach(async ({ page }) => {
@@ -312,5 +352,140 @@ test.describe('Data Hygiene', () => {
 			);
 			expect(updated?.medium).toBe('eBook');
 		});
+	});
+
+	test('6.13 reports a duplicate ISBN from the batch bar as a conflict', async ({ page }) => {
+		const consoleErrors = collectConsoleErrors(page);
+
+		// Every >=500 the browser sees, so a server error anywhere in the flow
+		// is caught, not only a 500 on the batch call itself.
+		const serverErrors: string[] = [];
+		page.on('response', (res) => {
+			if (res.status() >= 500) serverErrors.push(`${res.status()} ${res.url()}`);
+		});
+
+		// Wait for the filter chips to carry real counts: until the hygiene
+		// response lands they read "(?)", and their width change re-wraps the
+		// filter row and shifts the table, which is enough to send a checkbox
+		// click to the neighbouring row.
+		await page.goto('/data-hygiene');
+		await expect(attributeChip(page, 'Year')).toBeVisible();
+
+		// 'Complete Book' owns 9780000000001 and 'Missing ISBN' has no ISBN at
+		// all, which is also why the batch bar offers ISBN as a field here: it
+		// only lists attributes at least one selected book is missing. Typing
+		// the first book's ISBN over both is the duplicate a user hits by
+		// accident, and it used to answer 500 "Batch update failed due to a
+		// database error".
+		const rows = page.locator('table tbody tr');
+		await rows.filter({ hasText: 'Missing ISBN' }).locator('input[type="checkbox"]').check();
+		await rows.filter({ hasText: 'Complete Book' }).locator('input[type="checkbox"]').check();
+		await expect(page.getByText('2 book(s) selected')).toBeVisible();
+
+		const fieldSelect = page.getByLabel('Field to update');
+		await expect(fieldSelect.locator('option[value="isbn"]')).toHaveCount(1);
+		await fieldSelect.selectOption('isbn');
+		await page.getByLabel('New value').fill('9780000000001');
+		await page.getByText('Apply to selected').click();
+
+		const batchCall = page.waitForResponse((res) => res.url().includes('/api/hygiene/batch-update'), {
+			timeout: 15000,
+		});
+		await page.getByText('Apply update').click();
+		const batchResponse = await batchCall;
+
+		// A conflict rather than a database error: before the fix this very
+		// request answered 500 "Batch update failed due to a database error".
+		expect(batchResponse.status()).toBe(409);
+		expect(serverErrors).toEqual([]);
+
+		// And the user reads the localized conflict message: errors.ts maps the
+		// 409 detail "This ISBN is already used by another book." to
+		// error.isbnAlreadyExists, whose en text is what is asserted here.
+		await expect(page.getByText('This ISBN is already used by another book.')).toBeVisible({
+			timeout: 5000,
+		});
+		// The confirmation dialog is hidden by a CSS transition rather than by
+		// leaving the DOM, so let it finish before shooting: otherwise the
+		// evidence shows a closing modal over the message instead of the page.
+		await expect(page.locator('dialog').first()).toBeHidden();
+		await page.screenshot({ path: evidencePath('6.13-isbn-conflict-message.png') });
+
+		// The rejected write left both ISBNs as they were: the bulk update is
+		// one transaction, so the second book cannot have taken the ISBN while
+		// the first kept it either.
+		const listResp = await page.request.get('/api/books?limit=200');
+		const { books } = await listResp.json();
+		const isbnOf = new Map(
+			(books as Array<{ title: string; isbn: string | null }>).map((book) => [book.title, book.isbn])
+		);
+		expect(isbnOf.get('Complete Book')).toBe('9780000000001');
+		expect(isbnOf.get('Missing ISBN')).toBeNull();
+
+		// And the library still reads fine.
+		expect((await page.request.get('/api/books?limit=200')).status()).toBe(200);
+		await page.goto('/library');
+		await page.waitForTimeout(1000);
+		await expect(page.getByText('Complete Book')).toBeVisible();
+		await expect(page.getByText('Missing ISBN')).toBeVisible();
+
+		console.log('6.13 batch-update status', batchResponse.status(), 'console errors', consoleErrors);
+	});
+
+	test('6.14 treats a stored publication year of 0 as missing in every view', async ({ page }) => {
+		const consoleErrors = collectConsoleErrors(page);
+
+		await page.goto('/data-hygiene');
+		await expect(attributeChip(page, 'Year')).toBeVisible();
+
+		// Store a literal 0 as the publication year through the batch bar. Plan
+		// 90 decided that a typed 0 is a storable value on purpose, so this row
+		// shape really exists in a user's library.
+		const rows = page.locator('table tbody tr');
+		await rows.filter({ hasText: 'Missing Publisher' }).locator('input[type="checkbox"]').check();
+		await expect(page.getByText('1 book(s) selected')).toBeVisible();
+
+		const fieldSelect = page.getByLabel('Field to update');
+		await expect(fieldSelect.locator('option[value="published_year"]')).toHaveCount(1);
+		await fieldSelect.selectOption('published_year');
+		await page.getByLabel('New value').fill('0');
+		await page.getByText('Apply to selected').click();
+		await page.getByText('Apply update').click();
+		await expect(page.getByText(/updated/i)).toBeVisible({ timeout: 3000 });
+
+		// The 0 is stored, so what the three views below argue about is a real
+		// value, not NULL in disguise.
+		const listResp = await page.request.get('/api/books?limit=200');
+		const { books } = await listResp.json();
+		const zeroYear = (books as Array<{ title: string; published_year: number | null }>).find(
+			(book) => book.title === 'Missing Publisher'
+		);
+		expect(zeroYear?.published_year).toBe(0);
+
+		await page.reload();
+		await expect(attributeChip(page, 'Year')).toBeVisible();
+
+		// View 1: the book's own badge says the year is missing.
+		const zeroRow = page.locator('table tbody tr').filter({ hasText: 'Missing Publisher' });
+		await expect(zeroRow.locator('.badge').filter({ hasText: /^Year$/ })).toBeVisible();
+
+		// View 2: the attribute's chip counts this book. All five seeded books
+		// are missing a year: four have NULL, this one has the 0 just stored.
+		const yearChip = attributeChip(page, 'Year');
+		const chipCount = Number(/\((\d+)\)/.exec(await yearChip.innerText())?.[1]);
+		expect(chipCount).toBe(5);
+
+		// View 3: filtering by that attribute lists the same books the chip
+		// counted, this one included. Before the fix the SQL condition matched
+		// only NULL, so this book was missing here while badge and count said
+		// the opposite.
+		await yearChip.click();
+		await page.waitForTimeout(1000);
+		await expect(zeroRow).toBeVisible();
+		await expect(page.locator('table tbody tr')).toHaveCount(chipCount);
+		await expect(zeroRow.locator('.badge').filter({ hasText: /^Year$/ })).toBeVisible();
+		await page.screenshot({ path: evidencePath('6.14-year-zero-in-published-year-filter.png') });
+
+		console.log('6.14 published_year chip count', chipCount, 'console errors', consoleErrors);
 	});
 });
