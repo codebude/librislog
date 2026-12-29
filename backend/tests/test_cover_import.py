@@ -16,6 +16,7 @@ from app.services.cover_import import (
     _get_with_safe_redirects,
     _MAX_REDIRECT_HOPS,
     _require_safe_cover_url,
+    _resolve_redirect,
     import_cover_from_url,
     is_external_cover_url,
     is_safe_cover_import_url,
@@ -534,3 +535,40 @@ async def test_get_with_safe_redirects_raises_when_budget_exceeded(
         await _get_with_safe_redirects(client.get, urls[0])
 
     assert client.requested == urls[: _MAX_REDIRECT_HOPS + 1]
+
+
+# ── garbled Location headers ──────────────────────────────────────────────────
+
+#: A ``Location`` whose path carries a lone surrogate: ``httpx.URL`` cannot
+#: UTF-8-encode it and raises ``UnicodeEncodeError``.
+_SURROGATE_LOCATION: str = "https://covers.example.com/\ud800.jpg"
+
+
+def test_resolve_redirect_refuses_surrogate_location() -> None:
+    """An unencodable Location is an UnsafeRedirectError, not a leaked UnicodeEncodeError."""
+    with pytest.raises(UnsafeRedirectError):
+        _resolve_redirect("https://covers.example.com/cover.jpg", _SURROGATE_LOCATION)
+
+
+def test_resolve_redirect_refuses_relative_surrogate_location() -> None:
+    """The relative-Location path hits the same refusal."""
+    with pytest.raises(UnsafeRedirectError):
+        _resolve_redirect("https://covers.example.com/cover.jpg", "/\ud800.jpg")
+
+
+@pytest.mark.anyio
+async def test_get_with_safe_redirects_rejects_surrogate_location(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A garbled Location aborts the chain with a refusal and requests nothing further."""
+    _resolve_every_host_publicly(monkeypatch)
+    requested: list[str] = []
+
+    async def _fetch(url: str) -> _FakeRedirectResponse:
+        requested.append(url)
+        return _FakeRedirectResponse(302, {"location": _SURROGATE_LOCATION}, b"")
+
+    with pytest.raises(UnsafeRedirectError):
+        await _get_with_safe_redirects(_fetch, _SAFE_URL)
+
+    assert requested == [_SAFE_URL]

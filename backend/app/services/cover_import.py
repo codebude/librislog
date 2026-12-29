@@ -193,13 +193,16 @@ def _resolve_redirect(current_url: str, location: str) -> str:
     """Resolve a ``Location`` header value against *current_url*.
 
     Relative targets are allowed, as permitted by RFC 7231, and are joined
-    with the URL that produced the redirect.
+    with the URL that produced the redirect. A value that cannot be encoded,
+    such as a path carrying a lone surrogate, is refused the same way an
+    invalid URL is: ``httpx.URL`` raises ``UnicodeEncodeError`` for it, and
+    this helper only ever reports refusals as :class:`UnsafeRedirectError`.
     """
     try:
         target = httpx.URL(location)
         if target.is_relative_url:
             target = httpx.URL(current_url).join(target)
-    except httpx.InvalidURL as exc:
+    except (httpx.InvalidURL, UnicodeError) as exc:
         raise UnsafeRedirectError(f"Invalid redirect target {location!r}: {exc}") from exc
 
     return str(target)
