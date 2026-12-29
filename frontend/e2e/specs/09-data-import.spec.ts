@@ -232,6 +232,23 @@ test.describe('Data Import', () => {
 		expect(books[0].authors).toEqual(['Neil Gaiman', 'Terry Pratchett']);
 	});
 
+const CSV_PRIVATE_COVERS = `title,author,isbn,pages,status,availability,cover
+"Cover Warning One","Author One","4111111111",300,want_to_read,owned,http://192.168.1.25/covers/internal-cover.jpg
+"Cover Warning Two","Author Two","4222222222",250,want_to_read,to_acquire,ftp://covers.example.org/cover.jpg
+"Cover Warning Three","Author Three","4333333333",120,want_to_read,owned,`;
+
+/** Maps the fixed columns of CSV_PRIVATE_COVERS, including the cover column. */
+async function mapCoverColumns(page: import('@playwright/test').Page): Promise<void> {
+	await expect(page.locator('select[name="mapping-target-title"]')).toBeVisible({ timeout: 10000 });
+	await page.locator('select[name="mapping-target-title"]').selectOption('title');
+	await page.locator('select[name="mapping-target-authors"]').selectOption('author');
+	await page.locator('select[name="mapping-target-isbn"]').selectOption('isbn');
+	await page.locator('select[name="mapping-target-page_count"]').selectOption('pages');
+	await page.locator('select[name="mapping-target-reading_status"]').selectOption('status');
+	await page.locator('select[name="mapping-target-acquisition_status"]').selectOption('availability');
+	await page.locator('select[name="mapping-target-cover_url"]').selectOption('cover');
+}
+
 	test('9.7 CSV author cell with a comma stays a single author', async ({ page }) => {
 		await deleteAllBooks(page);
 		await page.goto('/data?tab=import');
@@ -274,5 +291,143 @@ test.describe('Data Import', () => {
 		expect(books).toHaveLength(1);
 		expect(books[0].authors).toEqual(['Bradbury, Ray']);
 		expect(books[0].author).toBe('Bradbury, Ray');
+	});
+
+	test('9.8 simulation warns that a private cover address will be skipped', async ({ page }) => {
+		await deleteAllBooks(page);
+		await page.goto('/data?tab=import');
+		await page.waitForTimeout(1000);
+
+		await page.locator('input[type="file"]').setInputFiles({
+			name: 'cover-warnings.csv',
+			mimeType: 'text/csv',
+			buffer: Buffer.from(CSV_PRIVATE_COVERS),
+		});
+
+		await page.locator('button').filter({ hasText: 'Parse file' }).click();
+		await page.waitForTimeout(2000);
+
+		await mapCoverColumns(page);
+
+		await page.locator('button').filter({ hasText: 'Generate' }).click();
+		await expect(page.locator('body')).toContainText(/private, internal, or unresolvable/i, { timeout: 10000 });
+
+		await page.locator('button').filter({ hasText: 'Simulate' }).click();
+		await page.waitForTimeout(2000);
+		await expect(page.locator('body')).toContainText(/private, internal, or unresolvable/i, { timeout: 10000 });
+	});
+
+	test('9.9 import result lists skipped covers by row and reason', async ({ page }) => {
+		await deleteAllBooks(page);
+		await page.goto('/data?tab=import');
+		await page.waitForTimeout(1000);
+
+		await page.locator('input[type="file"]').setInputFiles({
+			name: 'cover-warnings.csv',
+			mimeType: 'text/csv',
+			buffer: Buffer.from(CSV_PRIVATE_COVERS),
+		});
+
+		await page.locator('button').filter({ hasText: 'Parse file' }).click();
+		await page.waitForTimeout(2000);
+
+		await mapCoverColumns(page);
+
+		await page.locator('button').filter({ hasText: 'Simulate' }).click();
+		await page.waitForTimeout(2000);
+
+		await page.locator('button.btn-secondary.btn-sm').filter({ hasText: 'Import now' }).click();
+		await page.locator('dialog.modal-open .btn-secondary').filter({ hasText: 'Import now' }).waitFor({ state: 'visible', timeout: 5000 });
+		await page.locator('dialog.modal-open .btn-secondary').filter({ hasText: 'Import now' }).click();
+
+		const body = page.locator('body');
+		await expect(body).toContainText(/Import complete/i, { timeout: 15000 });
+
+		// Both covers were skipped, and the result says so apart from the failure count.
+		await expect(body.getByText('Covers skipped: 2')).toBeVisible();
+		await expect(body).toContainText(/Import complete\. Imported: 3, failed: 0/, { timeout: 5000 });
+
+		// The two refusals are named with their row and their reason.
+		await expect(body).toContainText(/Points at a private, internal, or unresolvable address/i, { timeout: 5000 });
+		await expect(body).toContainText(/Not an HTTP\(S\) URL/i, { timeout: 5000 });
+		await expect(body).toContainText('http://192.168.1.25/covers/internal-cover.jpg', { timeout: 5000 });
+		await expect(body).toContainText('ftp://covers.example.org/cover.jpg', { timeout: 5000 });
+
+		// A skipped cover costs a row its cover only: all three books exist without one.
+		const response = await page.request.get('/api/books?q=Cover%20Warning');
+		const books = (await response.json()).books;
+		expect(books).toHaveLength(3);
+		for (const book of books) {
+			expect(book.cover_url).toBeNull();
+		}
+	});
+
+	test.describe('at a 360px viewport', () => {
+		test.use({ viewport: { width: 360, height: 800 } });
+
+		// Cover cells whose values are long unbroken tokens: the panel has to wrap
+		// them, or it would push the page wider than the viewport.
+		const CSV_NARROW_COVERS = `title,author,isbn,pages,status,availability,cover
+"Narrow Viewport One","Author One","5111111111",300,want_to_read,owned,http://192.168.1.25/covers/an-extremely-long-internal-cover-path-that-keeps-going-and-going-cover-number-one.jpg
+"Narrow Viewport Two","Author Two","5222222222",250,want_to_read,to_acquire,ftp://covers.example.org/another-absurdly-long-cover-path-that-no-browser-wants-to-break-cover-number-two.jpg
+"Narrow Viewport Three","Author Three","5333333333",120,want_to_read,owned,`;
+
+		test('9.10 the skipped cover panel stays inside a 360px viewport', async ({ page }) => {
+			await deleteAllBooks(page);
+			await page.goto('/data?tab=import');
+			await page.waitForTimeout(1000);
+
+			await page.locator('input[type="file"]').setInputFiles({
+				name: 'narrow-cover-warnings.csv',
+				mimeType: 'text/csv',
+				buffer: Buffer.from(CSV_NARROW_COVERS),
+			});
+
+			await page.locator('button').filter({ hasText: 'Parse file' }).click();
+			await page.waitForTimeout(2000);
+
+			await mapCoverColumns(page);
+
+			await page.locator('button.btn-secondary.btn-sm').filter({ hasText: 'Import now' }).click();
+			await page
+				.locator('dialog.modal-open .btn-secondary')
+				.filter({ hasText: 'Import now' })
+				.waitFor({ state: 'visible', timeout: 5000 });
+			await page.locator('dialog.modal-open .btn-secondary').filter({ hasText: 'Import now' }).click();
+
+			const panel = page.locator('div.rounded-box', { hasText: 'Covers skipped' }).first();
+			await expect(panel).toBeVisible({ timeout: 30000 });
+			await expect(panel).toContainText('Covers skipped: 2');
+			// Both long values are present, so the measurement below has content that
+			// would overflow if it were not wrapped.
+			await expect(panel).toContainText('cover-number-one.jpg');
+			await expect(panel).toContainText('cover-number-two.jpg');
+
+			// Measured on the panel and everything inside it, not on the page: this
+			// card has an unrelated control that is wider than 360px on its own, and a
+			// page level scrollWidth assertion would report that instead of a regression
+			// in the warnings list.
+			const metrics = await panel.evaluate((el) => {
+				const limit = document.documentElement.clientWidth;
+				const rect = el.getBoundingClientRect();
+				let maxRight = rect.right;
+				for (const node of Array.from(el.querySelectorAll('*'))) {
+					maxRight = Math.max(maxRight, node.getBoundingClientRect().right);
+				}
+				return {
+					limit,
+					panelRight: Math.round(rect.right),
+					widestChildRight: Math.round(maxRight),
+					panelWidth: Math.round(rect.width),
+					panelScrollWidth: el.scrollWidth,
+					panelClientWidth: el.clientWidth,
+				};
+			});
+
+			expect(metrics.panelWidth).toBeGreaterThan(0);
+			expect(metrics.panelRight).toBeLessThanOrEqual(metrics.limit);
+			expect(metrics.widestChildRight).toBeLessThanOrEqual(metrics.limit);
+			expect(metrics.panelScrollWidth).toBeLessThanOrEqual(metrics.panelClientWidth);
+		});
 	});
 });
