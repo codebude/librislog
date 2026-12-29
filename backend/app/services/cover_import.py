@@ -29,6 +29,101 @@ class TooManyRedirectsError(RedirectSafetyError, ValueError):
     """Raised when a redirect chain is longer than the allowed hop budget."""
 
 
+def classify_cover_url(url: str, safety_cache: dict[str, bool] | None = None) -> CoverRefusal | None:
+    """Return the reason *url* must not be requested at all, or None if it may.
+
+    This is the pre-flight gate for a user supplied cover URL: it names the
+    refusals that are known before a request is issued, so a caller can warn
+    about them (or skip the cover) without touching the network. Everything only
+    a response can reveal, including a refused redirect, is classified by
+    :func:`~app.services.cover_storage.attempt_cover_download`.
+
+    The return value is a category. It never carries any part of *url*, so it is
+    safe to place in a response to the browser next to the value that browser
+    submitted.
+
+    Args:
+        url: The cover URL as the user supplied it.
+        safety_cache: Optional caller owned cache for the DNS dependent check,
+            keyed by :func:`_host_identity`, that is by scheme, host, port, and
+            credential presence. An import file can carry thousands of cover URLs
+            that point at a handful of hosts, and every uncached entry of the
+            address check resolves a host name, so the cache keeps that work
+            proportional to the number of distinct endpoints rather than rows. It
+            belongs to the caller, so its lifetime is one request or import run
+            and a stale address verdict never outlives the work that asked.
+
+    Returns:
+        :attr:`CoverRefusal.UNSUPPORTED_SCHEME` when the URL is not an
+        ``http(s)`` URL, :attr:`CoverRefusal.UNENCODABLE_URL` when it cannot be
+        encoded at all, :attr:`CoverRefusal.UNSAFE_ADDRESS` when it points at a
+        restricted or unresolvable target, and None when a request may be
+        issued.
+    """
+    if not is_external_cover_url(url):
+        return CoverRefusal.UNSUPPORTED_SCHEME
+
+    try:
+        url.encode()
+    except UnicodeEncodeError:
+        return CoverRefusal.UNENCODABLE_URL
+
+    host_identity = _host_identity(url)
+    if host_identity is None:
+        # Nothing about this URL survives parsing, so the address check below
+        # would refuse it anyway and there is nothing worth caching.
+        return CoverRefusal.UNSAFE_ADDRESS
+
+    if safety_cache is None:
+        if not is_safe_cover_import_url(url):
+            return CoverRefusal.UNSAFE_ADDRESS
+        return None
+
+    cached = safety_cache.get(host_identity)
+    if cached is None:
+        cached = is_safe_cover_import_url(url)
+        safety_cache[host_identity] = cached
+    return None if cached else CoverRefusal.UNSAFE_ADDRESS
+
+
+def _host_identity(url: str) -> str | None:
+    """Return the part of *url* the address check depends on, or None.
+
+    :func:`is_safe_cover_import_url` looks at the scheme, the host, the port, and
+    whether the URL carries credentials in either its user or its password part,
+    so exactly those five things form the key a verdict may be cached under.
+
+    Credential *presence* is what the gate inspects, never a credential value: the
+    value is user input that must not be carried around, and keying on it would
+    split two checks that behave identically. User and password are recorded
+    separately because the gate tests them with ``or``: a URL that carries only a
+    password, ``https://:secret@host/x.jpg``, is refused just like one with a user
+    name, and must not share a key with the clean URL for the same host and port.
+    The scheme is part of the key so the identity cannot drift if a later check
+    becomes scheme dependent. Nothing else joins the key, since every extra part
+    is one more lookup for a large import file.
+
+    A URL that cannot even be parsed to this extent has no identity to cache. An
+    unspecified port keys separately from an explicit one, which costs at most one
+    extra lookup for the same endpoint and can never reuse a verdict across
+    endpoints that differ.
+    """
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        port = parsed.port
+        has_username = bool(parsed.username)
+        has_password = bool(parsed.password)
+    except (ValueError, UnicodeError):
+        return None
+
+    if not hostname:
+        return None
+
+    scheme = (parsed.scheme or "").lower()
+    return f"{scheme}|{hostname.lower()}|{port}|user={has_username}|password={has_password}"
+
+
 def is_external_cover_url(url: str | None) -> bool:
     """Return True if *url* is a valid http:// or https:// URL."""
     return bool(url and (url.startswith("http://") or url.startswith("https://")))

@@ -757,6 +757,10 @@ def test_validate_import_cover_url_warns_on_non_url(session: Session, tmp_path: 
 
 def test_validate_import_cover_url_accepts_valid_url(session: Session, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    # The validation step now checks the cover address before it is fetched,
+    # which resolves the hostname. Keep the test hermetic by pinning DNS to a
+    # public address.
+    _resolve_every_host_publicly(monkeypatch)
     user = _create_test_user(session)
     payload = {
         "rows": [{"title": "Book", "cover": "https://example.com/cover.jpg"}],
@@ -771,6 +775,165 @@ def test_validate_import_cover_url_accepts_valid_url(session: Session, tmp_path:
         file_id, user, {"title": ImportFieldConfig(source="title"), "cover_url": ImportFieldConfig(source="cover")}, session
     )
     assert not any("cover_url" in w for w in result["warnings"])
+
+
+# ── validate_import and preview_import cover address warnings ─────────────────
+
+#: A cover cell pointing at a private host, as a spreadsheet would hold it.
+_INTERNAL_COVER: str = "http://192.168.1.20/covers/dune.jpg"
+
+
+def _write_cover_rows(user: User, file_id: str, rows: list[dict[str, Any]]) -> None:
+    """Persist a parsed upload of title plus cover rows for the preview tests."""
+    _write_cover_upload(user, file_id, rows)
+
+
+def test_validate_import_warns_on_unsafe_cover_url(session: Session, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """The simulation names the row whose cover sits on an internal host."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    _write_cover_rows(
+        user,
+        "validate_unsafe_cover",
+        [
+            {"title": "Fine", "cover": "https://covers.example.com/good.jpg"},
+            {"title": "Internal", "cover": _INTERNAL_COVER},
+        ],
+    )
+
+    result = di.validate_import(
+        file_id="validate_unsafe_cover",
+        user=user,
+        mapping={"title": ImportFieldConfig(source="title"), "cover_url": ImportFieldConfig(source="cover")},
+        session=session,
+    )
+
+    assert result["valid"] is True
+    unsafe_warnings = [w for w in result["warnings"] if "private, internal, or unresolvable" in w]
+    assert len(unsafe_warnings) == 1, result["warnings"]
+    assert unsafe_warnings[0].startswith("Row 2:")
+
+
+def test_validate_import_unsafe_cover_warning_names_no_internal_host(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """The pre-import warning quotes no address, internal or otherwise."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    _write_cover_rows(user, "validate_no_leak", [{"title": "Internal", "cover": "http://10.9.8.7/c.jpg"}])
+
+    result = di.validate_import(
+        file_id="validate_no_leak",
+        user=user,
+        mapping={"title": ImportFieldConfig(source="title"), "cover_url": ImportFieldConfig(source="cover")},
+        session=session,
+    )
+
+    assert any("private, internal, or unresolvable" in w for w in result["warnings"])
+    assert "10.9.8.7" not in json.dumps(result)
+
+
+def test_validate_import_warns_on_unresolvable_cover_host(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A cover host that does not resolve is warned about, not an error."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    import socket as socket_module
+
+    def _fail(*_args: Any, **_kwargs: Any) -> list[Any]:
+        raise socket_module.gaierror("name or service not known")
+
+    monkeypatch.setattr(cover_import.socket, "getaddrinfo", _fail)
+    user = _create_test_user(session)
+    _write_cover_rows(user, "validate_unresolved", [{"title": "Typo", "cover": "https://nope.invalid/c.jpg"}])
+
+    result = di.validate_import(
+        file_id="validate_unresolved",
+        user=user,
+        mapping={"title": ImportFieldConfig(source="title"), "cover_url": ImportFieldConfig(source="cover")},
+        session=session,
+    )
+
+    assert result["valid"] is True
+    assert any("private, internal, or unresolvable" in w for w in result["warnings"])
+
+
+def test_validate_import_resolves_a_host_once_for_repeated_cover_hosts(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """The cover address check is memoized per host, so large files stay usable."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    lookups: list[str] = []
+
+    def _counting(host: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
+        lookups.append(str(host))
+        return [(None, None, None, None, ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(cover_import.socket, "getaddrinfo", _counting)
+    user = _create_test_user(session)
+    _write_cover_rows(
+        user,
+        "validate_dns_cache",
+        [
+            {"title": "One", "cover": "https://covers.example.com/one.jpg"},
+            {"title": "Two", "cover": "https://covers.example.com/two.jpg"},
+            {"title": "Three", "cover": "https://covers.example.com/three.jpg"},
+        ],
+    )
+
+    di.validate_import(
+        file_id="validate_dns_cache",
+        user=user,
+        mapping={"title": ImportFieldConfig(source="title"), "cover_url": ImportFieldConfig(source="cover")},
+        session=session,
+    )
+
+    assert lookups == ["covers.example.com"]
+
+
+def test_preview_import_warns_on_unsafe_cover_row(session: Session, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """The per row preview flags the unsafe cover on the row that carries it."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    _write_cover_rows(
+        user,
+        "preview_unsafe_cover",
+        [
+            {"title": "Fine", "cover": "https://covers.example.com/good.jpg"},
+            {"title": "Internal", "cover": _INTERNAL_COVER},
+        ],
+    )
+
+    result = di.preview_import(
+        file_id="preview_unsafe_cover",
+        user=user,
+        mapping={"title": ImportFieldConfig(source="title"), "cover_url": ImportFieldConfig(source="cover")},
+        limit=5,
+    )
+
+    first, second = result["preview_rows"][0], result["preview_rows"][1]
+    assert first["warnings"] == []
+    assert any("private, internal, or unresolvable" in w for w in second["warnings"])
+
+
+def test_preview_import_warns_on_non_url_cover_row(session: Session, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """The per row preview keeps flagging a cover that is not an HTTP(S) URL."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    _write_cover_rows(user, "preview_non_url", [{"title": "Local", "cover": "file:///home/me/cover.jpg"}])
+
+    result = di.preview_import(
+        file_id="preview_non_url",
+        user=user,
+        mapping={"title": ImportFieldConfig(source="title"), "cover_url": ImportFieldConfig(source="cover")},
+        limit=5,
+    )
+
+    assert any("must be an HTTP(S) URL" in w for w in result["preview_rows"][0]["warnings"])
 
 
 # ── execute_import ────────────────────────────────────────────────────────────

@@ -29,8 +29,8 @@ from app.services.reading_sessions import create_initial_session
 logger = logging.getLogger(__name__)
 from app.time_utils import utcnow
 from app.services.authors import parse_authors, sync_book_authors
-from app.services.cover_import import SafeRedirectClient, is_safe_cover_import_url
-from app.services.cover_storage import attempt_cover_download
+from app.services.cover_import import SafeRedirectClient, classify_cover_url, is_safe_cover_import_url
+from app.services.cover_storage import CoverRefusal, attempt_cover_download
 from app.services.tags import sync_book_tags
 from app.services.isbn_utils import normalize_isbn
 
@@ -697,6 +697,8 @@ def validate_import(
 
     transform_cache = _build_transform_cache(mapping)
 
+    cover_safety_cache: dict[str, bool] = {}
+
     for idx, row in enumerate(rows, start=1):
         row_data = _mapped_row(row, mapping, transform_cache, {"row": idx, "total": len(rows)}, errors)
         title_value = row_data.get("title")
@@ -708,9 +710,24 @@ def validate_import(
         cover_raw = row_data.get("cover_url")
         if cover_raw:
             cover_val = str(cover_raw).strip()
-            if not (cover_val.startswith("http://") or cover_val.startswith("https://")):
+            # Warn here, before anything is fetched, so a file whose covers point
+            # at an internal host can be fixed instead of importing with covers
+            # quietly missing. Same classification the import itself uses, so the
+            # two can never disagree about which rows lose a cover.
+            refusal = classify_cover_url(cover_val, cover_safety_cache)
+            if refusal is CoverRefusal.UNSUPPORTED_SCHEME:
                 warnings.append(
                     f"Row {idx}: cover_url must be an HTTP(S) URL to an image; non-URL values will be ignored"
+                )
+            elif refusal is CoverRefusal.UNSAFE_ADDRESS:
+                warnings.append(
+                    f"Row {idx}: cover_url points at a private, internal, or unresolvable address; "
+                    "this server will not request it and the cover will be skipped"
+                )
+            elif refusal is CoverRefusal.UNENCODABLE_URL:
+                warnings.append(
+                    f"Row {idx}: cover_url contains characters that cannot be handled; "
+                    "the cover will be skipped"
                 )
 
         try:
@@ -822,6 +839,7 @@ def preview_import(
 
     transform_cache = _build_transform_cache(mapping)
     preview_rows: list[dict] = []
+    cover_safety_cache: dict[str, bool] = {}
 
     for idx, row in enumerate(rows[:limit], start=1):
         row_errors: list[str] = []
@@ -833,6 +851,26 @@ def preview_import(
         title = str(title_value).strip() if title_value is not None else ""
         if not title:
             row_errors.append("Missing required field 'title'")
+
+        cover_raw = row_data.get("cover_url")
+        if cover_raw:
+            cover_val = str(cover_raw).strip()
+            # Same pre-flight check the simulation and the import itself run, so
+            # a cover that will be skipped is visible on the row that causes it.
+            refusal = classify_cover_url(cover_val, cover_safety_cache)
+            if refusal is CoverRefusal.UNSUPPORTED_SCHEME:
+                row_warnings.append(
+                    "cover_url must be an HTTP(S) URL to an image; non-URL values will be ignored"
+                )
+            elif refusal is CoverRefusal.UNSAFE_ADDRESS:
+                row_warnings.append(
+                    "cover_url points at a private, internal, or unresolvable address; "
+                    "this server will not request it and the cover will be skipped"
+                )
+            elif refusal is CoverRefusal.UNENCODABLE_URL:
+                row_warnings.append(
+                    "cover_url contains characters that cannot be handled; the cover will be skipped"
+                )
 
         reading_status: ReadingStatus | None = None
         try:

@@ -11,6 +11,7 @@ import pytest
 
 from app.services import cover_import
 from app.services.cover_import import (
+    classify_cover_url,
     TooManyRedirectsError,
     UnsafeRedirectError,
     _get_with_safe_redirects,
@@ -573,6 +574,229 @@ async def test_get_with_safe_redirects_rejects_surrogate_location(
         await _get_with_safe_redirects(_fetch, _SAFE_URL)
 
     assert requested == [_SAFE_URL]
+
+
+# ── classify_cover_url: the pre-flight gate ───────────────────────────────────
+
+
+def test_classify_cover_url_allows_a_public_http_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plain public http(s) URL has no pre-flight refusal."""
+    _resolve_every_host_publicly(monkeypatch)
+
+    assert classify_cover_url(_SAFE_URL) is None
+
+
+def test_classify_cover_url_flags_a_relative_value_as_unsupported_scheme() -> None:
+    """A cell that is not an http(s) URL is refused without any lookup."""
+    assert classify_cover_url("/covers/local.jpg") is CoverRefusal.UNSUPPORTED_SCHEME
+    assert classify_cover_url("covers/example.com/cover.jpg") is CoverRefusal.UNSUPPORTED_SCHEME
+
+
+def test_classify_cover_url_flags_an_unencodable_value() -> None:
+    """A value the server cannot encode at all is refused before the address check."""
+    assert classify_cover_url("https://covers.example.com/\ud800.jpg") is CoverRefusal.UNENCODABLE_URL
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8000/cover.jpg",
+        "http://192.168.1.20/cover.jpg",
+        "http://169.254.169.254/latest/meta-data/cover.jpg",
+        "http://[::1]/cover.jpg",
+        "https://admin:pw@covers.example.com/cover.jpg",
+    ],
+)
+def test_classify_cover_url_flags_a_restricted_target(url: str) -> None:
+    """Loopback, private, link-local, and credentialed URLs are refused by category."""
+    assert classify_cover_url(url) is CoverRefusal.UNSAFE_ADDRESS
+
+
+def test_classify_cover_url_flags_an_unresolvable_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A host that does not resolve is the same category as a restricted one."""
+    import socket
+
+    def _fail(*_args: Any, **_kwargs: Any) -> list[Any]:
+        raise socket.gaierror("name or service not known")
+
+    monkeypatch.setattr(cover_import.socket, "getaddrinfo", _fail)
+
+    assert classify_cover_url("https://nope.invalid/cover.jpg") is CoverRefusal.UNSAFE_ADDRESS
+
+
+def test_classify_cover_url_never_returns_a_url_fragment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal is a bare category, so a caller can put it straight in a response."""
+    _resolve_every_host_publicly(monkeypatch)
+    secretish = "https://user:s3cret@internal-host.example:9090/private-path/cover.jpg"
+
+    for url in (secretish, "ftp://internal-host.example/cover.jpg", "http://10.0.0.1/c.jpg"):
+        refusal = classify_cover_url(url)
+        assert refusal is not None
+        assert str(refusal.value) in {
+            "unsupported_scheme",
+            "unencodable_url",
+            "unsafe_address",
+            "redirect_refused",
+            "fetch_failed",
+            "not_an_image",
+        }
+
+
+def test_classify_cover_url_caches_the_address_verdict_per_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One host means one lookup, however many cover URLs point at it."""
+    lookups: list[str] = []
+
+    def _counting(host: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
+        lookups.append(str(host))
+        return [(None, None, None, None, (_PUBLIC_IP, 443))]
+
+    monkeypatch.setattr(cover_import.socket, "getaddrinfo", _counting)
+    cache: dict[str, bool] = {}
+
+    for path in ("a.jpg", "b.jpg", "c.jpg"):
+        assert classify_cover_url(f"https://covers.example.com/{path}", cache) is None
+
+    assert lookups == ["covers.example.com"]
+
+
+def test_classify_cover_url_cache_keeps_refusals_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cached verdict for a restricted host refuses every later URL on it too."""
+    lookups: list[str] = []
+
+    def _private(host: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
+        lookups.append(str(host))
+        return [(None, None, None, None, ("10.0.0.1", 443))]
+
+    monkeypatch.setattr(cover_import.socket, "getaddrinfo", _private)
+    cache: dict[str, bool] = {}
+
+    assert classify_cover_url("https://intranet.example/a.jpg", cache) is CoverRefusal.UNSAFE_ADDRESS
+    assert classify_cover_url("https://intranet.example/b.jpg", cache) is CoverRefusal.UNSAFE_ADDRESS
+    assert lookups == ["intranet.example"]
+
+
+def test_classify_cover_url_cache_is_keyed_by_host_not_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two hosts cannot share one cached verdict."""
+    lookups: list[str] = []
+
+    def _counting(host: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
+        lookups.append(str(host))
+        return [(None, None, None, None, (_PUBLIC_IP, 443))]
+
+    monkeypatch.setattr(cover_import.socket, "getaddrinfo", _counting)
+    cache: dict[str, bool] = {}
+
+    assert classify_cover_url("https://one.example/a.jpg", cache) is None
+    assert classify_cover_url("https://two.example/a.jpg", cache) is None
+
+    assert lookups == ["one.example", "two.example"]
+
+
+def test_classify_cover_url_cache_separates_port_and_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host identity includes the port and credential presence, not their values."""
+    lookups: list[str] = []
+
+    def _counting(host: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
+        lookups.append(str(host))
+        return [(None, None, None, None, (_PUBLIC_IP, 443))]
+
+    monkeypatch.setattr(cover_import.socket, "getaddrinfo", _counting)
+    cache: dict[str, bool] = {}
+
+    assert classify_cover_url("https://covers.example.com/a.jpg", cache) is None
+    assert classify_cover_url("https://covers.example.com:8443/a.jpg", cache) is None
+    # Same host, different port: the verdict for one must not be reused for the
+    # other, because a host may serve a restricted service on a second port.
+    assert lookups == ["covers.example.com", "covers.example.com"]
+
+    # A URL carrying a user name is refused by the gate before it resolves
+    # anything.
+    assert classify_cover_url("https://user@covers.example.com/a.jpg", cache) is CoverRefusal.UNSAFE_ADDRESS
+
+    # A URL carrying only a password is refused by the same rule, and must not
+    # inherit the clean verdict cached above for the same host and port. Were the
+    # identity to ignore the password part, the cached True for the clean URL
+    # would be handed back and this row would be reported as fetchable, pass
+    # validation and preview without a warning, and only be refused during
+    # execution as a redirect instead of an unsafe address.
+    assert classify_cover_url("https://:secret@covers.example.com/b.jpg", cache) is CoverRefusal.UNSAFE_ADDRESS
+
+    # Neither refusal cost a lookup, and each is cached under its own key.
+    assert lookups == ["covers.example.com", "covers.example.com"]
+    assert cache["https|covers.example.com|None|user=False|password=False"] is True
+    assert cache["https|covers.example.com|None|user=True|password=False"] is False
+    assert cache["https|covers.example.com|None|user=False|password=True"] is False
+
+
+def test_classify_cover_url_cache_refused_credentials_do_not_spill_onto_the_clean_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other order: a refused password-only URL must not poison the clean one.
+
+    Same host and port, reverse order. If credential presence were absent from the
+    identity, the cached refusal would be returned for the clean URL and a
+    perfectly fetchable cover would be reported as an unsafe address and skipped.
+    """
+    lookups: list[str] = []
+
+    def _counting(host: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
+        lookups.append(str(host))
+        return [(None, None, None, None, (_PUBLIC_IP, 443))]
+
+    monkeypatch.setattr(cover_import.socket, "getaddrinfo", _counting)
+    cache: dict[str, bool] = {}
+
+    assert classify_cover_url("https://:secret@covers.example.com/a.jpg", cache) is CoverRefusal.UNSAFE_ADDRESS
+    assert lookups == []
+
+    assert classify_cover_url("https://covers.example.com/b.jpg", cache) is None
+    assert lookups == ["covers.example.com"]
+
+
+def test_classify_cover_url_cache_separates_schemes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``http`` and ``https`` for one host do not share a verdict.
+
+    Nothing today makes the gate scheme dependent beyond the http(s) acceptance, so
+    this costs one extra lookup per host and pins the identity against drift: a
+    check that later cares about the scheme must not find a verdict cached by the
+    other one.
+    """
+    lookups: list[str] = []
+
+    def _counting(host: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
+        lookups.append(str(host))
+        return [(None, None, None, None, (_PUBLIC_IP, 443))]
+
+    monkeypatch.setattr(cover_import.socket, "getaddrinfo", _counting)
+    cache: dict[str, bool] = {}
+
+    assert classify_cover_url("http://covers.example.com/a.jpg", cache) is None
+    assert classify_cover_url("https://covers.example.com/a.jpg", cache) is None
+
+    assert lookups == ["covers.example.com", "covers.example.com"]
+    assert set(cache) == {
+        "http|covers.example.com|None|user=False|password=False",
+        "https|covers.example.com|None|user=False|password=False",
+    }
+
+
+def test_host_identity_never_carries_a_credential_value() -> None:
+    """The cache key records that credentials exist, never what they are."""
+    identity = cover_import._host_identity("https://jane:s3cr3t-pass@covers.example.com:8443/a.jpg")
+
+    assert identity == "https|covers.example.com|8443|user=True|password=True"
+    assert "s3cr3t-pass" not in identity
+    assert "jane" not in identity
 
 
 def test_redirect_safety_errors_are_the_classified_family() -> None:
