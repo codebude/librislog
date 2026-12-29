@@ -35,9 +35,11 @@ def is_external_cover_url(url: str | None) -> bool:
 
 
 def is_safe_cover_import_url(url: str) -> bool:
-    """Validate that *url* does not point to a private or loopback address.
+    """Validate that *url* resolves only to globally routable public addresses.
 
     Performs both direct IP checks and DNS resolution to prevent SSRF attacks.
+    Any address that is not publicly routable is refused, including private,
+    loopback, link-local, and the carrier-grade-shared range ``100.64.0.0/10``.
 
     The check is total: an input it can not classify, such as a malformed port
     or a host name that can not be IDNA-encoded, is refused with ``False``
@@ -100,15 +102,41 @@ def _resolves_to_unrestricted_host(hostname: str, port: int | None) -> bool:
     return True
 
 
+#: Non-global IPv6 ranges that :attr:`ipaddress.IPv6Address.is_global` still
+#: reports as global in CPython 3.14, so they need their own refusal. Site-local
+#: (RFC 4193, deprecated by RFC 3879) was removed from ``is_private`` upstream
+#: but is not publicly routable either.
+_NON_GLOBAL_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("fec0::/10"),
+)
+
+
 def _is_restricted_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if the IP address is a restricted/private range."""
+    """Return True unless *ip* is a globally routable public address.
+
+    The check refuses every address that is not actually reachable on the
+    public internet, not just the explicitly enumerated categories. Besides
+    the private, loopback, link-local, reserved, multicast and unspecified
+    ranges this covers everything ``ipaddress`` does not consider globally
+    routable, notably the carrier-grade-shared range ``100.64.0.0/10`` used
+    by Tailscale node addresses and by some cloud provider metadata services
+    (e.g. Alibaba Cloud's ``100.100.100.200``), as well as the deprecated
+    IPv6 site-local range ``fec0::/10``. Covers hosted on such addresses are
+    refused deliberately.
+
+    Both the IP-literal path and the DNS-resolved path of
+    :func:`is_safe_cover_import_url` funnel through here, so the rule is
+    stated exactly once.
+    """
     return (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_reserved
         or ip.is_multicast
         or ip.is_unspecified
+        or any(ip in network for network in _NON_GLOBAL_IPV6_NETWORKS)
     )
 
 

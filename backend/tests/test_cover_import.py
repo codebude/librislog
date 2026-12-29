@@ -161,6 +161,60 @@ def test_is_safe_cover_import_url_refuses_private_host_with_valid_port(
     assert is_safe_cover_import_url("https://internal.example.com:8443/cover.jpg") is False
 
 
+# ── non-globally-routable address ranges ──────────────────────────────────────
+
+
+def test_is_safe_cover_import_url_refuses_cgnat_literals() -> None:
+    """Carrier-grade-shared 100.64.0.0/10 is refused: it is not publicly routable.
+
+    The range holds Tailscale node addresses and, at 100.100.100.200, the
+    Alibaba Cloud metadata endpoint.
+    """
+    assert is_safe_cover_import_url("http://100.64.0.1/cover.jpg") is False
+    assert is_safe_cover_import_url("http://100.100.100.200/latest/meta-data/") is False
+    assert is_safe_cover_import_url("http://100.127.255.255/cover.jpg") is False
+
+
+def test_is_safe_cover_import_url_refuses_host_resolving_into_cgnat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A name that resolves into the CGNAT range is refused through the DNS path."""
+    monkeypatch.setattr(
+        cover_import.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(None, None, None, None, ("100.100.100.200", 443))],
+    )
+    assert is_safe_cover_import_url("https://tailscale-peer.example/cover.jpg") is False
+
+
+@pytest.mark.parametrize(
+    "non_global_v6_url",
+    [
+        "http://[fec0::1]/cover.jpg",  # deprecated site-local: is_global is True for it
+        "http://[fec0:ffff::]/cover.jpg",
+        "http://[fc00::1]/cover.jpg",  # ULA
+        "http://[fe80::1]/cover.jpg",  # link-local
+        "http://[2001:db8::1]/cover.jpg",  # documentation
+    ],
+)
+def test_is_safe_cover_import_url_refuses_non_global_ipv6(non_global_v6_url: str) -> None:
+    """IPv6 addresses that are not globally routable are refused, site-local included."""
+    assert is_safe_cover_import_url(non_global_v6_url) is False
+
+
+@pytest.mark.parametrize(
+    "public_url",
+    [
+        "http://93.184.216.34/cover.jpg",  # public IPv4
+        "http://[2606:4700:4700::1111]/cover.jpg",  # public IPv6
+        "http://[::ffff:93.184.216.34]/cover.jpg",  # IPv4-mapped public IPv6 literal
+    ],
+)
+def test_is_safe_cover_import_url_still_accepts_public_addresses(public_url: str) -> None:
+    """Globally routable literals stay accepted, so a future tightening is caught here."""
+    assert is_safe_cover_import_url(public_url) is True
+
+
 # ── redirect handling ────────────────────────────────────────────────────────
 
 _PUBLIC_IP: str = "93.184.216.34"
