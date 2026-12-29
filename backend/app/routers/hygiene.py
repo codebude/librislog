@@ -10,7 +10,7 @@ from sqlmodel import Session, col, func, select, update as sqlmodel_update
 from app.auth import require_user
 from app.config import settings
 from app.database import get_session
-from app.models import Book, BookAuthor, User
+from app.models import Book, BookAuthor, Medium, User
 from app.schemas import (
     HygieneAttribute,
     HygieneBatchUpdateRequest,
@@ -27,6 +27,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/hygiene", tags=["hygiene"])
 
 _MAX_BATCH_SIZE = 500
+
+# SQLite stores integers as signed 64-bit. A larger page_count would turn the
+# bulk write into an OverflowError and a broad database-error 500, so the
+# page_count branch refuses out-of-range integers with its ordinary 422.
+_SQLITE_MAX_INT = 2**63 - 1
 
 
 def _missing_condition(attr: HygieneAttribute):
@@ -191,7 +196,7 @@ async def batch_update(
         if req.value is not None:
             try:
                 val = int(str(req.value))
-                if val < 1:
+                if val < 1 or val > _SQLITE_MAX_INT:
                     raise ValueError
             except (ValueError, TypeError):
                 raise HTTPException(
@@ -208,6 +213,28 @@ async def batch_update(
                     detail="Language must be a 2-letter ISO code (for example: EN, DE, FR)",
                 )
             req.value = val
+    elif req.field == HygieneAttribute.medium:
+        if req.value is not None:
+            raw = str(req.value).strip()
+            if not raw:
+                raise HTTPException(
+                    status_code=422,
+                    detail="medium must not be empty",
+                )
+            try:
+                medium = Medium(raw)
+            except ValueError:
+                # The frontend maps this detail verbatim through
+                # BACKEND_ERROR_MAP; the member .value fields (never .name or
+                # str(member)) and the trailing period are load-bearing.
+                choices = ", ".join(member.value for member in Medium)
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Medium must be one of: {choices}.",
+                )
+            # Store the resolved member so the skip comparison below matches
+            # the enum value already held by correct rows.
+            req.value = medium
     elif req.field == HygieneAttribute.cover_url:
         if req.value is not None:
             url = str(req.value).strip()

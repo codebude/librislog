@@ -3,6 +3,7 @@
 import pytest
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
+from sqlalchemy import text
 from sqlmodel import Session, col, select
 
 from app.models import Author, Book, BookAuthor, Medium, ReadingStatus, User
@@ -327,6 +328,32 @@ class TestBatchUpdate:
         session.refresh(b1)
         assert b1.page_count == 250
 
+    def test_batch_update_page_count_beyond_sqlite_range(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """A page count beyond SQLite's signed 64-bit range is a 422, not a 500.
+
+        Since #157 is fixed the browser can deliver such a digit string; the
+        bulk write used to overflow the INTEGER column and surface the broad
+        database-error 500. The existing detail string must be reused so no new
+        message reaches the frontend, and the library reads fine afterwards.
+        """
+        b1 = _create_book(session, 1, title="B1", page_count=0)
+
+        resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": [b1.id],
+            "field": "page_count",
+            "value": 99999999999999999999,
+        })
+        assert resp.status_code == 422
+        assert resp.json()["detail"] == "page_count must be a positive integer"
+
+        session.refresh(b1)
+        assert b1.page_count == 0
+
+        resp = client.get("/api/books")
+        assert resp.status_code == 200
+
     def test_batch_update_cover_url_valid(self, client: TestClient, session: Session, monkeypatch) -> None:
         """Valid external cover URL is downloaded and stored as local path."""
         async def _fake_download(url: str, covers_dir: str, http_client: object, user_id: int) -> str:
@@ -462,6 +489,176 @@ class TestBatchUpdate:
         })
         assert resp.status_code == 500
         assert resp.json()["detail"] == "Batch update failed due to a database error"
+
+
+def _raw_medium(session: Session, book_id: int) -> object:
+    """Read ``book.medium`` straight from the column, bypassing the ORM enum."""
+    return session.connection().execute(
+        text("SELECT medium FROM book WHERE id = :id"), {"id": book_id}
+    ).scalar()
+
+
+class TestBatchUpdateMedium:
+    """Batch medium updates validate against the Medium enum (issue #156)."""
+
+    INVALID_DETAIL = (
+        "Medium must be one of: Print, eBook, Audiobook, "
+        "Comic / Graphic Novel, Magazine / Newspaper."
+    )
+
+    @pytest.mark.parametrize(
+        ("sent", "member"),
+        [
+            ("Print", Medium.print),
+            ("eBook", Medium.ebook),
+            ("Audiobook", Medium.audiobook),
+            ("Comic / Graphic Novel", Medium.comic_graphic_novel),
+            ("Magazine / Newspaper", Medium.magazine_newspaper),
+            ("print", Medium.print),
+            ("ebook", Medium.ebook),
+            ("audiobook", Medium.audiobook),
+            ("comic_graphic_novel", Medium.comic_graphic_novel),
+            ("magazine_newspaper", Medium.magazine_newspaper),
+        ],
+    )
+    def test_batch_update_medium_accepts_all_valid_values(
+        self, client: TestClient, session: Session, sent: str, member: Medium
+    ) -> None:
+        """Pin (green before the fix): display values and enum keys are accepted.
+
+        The API must report the medium and the column must hold the enum name.
+        """
+        book = _create_book(session, 1, title="Medium Target", medium=None)
+
+        resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": [book.id],
+            "field": "medium",
+            "value": sent,
+        })
+        assert resp.status_code == 200
+        assert resp.json()["updated"] == 1
+
+        session.refresh(book)
+        assert book.medium == member
+        assert _raw_medium(session, book.id) == member.name
+
+        resp = client.get(f"/api/books/{book.id}")
+        assert resp.status_code == 200
+        assert resp.json()["medium"] == member.value
+
+    def test_batch_update_medium_invalid_value_rejected(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """Regression test for #156: an unknown medium is a 422, not a poison pill.
+
+        Before the fix this wrote the string into the enum column (200), and
+        every later read of the Book model raised LookupError (500).
+        """
+        b1 = _create_book(session, 1, title="B1", medium=Medium.print)
+        b2 = _create_book(session, 1, title="B2", medium=Medium.ebook)
+
+        resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": [b1.id, b2.id],
+            "field": "medium",
+            "value": "Stupid-medium",
+        })
+        assert resp.status_code == 422
+        assert resp.json()["detail"] == self.INVALID_DETAIL
+
+        assert _raw_medium(session, b1.id) == "print"
+        assert _raw_medium(session, b2.id) == "ebook"
+
+        resp = client.get("/api/books")
+        assert resp.status_code == 200
+
+    @pytest.mark.parametrize("value", ["", "   ", 350])
+    def test_batch_update_medium_empty_or_numeric_rejected(
+        self, client: TestClient, session: Session, value: object
+    ) -> None:
+        """Empty, whitespace-only, and integer mediums are 422s; the value stays."""
+        book = _create_book(session, 1, title="B1", medium=Medium.print)
+
+        resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": [book.id],
+            "field": "medium",
+            "value": value,
+        })
+        assert resp.status_code == 422
+        assert _raw_medium(session, book.id) == "print"
+
+    def test_batch_update_medium_strips_whitespace(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """A padded display value resolves to the enum member."""
+        book = _create_book(session, 1, title="B1", medium=None)
+
+        resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": [book.id],
+            "field": "medium",
+            "value": " Print ",
+        })
+        assert resp.status_code == 200
+        session.refresh(book)
+        assert book.medium == Medium.print
+        assert _raw_medium(session, book.id) == "print"
+
+    def test_batch_update_medium_null_clears(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """Pin: value null clears the medium. API-only, unreachable from the UI.
+
+        The batch bar's medium select treats its empty option as a placeholder,
+        never as a mass clear.
+        """
+        book = _create_book(session, 1, title="B1", medium=Medium.print)
+
+        resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": [book.id],
+            "field": "medium",
+            "value": None,
+        })
+        assert resp.status_code == 200
+        session.refresh(book)
+        assert book.medium is None
+        assert _raw_medium(session, book.id) is None
+
+    def test_batch_update_medium_key_form_already_matching_skipped(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """An enum-key value that already matches is reported as skipped.
+
+        Before the fix the raw key string never compared equal to the stored
+        enum member, so already-correct rows were rewritten (updated == 1).
+        """
+        book = _create_book(session, 1, title="B1", medium=Medium.ebook)
+
+        resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": [book.id],
+            "field": "medium",
+            "value": "ebook",
+        })
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["updated"] == 0
+        assert data["skipped"] == 1
+        assert book.id in data["skipped_ids"]
+
+    def test_batch_update_medium_display_form_already_matching_skipped(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """Pin (green before the fix): the display-form variant also skips."""
+        book = _create_book(session, 1, title="B1", medium=Medium.ebook)
+
+        resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": [book.id],
+            "field": "medium",
+            "value": "eBook",
+        })
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["updated"] == 0
+        assert data["skipped"] == 1
+        assert book.id in data["skipped_ids"]
 
 
 class TestListMissingEdgeCases:
