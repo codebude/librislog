@@ -29,7 +29,7 @@ from app.services.reading_sessions import create_initial_session
 logger = logging.getLogger(__name__)
 from app.time_utils import utcnow
 from app.services.authors import parse_authors, sync_book_authors
-from app.services.cover_import import SafeRedirectClient, classify_cover_url, is_safe_cover_import_url
+from app.services.cover_import import SafeRedirectClient, classify_cover_url
 from app.services.cover_storage import CoverRefusal, attempt_cover_download
 from app.services.tags import sync_book_tags
 from app.services.isbn_utils import normalize_isbn
@@ -123,6 +123,95 @@ def _format_value_error(field: str, expected: str, value: object, hint: str | No
     if hint:
         return f"{message} Hint: {hint}."
     return message
+
+
+#: Upper bound on the cover warnings the completion event carries. An import
+#: file can name a refused cover on every row, and the completion payload is
+#: built in one piece and parsed by the browser in one go, so the list is capped
+#: and the number of entries left out is reported separately. The cap is pinned
+#: by ``test_cover_warning_collector_default_cap_is_fifty``; the frontend renders
+#: whatever arrives and adds the omitted count to its own total.
+MAX_COVER_WARNINGS: int = 50
+
+
+class CoverWarningCollector:
+    """Bounded collection of cover refusals for one import run.
+
+    A refused cover is not a failed row: the book is imported and only its
+    cover is missing, so refusals are counted and reported apart from
+    ``failed``. The entries are deliberately narrow.
+
+    Security note: ``url`` is the value read out of the user's own file, echoed
+    back to the browser that submitted it. Nothing learned during the attempt is
+    ever added: no redirect target, no resolved address, no response header. A
+    public host that redirects into a private network is reported as
+    :attr:`CoverRefusal.REDIRECT_REFUSED` and the hop it pointed at stays in the
+    server log, where the request originated, and never travels back.
+    """
+
+    #: Longest cover URL that reaches the wire, ellipsis included. Cell values are
+    #: unbounded, the payload is not, so the bound is on the reported string rather
+    #: than on the retained prefix.
+    _MAX_URL_CHARS: int = 300
+
+    #: Marks a truncated value, and is counted against :attr:`_MAX_URL_CHARS`.
+    _TRUNCATION_MARK: str = "..."
+
+    def __init__(self, limit: int = MAX_COVER_WARNINGS) -> None:
+        self._limit = limit
+        self._entries: list[dict[str, object]] = []
+        self._omitted = 0
+
+    def add(self, row: int, url: str, reason: CoverRefusal) -> None:
+        """Record that row *row* lost its cover to *reason*.
+
+        Args:
+            row: One-based row number, as shown everywhere else in the import.
+            url: The cover value the user submitted for that row, reported through
+                :meth:`_reported_url`.
+            reason: Category of the refusal, never a description of the response.
+        """
+        if len(self._entries) >= self._limit:
+            self._omitted += 1
+            return
+        self._entries.append({"row": row, "reason": reason.value, "url": self._reported_url(url)})
+
+    @classmethod
+    def _reported_url(cls, url: str) -> str:
+        """Return *url* as reported, cut to at most :attr:`_MAX_URL_CHARS` characters.
+
+        The cut keeps the leading :attr:`_MAX_URL_CHARS` minus the length of
+        :attr:`_TRUNCATION_MARK` characters and marks it with the ellipsis, so the
+        reported string itself never exceeds the bound and a reader can tell a
+        shortened value from a complete one.
+        """
+        if len(url) <= cls._MAX_URL_CHARS:
+            return url
+        keep = cls._MAX_URL_CHARS - len(cls._TRUNCATION_MARK)
+        return f"{url[:keep]}{cls._TRUNCATION_MARK}"
+
+    @property
+    def entries(self) -> list[dict[str, object]]:
+        """The warnings to report, at most ``limit`` of them."""
+        return self._entries
+
+    @property
+    def omitted(self) -> int:
+        """How many refusals the capped list leaves out."""
+        return self._omitted
+
+    @property
+    def count(self) -> int:
+        """Total number of refused covers, capped list not withstanding."""
+        return len(self._entries) + self._omitted
+
+    def as_event_fields(self) -> dict[str, object]:
+        """Render the collection as fields of the ``complete`` event."""
+        return {
+            "covers_skipped": self.count,
+            "cover_warnings": self._entries,
+            "cover_warnings_omitted": self._omitted,
+        }
 
 
 def compute_schema_fingerprint(source_fields: list[str]) -> str:
@@ -970,6 +1059,8 @@ async def execute_import(
     imported = 0
     failed = 0
     failures: list[dict] = []
+    cover_warnings = CoverWarningCollector(MAX_COVER_WARNINGS)
+    cover_safety_cache: dict[str, bool] = {}
 
     yield {"event": "start", "total_rows": total}
 
@@ -1058,17 +1149,30 @@ async def execute_import(
                     # and reject targets that resolve to a loopback, private,
                     # link-local, or otherwise restricted address. A refused or
                     # unfetchable cover only loses that row's cover, it never
-                    # fails the row or aborts the import.
-                    if not (
-                        cover_candidate.startswith("http://") or cover_candidate.startswith("https://")
-                    ):
-                        logger.warning("Skipping cover URL with a disallowed scheme: %s", cover_candidate)
-                    elif not is_safe_cover_import_url(cover_candidate):
-                        logger.warning("Skipping cover URL for unsafe address: %s", cover_candidate)
+                    # fails the row or aborts the import. The refusal is recorded
+                    # as a category, and the URL echoed back is the one read out
+                    # of this row, never one learned from a response.
+                    refusal = classify_cover_url(cover_candidate, cover_safety_cache)
+                    if refusal is not None:
+                        logger.warning(
+                            "Skipping cover URL refused before it was requested (%s): %s",
+                            refusal.value,
+                            cover_candidate,
+                        )
+                        cover_warnings.add(idx, cover_candidate, refusal)
                     else:
-                        outcome = await attempt_cover_download(cover_candidate, settings.covers_dir, fetcher, user.id)
+                        outcome = await attempt_cover_download(
+                            cover_candidate, settings.covers_dir, fetcher, user.id
+                        )
                         if outcome.stored:
                             cover_url = f"/api/covers/{outcome.filename}"
+                        elif outcome.reason is not None:
+                            logger.warning(
+                                "Skipping cover URL that could not be downloaded (%s): %s",
+                                outcome.reason.value,
+                                cover_candidate,
+                            )
+                            cover_warnings.add(idx, cover_candidate, outcome.reason)
 
                 page_count = _parse_int(row_data.get("page_count"), "page_count")
                 book = Book(
@@ -1155,6 +1259,7 @@ async def execute_import(
         "imported": imported,
         "failed": failed,
         "failures": failures,
+        **cover_warnings.as_event_fields(),
     }
 
 

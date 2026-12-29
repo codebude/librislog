@@ -1783,6 +1783,547 @@ async def test_execute_import_rolls_back_nothing_for_unencodable_cover_url(
     assert fake.requested == [good_url], "the unencodable cover URL must never be requested"
 
 
+# ── execute_import cover warnings (user visible refusals) ─────────────────────
+
+#: A public cover URL that redirects into the private network. The target is the
+#: secret the tests below guard: it is learned from a response header and is
+#: never allowed to travel back to the browser.
+_PRIVATE_REDIRECT_TARGET: str = "http://127.0.0.1:8000/internal-cover.jpg"
+
+#: The public URL a row's cover cell holds in the redirect tests.
+_PUBLIC_COVER_URL: str = "https://covers.example.com/public.jpg"
+
+
+def _warning_pairs(complete: dict[str, Any]) -> list[tuple[int, str]]:
+    """(row, reason) of every cover warning in a ``complete`` event."""
+    return [(warning["row"], warning["reason"]) for warning in complete["cover_warnings"]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("import_mode", ["continue_on_error", "rollback_all"])
+async def test_execute_import_reports_unsafe_address_cover_warning(
+    session: Session,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    import_mode: str,
+) -> None:
+    """A cover pointing at an internal address warns with its row and category."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    internal_url = "http://192.168.1.20/covers/x.jpg"
+    _write_cover_upload(
+        user,
+        "warn_unsafe",
+        [
+            {"title": "Fine", "cover": "https://covers.example.org/good.jpg"},
+            {"title": "Internal", "cover": internal_url},
+        ],
+    )
+    fake = _FakeRedirectClient({"https://covers.example.org/good.jpg": _image()})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_unsafe", user, session, import_mode)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert _warning_pairs(complete) == [(2, "unsafe_address")]
+    assert complete["covers_skipped"] == 1
+    assert complete["cover_warnings_omitted"] == 0
+    # The entry names the value the user submitted, never anything else.
+    assert complete["cover_warnings"][0]["url"] == internal_url
+    assert complete["imported"] == 2
+    assert complete["failed"] == 0
+    assert fake.requested == ["https://covers.example.org/good.jpg"]
+
+
+@pytest.mark.anyio
+async def test_execute_import_reports_unsupported_scheme_cover_warning(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A non HTTP(S) cover value is reported as an unsupported scheme."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    _write_cover_upload(user, "warn_scheme", [{"title": "Book", "cover": "ftp://covers.example.com/c.jpg"}])
+    fake = _FakeRedirectClient({})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_scheme", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert _warning_pairs(complete) == [(1, "unsupported_scheme")]
+    assert complete["covers_skipped"] == 1
+    assert complete["failed"] == 0
+    assert fake.requested == []
+
+
+@pytest.mark.anyio
+async def test_execute_import_reports_unencodable_url_cover_warning(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A cover value that cannot be encoded is reported as an unencodable URL."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    surrogate_url = "https://covers.example.com/\ud800.jpg"
+    _write_cover_upload(user, "warn_unencodable", [{"title": "Book", "cover": surrogate_url}])
+    fake = _FakeRedirectClient({})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_unencodable", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert _warning_pairs(complete) == [(1, "unencodable_url")]
+    assert complete["failed"] == 0
+    assert fake.requested == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "redirect_target",
+    [
+        _PRIVATE_REDIRECT_TARGET,
+        "http://169.254.169.254/latest/meta-data/cover.jpg",
+        "file:///etc/passwd",
+    ],
+)
+async def test_execute_import_reports_redirect_refused_cover_warning(
+    session: Session,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    redirect_target: str,
+) -> None:
+    """A refused redirect hop is reported as redirect_refused on its own row."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    _write_cover_upload(user, "warn_redirect", [{"title": "Book", "cover": _PUBLIC_COVER_URL}])
+    fake = _FakeRedirectClient({_PUBLIC_COVER_URL: _redirect(redirect_target)})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_redirect", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert _warning_pairs(complete) == [(1, "redirect_refused")]
+    assert complete["cover_warnings"][0]["url"] == _PUBLIC_COVER_URL
+    assert complete["failed"] == 0
+    assert complete["imported"] == 1
+    assert fake.requested == [_PUBLIC_COVER_URL]
+
+
+@pytest.mark.anyio
+async def test_execute_import_reports_redirect_budget_as_redirect_refused(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A chain over the hop budget is reported as redirect_refused."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    urls = [f"https://covers.example.com/hop-{index}.jpg" for index in range(_MAX_REDIRECT_HOPS + 2)]
+    routes = {url: _redirect(urls[i + 1]) for i, url in enumerate(urls[:-1])}
+    routes[urls[-1]] = _image()
+    _write_cover_upload(user, "warn_chain", [{"title": "Book", "cover": urls[0]}])
+    fake = _FakeRedirectClient(routes)
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_chain", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert _warning_pairs(complete) == [(1, "redirect_refused")]
+    assert complete["failed"] == 0
+
+
+@pytest.mark.anyio
+async def test_execute_import_reports_fetch_failed_cover_warning(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """An HTTP error on a public cover host is reported as fetch_failed."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    missing_url = "https://covers.example.com/gone.jpg"
+    _write_cover_upload(user, "warn_fetch", [{"title": "Book", "cover": missing_url}])
+    fake = _FakeRedirectClient({missing_url: _FakeRedirectResponse(404, {}, b"")})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_fetch", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert _warning_pairs(complete) == [(1, "fetch_failed")]
+    assert complete["failed"] == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "response",
+    [
+        _FakeRedirectResponse(200, {"content-type": "text/html"}, b"<html>not an image</html>" * 500),
+        _FakeRedirectResponse(200, {"content-type": "image/jpeg"}, b"tiny"),
+    ],
+    ids=["not-an-image-content-type", "too-small-to-be-a-cover"],
+)
+async def test_execute_import_reports_not_an_image_cover_warning(
+    session: Session,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    response: _FakeRedirectResponse,
+) -> None:
+    """A usable-looking URL that does not deliver an image warns as not_an_image."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    bad_url = "https://covers.example.com/not-an-image"
+    _write_cover_upload(user, "warn_image", [{"title": "Book", "cover": bad_url}])
+    fake = _FakeRedirectClient({bad_url: response})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_image", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert _warning_pairs(complete) == [(1, "not_an_image")]
+    assert complete["failed"] == 0
+    assert _stored_cover_names(tmp_path) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("import_mode", ["continue_on_error", "rollback_all"])
+async def test_execute_import_cover_warnings_never_fail_a_row(
+    session: Session,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    import_mode: str,
+) -> None:
+    """Every warning category leaves ``failed`` and ``failures`` untouched."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    rows = [
+        {"title": "Unsafe", "cover": "http://10.0.0.5/cover.jpg"},
+        {"title": "Scheme", "cover": "ftp://covers.example.com/c.jpg"},
+        {"title": "Redirect", "cover": _PUBLIC_COVER_URL},
+        {"title": "Fetch", "cover": "https://covers.example.com/gone.jpg"},
+        {"title": "Image", "cover": "https://covers.example.com/not-an-image"},
+    ]
+    _write_cover_upload(user, "warn_no_failure", rows)
+    fake = _FakeRedirectClient(
+        {
+            _PUBLIC_COVER_URL: _redirect(_PRIVATE_REDIRECT_TARGET),
+            "https://covers.example.com/gone.jpg": _FakeRedirectResponse(500, {}, b""),
+            "https://covers.example.com/not-an-image": _FakeRedirectResponse(
+                200, {"content-type": "text/html"}, b"nope" * 5000
+            ),
+        }
+    )
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_no_failure", user, session, import_mode)
+
+    assert [e["event"] for e in events if e["event"] == "error"] == []
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 5
+    assert complete["failed"] == 0
+    assert complete["failures"] == []
+    assert complete["covers_skipped"] == 5
+    assert _warning_pairs(complete) == [
+        (1, "unsafe_address"),
+        (2, "unsupported_scheme"),
+        (3, "redirect_refused"),
+        (4, "fetch_failed"),
+        (5, "not_an_image"),
+    ]
+    # No cover was stored for any of the five refused rows.
+    assert _stored_cover_names(tmp_path) == []
+    assert all(book.cover_url is None for book in _books_by_title(session, user).values())
+
+
+@pytest.mark.anyio
+async def test_execute_import_caps_cover_warnings_and_counts_omitted(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """The warning list stops at the cap and reports how many were left out."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    monkeypatch.setattr(di, "MAX_COVER_WARNINGS", 3)
+    user = _create_test_user(session)
+    rows = [{"title": f"Book {index}", "cover": f"http://10.0.0.{index}/cover.jpg"} for index in range(1, 8)]
+    _write_cover_upload(user, "warn_cap", rows)
+    fake = _FakeRedirectClient({})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_cap", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert [warning["row"] for warning in complete["cover_warnings"]] == [1, 2, 3]
+    assert complete["cover_warnings_omitted"] == 4
+    assert complete["covers_skipped"] == 7
+    assert complete["imported"] == 7
+    assert complete["failed"] == 0
+    assert fake.requested == []
+
+
+@pytest.mark.anyio
+async def test_execute_import_truncates_long_cover_values_in_warnings(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A single enormous cell cannot inflate the completion payload."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    long_url = "https://covers.example.com/" + "a" * 5_000
+    _write_cover_upload(user, "warn_long", [{"title": "Book", "cover": long_url}])
+    fake = _FakeRedirectClient({long_url: _FakeRedirectResponse(404, {}, b"")})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_long", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    reported = complete["cover_warnings"][0]["url"]
+    # The bound is on the string that reaches the wire, ellipsis included.
+    assert len(reported) <= di.CoverWarningCollector._MAX_URL_CHARS == 300
+    assert reported.endswith("...")
+    assert reported.startswith("https://covers.example.com/aaa")
+
+
+@pytest.mark.anyio
+async def test_execute_import_warnings_never_leak_a_redirect_target(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Security: an internal hop is never named in the completion event.
+
+    This is the leak the whole warning shape has to avoid. Cover URLs on public
+    hosts redirect into a private network and into a name the resolver points at
+    loopback, which is exactly what the hop by hop revalidation discovers and
+    refuses. The user's own value may be named back to them, the hop is not, and
+    neither is any address the server resolved on the way.
+    """
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_hosts_publicly_except(monkeypatch, {"internal-metadata.example": "127.0.0.1"})
+    user = _create_test_user(session)
+    metadata_target = "http://169.254.169.254/secret-internal-cover.jpg"
+    private_target = "http://10.1.2.3:8080/secret-internal-cover.jpg"
+    resolved_target = "http://internal-metadata.example:9999/secret-internal-cover.jpg"
+    second_public = "https://other.example.com/cover.jpg"
+    third_public = "https://more.example.net/cover.jpg"
+    _write_cover_upload(
+        user,
+        "warn_no_leak",
+        [
+            {"title": "Metadata hop", "cover": _PUBLIC_COVER_URL},
+            {"title": "Private hop", "cover": second_public},
+            {"title": "Resolved hop", "cover": third_public},
+        ],
+    )
+    fake = _FakeRedirectClient(
+        {
+            _PUBLIC_COVER_URL: _redirect(metadata_target),
+            second_public: _redirect(private_target),
+            third_public: _redirect(resolved_target),
+        }
+    )
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_no_leak", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    serialized = json.dumps(complete)
+    forbidden = [
+        "169.254.169.254",
+        "10.1.2.3",
+        "internal-metadata.example",
+        "127.0.0.1",
+        "secret-internal-cover.jpg",
+        ":8080",
+        ":9999",
+    ]
+    for leak in forbidden:
+        assert leak not in serialized, f"{leak!r} reached the completion payload"
+
+    # And the entries themselves stay narrow: row, category, and the value the
+    # user submitted for that row. Nothing else, in any key, at any size.
+    for warning in complete["cover_warnings"]:
+        assert sorted(warning) == ["reason", "row", "url"]
+    assert [warning["url"] for warning in complete["cover_warnings"]] == [
+        _PUBLIC_COVER_URL,
+        second_public,
+        third_public,
+    ]
+    assert [warning["reason"] for warning in complete["cover_warnings"]] == [
+        "redirect_refused",
+        "redirect_refused",
+        "redirect_refused",
+    ]
+
+
+def _resolve_hosts_publicly_except(monkeypatch: MonkeyPatch, restricted: dict[str, str]) -> None:
+    """Resolve *restricted* host names to the given addresses, everything else public.
+
+    ``cover_import.socket`` is the ``socket`` module itself, so patching the
+    attribute on it is patching the resolver the safety gate calls.
+    """
+
+    def _fake_getaddrinfo(host: Any, *_args: Any, **_kwargs: Any) -> list[Any]:
+        address = restricted.get(str(host)) or _PUBLIC_IP
+        return [(None, None, None, None, (address, 443))]
+
+    monkeypatch.setattr(cover_import.socket, "getaddrinfo", _fake_getaddrinfo)
+
+
+@pytest.mark.anyio
+async def test_execute_import_resolved_addresses_never_reach_warnings(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Security: a DNS answer the server learned is not echoed back either.
+
+    The hostname is public, its address is not: the resolver is pinned to hand
+    back a loopback address, which the safety gate refuses before any request.
+    The resolved address must stay in the server log.
+    """
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    monkeypatch.setattr(
+        cover_import.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(None, None, None, None, ("127.0.0.1", 443))],
+    )
+    user = _create_test_user(session)
+    _write_cover_upload(user, "warn_no_leak_dns", [{"title": "Book", "cover": _PUBLIC_COVER_URL}])
+    fake = _FakeRedirectClient({})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_no_leak_dns", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    serialized = json.dumps(complete)
+    assert "127.0.0.1" not in serialized
+    assert _PUBLIC_COVER_URL in serialized  # the user's own value is fine to name
+    assert _warning_pairs(complete) == [(1, "unsafe_address")]
+    assert fake.requested == []
+
+
+@pytest.mark.anyio
+async def test_execute_import_complete_event_shape_with_warnings(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Pin the completion event shape the frontend and the docs describe."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    _write_cover_upload(
+        user,
+        "warn_shape",
+        [{"title": "Fine", "cover": "https://covers.example.org/good.jpg"}, {"title": "Bad", "cover": "bad"}],
+    )
+    fake = _FakeRedirectClient({"https://covers.example.org/good.jpg": _image()})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_shape", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert sorted(complete) == [
+        "cover_warnings",
+        "cover_warnings_omitted",
+        "covers_skipped",
+        "event",
+        "failed",
+        "failures",
+        "imported",
+    ]
+    assert complete["cover_warnings"] == [{"row": 2, "reason": "unsupported_scheme", "url": "bad"}]
+    assert complete["covers_skipped"] == 1
+    assert complete["cover_warnings_omitted"] == 0
+
+
+@pytest.mark.anyio
+async def test_execute_import_import_mode_without_cover_rows_is_unchanged(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A file with no cover columns still completes with empty warning fields."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    user = _create_test_user(session)
+    _write_cover_upload(user, "warn_empty", [{"title": "No Cover", "cover": ""}])
+    fake = _FakeRedirectClient({})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("warn_empty", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["covers_skipped"] == 0
+    assert complete["cover_warnings"] == []
+    assert complete["cover_warnings_omitted"] == 0
+    assert complete["failed"] == 0
+    assert complete["imported"] == 1
+
+
+def test_cover_warning_collector_cap_and_count() -> None:
+    """The collector caps its list, counts omissions, and reports the total."""
+    collector = di.CoverWarningCollector(limit=2)
+    assert collector.entries == []
+    assert collector.count == 0
+    assert collector.omitted == 0
+
+    collector.add(1, "http://a/1", CoverRefusal.UNSAFE_ADDRESS)
+    collector.add(2, "http://a/2", CoverRefusal.FETCH_FAILED)
+    collector.add(3, "http://a/3", CoverRefusal.NOT_AN_IMAGE)
+
+    assert [entry["row"] for entry in collector.entries] == [1, 2]
+    assert collector.omitted == 1
+    assert collector.count == 3
+    assert collector.as_event_fields() == {
+        "covers_skipped": 3,
+        "cover_warnings": [
+            {"row": 1, "reason": "unsafe_address", "url": "http://a/1"},
+            {"row": 2, "reason": "fetch_failed", "url": "http://a/2"},
+        ],
+        "cover_warnings_omitted": 1,
+    }
+
+
+def test_cover_warning_collector_default_cap_is_fifty() -> None:
+    """The shipped cap is the documented 50 entries."""
+    assert di.MAX_COVER_WARNINGS == 50
+    collector = di.CoverWarningCollector()
+    for row in range(1, 102):
+        collector.add(row, f"http://a/{row}", CoverRefusal.FETCH_FAILED)
+    assert len(collector.entries) == 50
+    assert collector.omitted == 51
+    assert collector.count == 101
+
+
+def test_cover_warning_collector_reports_url_within_the_bound() -> None:
+    """The reported string itself is at most 300 characters, ellipsis included."""
+    bound = di.CoverWarningCollector._MAX_URL_CHARS
+    mark = di.CoverWarningCollector._TRUNCATION_MARK
+
+    at_bound = "h" * bound
+    over_bound = "h" * (bound + 1)
+
+    collector = di.CoverWarningCollector()
+    collector.add(1, at_bound, CoverRefusal.FETCH_FAILED)
+    collector.add(2, over_bound, CoverRefusal.FETCH_FAILED)
+    collector.add(3, "h" * 5_000, CoverRefusal.FETCH_FAILED)
+
+    kept, cut_by_one, cut_by_much = (entry["url"] for entry in collector.entries)
+    assert kept == at_bound, "a value at the bound is reported unchanged"
+    assert len(cut_by_one) == bound
+    assert cut_by_one == "h" * (bound - len(mark)) + mark
+    assert len(cut_by_much) == bound
+    for reported in (kept, cut_by_one, cut_by_much):
+        assert len(reported) <= bound
+
+
 @pytest.mark.anyio
 async def test_execute_import_progress_date_naive_tz_fix(session: Session, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
