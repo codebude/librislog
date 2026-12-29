@@ -1449,10 +1449,14 @@ def test_normalize_language_invalid_code() -> None:
 
 
 def test_raise_integrity_conflict_isbn_unique() -> None:
-    """ISBN unique constraint violation should raise 409."""
+    """ISBN unique constraint violation should raise 409.
+
+    The helper now lives in app/routers/_integrity.py; reaching it through
+    the router module keeps proving that this router calls the shared one.
+    """
     exc = IntegrityError("insert", "params", Exception("UNIQUE constraint failed: book.isbn"))
     with pytest.raises(HTTPException) as exc_info:
-        import_router._raise_integrity_conflict(exc)
+        import_router.raise_integrity_conflict(exc)
     assert exc_info.value.status_code == 409
     assert "This ISBN is already used by another book." in exc_info.value.detail
 
@@ -1464,7 +1468,7 @@ def test_raise_integrity_conflict_other() -> None:
         try:
             raise exc
         except IntegrityError:
-            import_router._raise_integrity_conflict(exc)
+            import_router.raise_integrity_conflict(exc)
 
 
 def test_import_book_flush_integrity_error(client: TestClient, session: Session, monkeypatch: MonkeyPatch) -> None:

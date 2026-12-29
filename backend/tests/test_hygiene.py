@@ -8,6 +8,7 @@ from sqlmodel import Session, col, select
 
 from app.models import Author, Book, BookAuthor, Medium, ReadingStatus, User
 from app.routers import hygiene as hygiene_router
+from app.schemas import HygieneAttribute
 from app.services.authors import normalize_author_list
 
 
@@ -490,6 +491,92 @@ class TestBatchUpdate:
         assert resp.status_code == 500
         assert resp.json()["detail"] == "Batch update failed due to a database error"
 
+    def test_batch_update_duplicate_isbn_returns_409(
+        self, client: TestClient, session: Session, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An ISBN another of the user's books holds is a 409, not a 500.
+
+        The bulk write trips ``uq_book_user_id_isbn``; books.py and
+        import_.py already answer that conflict with 409 and the exact
+        detail the frontend maps to ``error.isbnAlreadyExists``, so the
+        batch endpoint must use the same conversion. A duplicate ISBN is an
+        expected outcome, so the database-error log line must not fire.
+        """
+        keeper = _create_book(session, 1, title="Keeper", isbn="1111111111")
+        dupe = _create_book(session, 1, title="Dupe", isbn="2222222222")
+
+        resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": [dupe.id],
+            "field": "isbn",
+            "value": "1111111111",
+        })
+
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "This ISBN is already used by another book."
+        assert "Batch update failed" not in caplog.text
+
+        session.refresh(keeper)
+        session.refresh(dupe)
+        assert keeper.isbn == "1111111111"
+        assert dupe.isbn == "2222222222"
+        assert client.get("/api/books").status_code == 200
+
+    def test_batch_update_non_isbn_integrity_error_keeps_500(
+        self,
+        client: TestClient,
+        session: Session,
+        monkeypatch: MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """An IntegrityError that is not the ISBN conflict keeps the 500 path.
+
+        The ISBN conversion must not widen or narrow the existing catch: any
+        other integrity failure is still handed to the shared conflict helper,
+        left unconverted by it, and answers the broad database error with its
+        ordinary log line.
+
+        Two things make this pin the ``except IntegrityError`` branch rather
+        than the broad ``except Exception`` under it. The failure is genuine:
+        clearing ``page_count`` writes ``NULL`` into the NOT NULL
+        ``book.page_count`` column, so the database itself rejects the bulk
+        write with an integrity error no ISBN rule can match, instead of a
+        fabricated exception raised around the statement. And the shared helper
+        is spied on: both branches answer the same status, detail and log line,
+        so without asserting that the branch consulted the helper, deleting the
+        branch would leave this test green.
+        """
+        from sqlalchemy.exc import IntegrityError
+
+        book = _create_book(session, 1, title="B1", page_count=320)
+
+        consulted: list[IntegrityError] = []
+        real_helper = hygiene_router.raise_integrity_conflict
+
+        def spy_helper(exc: IntegrityError) -> None:
+            consulted.append(exc)
+            real_helper(exc)
+
+        monkeypatch.setattr(hygiene_router, "raise_integrity_conflict", spy_helper)
+
+        resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": [book.id],
+            "field": "page_count",
+            "value": None,
+        })
+
+        assert resp.status_code == 500
+        assert resp.json()["detail"] == "Batch update failed due to a database error"
+        assert "Batch update failed for 1 books" in caplog.text
+
+        # The branch ran: it consulted the shared helper exactly once, and the
+        # helper refused to convert the violation and re-raised it untouched.
+        assert len(consulted) == 1
+        assert "page_count" in str(consulted[0].orig)
+
+        # Nothing was written: the branch rolled the attempt back.
+        session.refresh(book)
+        assert book.page_count == 320
+
 
 def _raw_medium(session: Session, book_id: int) -> object:
     """Read ``book.medium`` straight from the column, bypassing the ORM enum."""
@@ -681,3 +768,194 @@ class TestListMissingEdgeCases:
         resp = client.get("/api/hygiene/missing?attributes=,,&match=all")
         assert resp.status_code == 422
         assert "At least one attribute" in resp.json()["detail"]
+
+
+# The shapes that must read as missing per attribute: NULL everywhere, the
+# empty string and whitespace-only strings wherever the column can hold
+# one, and 0 for the two integer attributes. author has no value shape: its
+# absence is the missing case. The whitespace-only shapes pin that the
+# Python and SQL readings strip the identical character set; a tab or a
+# newline must not count as missing on one side only.
+_MISSING_SHAPES: dict[HygieneAttribute, list[object]] = {
+    HygieneAttribute.author: [None],
+    HygieneAttribute.isbn: [None, "", " ", "\t", "\n"],
+    HygieneAttribute.publisher: [None, "", " ", "\t", "\n"],
+    HygieneAttribute.published_year: [None, 0],
+    HygieneAttribute.blurb: [None, "", " ", "\t", "\n"],
+    HygieneAttribute.language: [None, "", " ", "\t", "\n"],
+    HygieneAttribute.subtitle: [None, "", " ", "\t", "\n"],
+    # ``page_count`` is NOT NULL and a None override reaches the column as 0,
+    # measured: assigning None leaves the model and the column both reading 0.
+    # The 0 shape is therefore the one that carries this attribute, and a None
+    # entry here would seed the same row twice. ``published_year`` is nullable,
+    # so both shapes are live for it.
+    HygieneAttribute.page_count: [0],
+    HygieneAttribute.cover_url: [None, "", " ", "\t", "\n"],
+    HygieneAttribute.medium: [None],
+}
+
+#: A whitespace character that ``_WHITESPACE_CHARS`` in ``app/routers/hygiene.py``
+#: deliberately does not cover, so a string holding only it must read as
+#: present. Both readings agree on it, measured on SQLite 3.37 and 3.50 and on
+#: CPython: ``"\x0b".strip(" \t\n\r")`` and ``TRIM(X, ' \t\n\r')`` both return
+#: the character unchanged. It is the shape that keeps the two definitions from
+#: drifting back apart on their notion of whitespace: each language's default
+#: strip swallows the character (Python's bare ``str.strip()`` returns the
+#: empty string for it, and SQLite's one-argument ``TRIM`` swallows tabs), so
+#: the Python side widening to a default strip, or the SQL side losing the
+#: second argument of ``func.trim``, splits count, list and badge and this
+#: shape is what fails.
+_OUTSIDE_WHITESPACE_SET = "\x0b"
+
+#: The attributes whose columns hold text, the only ones that can store a
+#: whitespace string at all. author has no value shape, medium is enum valued,
+#: and page_count and published_year are integers.
+_TEXT_ATTRIBUTES: tuple[HygieneAttribute, ...] = (
+    HygieneAttribute.isbn,
+    HygieneAttribute.publisher,
+    HygieneAttribute.blurb,
+    HygieneAttribute.language,
+    HygieneAttribute.subtitle,
+    HygieneAttribute.cover_url,
+)
+
+
+class TestMissingDefinitionAgreement:
+    """The per-attribute count, the filtered list and the badge must agree.
+
+    ``_missing_condition`` (SQL) and ``_compute_missing_attributes``
+    (Python) used to be two different definitions of missing, so a book
+    with ``published_year = 0`` or an empty string in a text attribute
+    badge as missing while the attribute's own filter could not find it.
+    For every attribute and every missing shape this pins that all three
+    views of missing agree; a book whose values are all present is never
+    listed, including a book whose text value is whitespace that the shared
+    character set does not cover.
+    """
+
+    @pytest.mark.parametrize("attr", list(HygieneAttribute))
+    def test_all_views_agree_for_every_missing_shape(
+        self, client: TestClient, session: Session, attr: HygieneAttribute
+    ) -> None:
+        complete: dict[str, object] = {
+            "isbn": "9780316999999",
+            "publisher": "Complete Publisher",
+            "published_year": 2021,
+            "blurb": "A complete book.",
+            "language": "EN",
+            "subtitle": "A subtitle",
+            "page_count": 100,
+            "cover_url": "/covers/complete.jpg",
+            "medium": Medium.print,
+            "author": "Complete Author",
+        }
+        poisoned_ids: list[int] = []
+        for index, shape in enumerate(_MISSING_SHAPES[attr]):
+            overrides: dict[str, object] = dict(complete)
+            # Keep seeded ISBNs unique (uq_book_user_id_isbn) unless the
+            # ISBN itself is the attribute being poisoned.
+            overrides["isbn"] = f"9780316{index:06d}"
+            overrides[attr.value] = shape
+            book = _create_book(
+                session, 1, title=f"Shape {index} {attr.value}", **overrides
+            )
+            assert book.id is not None
+            poisoned_ids.append(book.id)
+        complete_book = _create_book(session, 1, title=f"Complete {attr.value}", **complete)
+
+        # A text attribute also gets a book whose value for it is whitespace
+        # that ``_WHITESPACE_CHARS`` does not cover, which must read as present.
+        # It carries one unrelated gap so an endpoint can list it at all: a book
+        # that is complete but for that attribute never appears in a response,
+        # and a book that is never listed can say nothing about its badge.
+        whitespace_book: Book | None = None
+        if attr in _TEXT_ATTRIBUTES:
+            present_overrides: dict[str, object] = dict(complete)
+            # Keep the seeded ISBNs unique (uq_book_user_id_isbn) unless the
+            # ISBN itself is the attribute being read.
+            if attr != HygieneAttribute.isbn:
+                present_overrides["isbn"] = "9780316888888"
+            present_overrides[attr.value] = _OUTSIDE_WHITESPACE_SET
+            gap = (
+                HygieneAttribute.subtitle
+                if attr != HygieneAttribute.subtitle
+                else HygieneAttribute.publisher
+            )
+            present_overrides[gap.value] = None
+            whitespace_book = _create_book(
+                session, 1, title=f"Outside the set {attr.value}", **present_overrides
+            )
+            assert whitespace_book.id is not None
+
+        resp = client.get(f"/api/hygiene/missing?attributes={attr.value}")
+        assert resp.status_code == 200
+        data = resp.json()
+        listed = {b["id"]: b for b in data["books"]}
+
+        # The filtered-list total and the per-attribute count are the same
+        # number and cover exactly the seeded shapes. The whitespace book is
+        # in the library and in neither number, which is what pins it as
+        # present rather than missing.
+        assert data["total"] == len(poisoned_ids)
+        assert data["total_missing_per_attribute"][attr.value] == len(poisoned_ids)
+        # Each poisoned book is in the list and badges the attribute.
+        for book_id in poisoned_ids:
+            assert book_id in listed
+            assert attr.value in listed[book_id]["missing_attributes"]
+        # The complete book is in none of the views.
+        assert complete_book.id not in listed
+
+        if whitespace_book is not None:
+            # Absent from the attribute's own filter.
+            assert whitespace_book.id not in listed
+            # And its badge says present. The unfiltered request is the only
+            # one that lists it, because it is missing something else.
+            badge_resp = client.get("/api/hygiene/missing?limit=200")
+            assert badge_resp.status_code == 200
+            badges = {
+                b["id"]: b["missing_attributes"] for b in badge_resp.json()["books"]
+            }
+            assert whitespace_book.id in badges
+            assert attr.value not in badges[whitespace_book.id]
+
+
+class TestBatchValidatorCoverage:
+    """Every HygieneAttribute must have a registered batch validator.
+
+    Issue #156 was an unvalidated attribute reaching the bulk write. The
+    validator table in ``app/routers/hygiene.py`` is the guard: adding an
+    enum member without a validator must fail the first test, and an
+    unregistered field must be refused with a 422 naming it instead of
+    passing through to the write.
+    """
+
+    def test_every_hygiene_attribute_has_a_registered_validator(self) -> None:
+        registered = set(hygiene_router._BATCH_VALIDATORS)
+        assert registered == set(HygieneAttribute)
+
+    def test_batch_update_unregistered_field_is_refused_with_422(
+        self,
+        client: TestClient,
+        session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A field the table has no validator for is refused by name."""
+        b1 = _create_book(session, 1, title="B1")
+        reduced = {
+            field: validator
+            for field, validator in hygiene_router._BATCH_VALIDATORS.items()
+            if field != HygieneAttribute.subtitle
+        }
+        monkeypatch.setattr(hygiene_router, "_BATCH_VALIDATORS", reduced)
+
+        resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": [b1.id],
+            "field": "subtitle",
+            "value": "Anything at all",
+        })
+
+        assert resp.status_code == 422
+        assert "subtitle" in resp.json()["detail"]
+
+        session.refresh(b1)
+        assert b1.subtitle is None

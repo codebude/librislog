@@ -1,16 +1,19 @@
 """Data hygiene endpoints — find books with missing attributes and batch-update them."""
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, or_
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, func, select, update as sqlmodel_update
 
 from app.auth import require_user
 from app.config import settings
 from app.database import get_session
 from app.models import Book, BookAuthor, Medium, User
+from app.routers._integrity import raise_integrity_conflict
 from app.schemas import (
     HygieneAttribute,
     HygieneBatchUpdateRequest,
@@ -34,16 +37,49 @@ _MAX_BATCH_SIZE = 500
 _SQLITE_MAX_INT = 2**63 - 1
 
 
+# The two integer attributes where a value of 0 counts as "not filled in";
+# every other non-author attribute is text-valued (medium is enum-valued).
+_INTEGER_ATTRIBUTES = (HygieneAttribute.page_count, HygieneAttribute.published_year)
+
+#: The one whitespace character set both readings of "missing" strip. An
+#: explicit set, not each language's default notion of whitespace: Python's
+#: ``str.strip()`` and SQLite's two-argument ``TRIM`` must agree character
+#: for character or a whitespace-only value badges missing on one side only.
+_WHITESPACE_CHARS = " \t\n\r"
+
+
+def _value_is_missing(attr: HygieneAttribute, value: object) -> bool:
+    """The one definition of "missing": None, or 0 for the integer
+    attributes, or empty once stripped for the text attributes.
+
+    ``_missing_condition`` mirrors this predicate in SQL; change one and
+    change the other. They used to be two different definitions, which let
+    a book with ``published_year = 0`` or an empty string in a text
+    attribute badge as missing while the attribute's own filter could not
+    list it, so the count, the list and the badge disagreed.
+    """
+    if value is None:
+        return True
+    if attr in _INTEGER_ATTRIBUTES:
+        return value == 0
+    return str(value).strip(_WHITESPACE_CHARS) == ""
+
+
 def _missing_condition(attr: HygieneAttribute):
-    """Return a SQLAlchemy filter condition for a given attribute being missing."""
+    """Return the SQL filter condition matching ``_value_is_missing``.
+
+    The Python reading of missing is authoritative; this is its mirror and
+    the agreement test in tests/test_hygiene.py pins that they match,
+    including the whitespace character set.
+    """
     if attr == HygieneAttribute.author:
         return ~col(Book.id).in_(
             select(BookAuthor.book_id).where(BookAuthor.book_id == col(Book.id))
         )
     col_expr = getattr(Book, attr.value)
-    if attr == HygieneAttribute.page_count:
+    if attr in _INTEGER_ATTRIBUTES:
         return or_(col_expr == 0, col_expr.is_(None))
-    return col_expr.is_(None)
+    return or_(col_expr.is_(None), func.trim(col_expr, _WHITESPACE_CHARS) == "")
 
 
 def _compute_missing_attributes(book: Book, author_names: list[str]) -> list[HygieneAttribute]:
@@ -54,9 +90,7 @@ def _compute_missing_attributes(book: Book, author_names: list[str]) -> list[Hyg
             if not author_names:
                 missing.append(attr)
             continue
-        val = getattr(book, attr.value)
-        is_missing = val is None or val == "" or val == 0
-        if is_missing:
+        if _value_is_missing(attr, getattr(book, attr.value)):
             missing.append(attr)
     return missing
 
@@ -155,6 +189,143 @@ def list_missing(
     )
 
 
+# One validator per HygieneAttribute member, keyed by the enum, covering the
+# field before anything reaches the bulk write. The coverage test in
+# tests/test_hygiene.py asserts the table names every member, so adding an
+# attribute without a validator fails the suite instead of repeating issue
+# #156, and a field with no registered validator is refused with a 422
+# naming it. Every detail string below is load-bearing byte for byte: the
+# frontend maps them through BACKEND_ERROR_MAP and the page tests and e2e
+# specs assert them.
+
+_BatchValidator = Callable[[str | int | None, User], Awaitable[str | int | None]]
+
+
+async def _accept_value_as_is(value: str | int | None, current_user: User) -> str | int | None:
+    """Explicitly accept any value for the free-text fields.
+
+    isbn, subtitle, publisher and blurb store what the client sent, exactly
+    as before the table existed. Registering them makes that a decision
+    rather than an accident; a future attribute cannot join this group by
+    falling through, it has to be listed here.
+    """
+    return value
+
+
+async def _validate_author(value: str | int | None, current_user: User) -> str | int | None:
+    if value is None:
+        return None
+    val = str(value).strip()
+    if not val:
+        raise HTTPException(
+            status_code=422,
+            detail="author must not be empty",
+        )
+    return val
+
+
+async def _validate_published_year(value: str | int | None, current_user: User) -> str | int | None:
+    if value is None:
+        return None
+    try:
+        val = int(str(value))
+        if val > 2099:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=422,
+            detail="published_year must be an integer no greater than 2099",
+        )
+    return val
+
+
+async def _validate_page_count(value: str | int | None, current_user: User) -> str | int | None:
+    if value is None:
+        return None
+    try:
+        val = int(str(value))
+        if val < 1 or val > _SQLITE_MAX_INT:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=422,
+            detail="page_count must be a positive integer",
+        )
+    return val
+
+
+async def _validate_language(value: str | int | None, current_user: User) -> str | int | None:
+    if value is None:
+        return None
+    val = str(value).strip().upper()
+    if len(val) != 2 or not val.isalpha():
+        raise HTTPException(
+            status_code=422,
+            detail="Language must be a 2-letter ISO code (for example: EN, DE, FR)",
+        )
+    return val
+
+
+async def _validate_medium(value: str | int | None, current_user: User) -> str | int | None:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        raise HTTPException(
+            status_code=422,
+            detail="medium must not be empty",
+        )
+    try:
+        medium = Medium(raw)
+    except ValueError:
+        # The frontend maps this detail verbatim through
+        # BACKEND_ERROR_MAP; the member .value fields (never .name or
+        # str(member)) and the trailing period are load-bearing.
+        choices = ", ".join(member.value for member in Medium)
+        raise HTTPException(
+            status_code=422,
+            detail=f"Medium must be one of: {choices}.",
+        )
+    # Store the resolved member so the skip comparison below matches
+    # the enum value already held by correct rows.
+    return medium
+
+
+async def _validate_cover_url(value: str | int | None, current_user: User) -> str | int | None:
+    if value is None:
+        return None
+    url = str(value).strip()
+    if not is_external_cover_url(url):
+        raise HTTPException(
+            status_code=422,
+            detail="cover_url must be an external http:// or https:// URL",
+        )
+    filename = await import_cover_from_url(
+        url,
+        settings.covers_dir,
+        current_user.id,  # ty: ignore[invalid-argument-type]
+        settings.cover_import_timeout_seconds,
+    )
+    if filename:
+        return f"/api/covers/{filename}"
+    logger.warning("Cover download failed for %s — setting cover_url to None", url)
+    return None
+
+
+_BATCH_VALIDATORS: dict[HygieneAttribute, _BatchValidator] = {
+    HygieneAttribute.author: _validate_author,
+    HygieneAttribute.isbn: _accept_value_as_is,
+    HygieneAttribute.publisher: _accept_value_as_is,
+    HygieneAttribute.published_year: _validate_published_year,
+    HygieneAttribute.blurb: _accept_value_as_is,
+    HygieneAttribute.language: _validate_language,
+    HygieneAttribute.subtitle: _accept_value_as_is,
+    HygieneAttribute.page_count: _validate_page_count,
+    HygieneAttribute.cover_url: _validate_cover_url,
+    HygieneAttribute.medium: _validate_medium,
+}
+
+
 @router.post("/batch-update", response_model=HygieneBatchUpdateResponse)
 async def batch_update(
     req: HygieneBatchUpdateRequest,
@@ -171,89 +342,23 @@ async def batch_update(
             detail=f"At most {_MAX_BATCH_SIZE} books can be updated at once",
         )
 
-    if req.field == HygieneAttribute.author:
-        if req.value is not None:
-            val = str(req.value).strip()
-            if not val:
-                raise HTTPException(
-                    status_code=422,
-                    detail="author must not be empty",
-                )
-            req.value = val
-    elif req.field == HygieneAttribute.published_year:
-        if req.value is not None:
-            try:
-                val = int(str(req.value))
-                if val > 2099:
-                    raise ValueError
-            except (ValueError, TypeError):
-                raise HTTPException(
-                    status_code=422,
-                    detail="published_year must be an integer no greater than 2099",
-                )
-            req.value = val
-    elif req.field == HygieneAttribute.page_count:
-        if req.value is not None:
-            try:
-                val = int(str(req.value))
-                if val < 1 or val > _SQLITE_MAX_INT:
-                    raise ValueError
-            except (ValueError, TypeError):
-                raise HTTPException(
-                    status_code=422,
-                    detail="page_count must be a positive integer",
-                )
-            req.value = val
-    elif req.field == HygieneAttribute.language:
-        if req.value is not None:
-            val = str(req.value).strip().upper()
-            if len(val) != 2 or not val.isalpha():
-                raise HTTPException(
-                    status_code=422,
-                    detail="Language must be a 2-letter ISO code (for example: EN, DE, FR)",
-                )
-            req.value = val
-    elif req.field == HygieneAttribute.medium:
-        if req.value is not None:
-            raw = str(req.value).strip()
-            if not raw:
-                raise HTTPException(
-                    status_code=422,
-                    detail="medium must not be empty",
-                )
-            try:
-                medium = Medium(raw)
-            except ValueError:
-                # The frontend maps this detail verbatim through
-                # BACKEND_ERROR_MAP; the member .value fields (never .name or
-                # str(member)) and the trailing period are load-bearing.
-                choices = ", ".join(member.value for member in Medium)
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Medium must be one of: {choices}.",
-                )
-            # Store the resolved member so the skip comparison below matches
-            # the enum value already held by correct rows.
-            req.value = medium
-    elif req.field == HygieneAttribute.cover_url:
-        if req.value is not None:
-            url = str(req.value).strip()
-            if not is_external_cover_url(url):
-                raise HTTPException(
-                    status_code=422,
-                    detail="cover_url must be an external http:// or https:// URL",
-                )
-            filename = await import_cover_from_url(
-                url,
-                settings.covers_dir,
-                current_user.id,  # ty: ignore[invalid-argument-type]
-                settings.cover_import_timeout_seconds,
-            )
-            if filename:
-                req.value = f"/api/covers/{filename}"
-            else:
-                logger.warning("Cover download failed for %s — setting cover_url to None", url)
-                req.value = None
+    validator = _BATCH_VALIDATORS.get(req.field)
+    if validator is None:
+        # Developer-facing safety net, deliberately unmapped in
+        # frontend/src/lib/errors.ts. The data hygiene page's field list is a
+        # closed literal over the ten HygieneAttribute members and every one of
+        # them has a validator in the table above, so no UI path can produce
+        # this detail and a locale key would be dead weight; the coverage test
+        # in tests/test_hygiene.py is what catches the mistake this guards. It
+        # stops being unmappable as soon as a client can send a field this
+        # endpoint does not validate, for example a shared form or an API
+        # consumer posting a new attribute before its validator is registered.
+        # Then map the detail and add the locale keys.
+        raise HTTPException(
+            status_code=422,
+            detail=f"No validator is registered for field: {req.field.value}",
+        )
+    req.value = await validator(req.value, current_user)
 
     books = session.exec(
         select(Book).where(
@@ -317,6 +422,26 @@ async def batch_update(
                 updated = len(to_update_ids)
                 session.exec(stmt)
                 session.commit()
+            except IntegrityError as exc:
+                # A duplicate ISBN is the expected outcome of a batch ISBN
+                # write, so it gets the same 409 conversion as books.py and
+                # import_.py. Any other integrity failure keeps the existing
+                # log line and database-error 500 unchanged.
+                session.rollback()
+                conflict: HTTPException | None = None
+                try:
+                    raise_integrity_conflict(exc)
+                except HTTPException as http_exc:
+                    conflict = http_exc
+                except IntegrityError:
+                    # The helper re-raised: not the ISBN conflict.
+                    pass
+                if conflict is not None:
+                    raise conflict from exc
+                logger.exception("Batch update failed for %d books", len(to_update_ids))
+                raise HTTPException(
+                    status_code=500, detail="Batch update failed due to a database error"
+                ) from exc
             except Exception:
                 session.rollback()
                 logger.exception("Batch update failed for %d books", len(to_update_ids))
