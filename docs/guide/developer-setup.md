@@ -69,6 +69,8 @@ TELEMETRY_DISABLED=true uv run uvicorn app.main:app --reload --port 8000
 
 The backend runs on http://localhost:8000 with auto-reload on code changes.
 
+To point a migration at something other than the configured database, pass `uv run alembic -x url=sqlite:////tmp/scratch.db` for a single invocation, or export `ALEMBIC_DATABASE_URL` for a shell or CI job that must send every migration run elsewhere without disturbing `DATABASE_URL`, which the application itself reads. `backend/alembic/env.py` takes them in that order and falls back to the application's own database URL, so the default is unchanged: a plain `uv run alembic upgrade head` still migrates your development library. That fallback is also what the overrides are there to escape, because without a way in that beats the application's configuration, a run that looks like it targets a scratch file migrates whatever that configuration names, and a SQLite database in WAL mode will not tell you, since the main file's mtime stays put when only `alembic_version` changes. The `ALEMBIC_DATABASE_URL` override is consulted by every alembic run in the process, including the one a backup restore performs in process, so treat it as a developer and CI tool and never set it in a deployed server's environment. If it were set there, a restore would stamp and migrate the database the variable names while the application and the restore's own data repair use the configured database, so one database gets stamped and another gets healed.
+
 ## Local Development — Frontend
 
 Requirements:
@@ -153,6 +155,8 @@ cd backend
 uv run pytest
 # or:  uv run llc test backend
 ```
+
+A test run never touches your development library: the shared fixtures force `DATABASE_URL` to a throwaway file in the system temp directory before the application is imported, because `app.database` builds its engine from that value at import time, and a tripwire test fails if a run's settings ever resolve back to the declared default. The same fixtures also clear `ALEMBIC_DATABASE_URL`, since it would outrank that forced value in any alembic run the suite performs.
 
 ### CLI
 

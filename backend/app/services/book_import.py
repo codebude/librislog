@@ -29,13 +29,13 @@ from defusedxml.common import DefusedXmlException
 
 from app.config import settings
 from app.schemas import BookImportCandidate
-# ``_get_with_safe_redirects`` is private to the cover import module but is the
-# repo's one implementation of hop-by-hop validated redirects; the Google Books
-# cover probe reuses it instead of re-implementing the redirect walk.
+# ``get_with_safe_redirects`` is public precisely because it is the repo's one
+# implementation of hop-by-hop validated redirects; the Google Books cover probe
+# reuses it instead of re-implementing the redirect walk.
 from app.services.cover_import import (
     TooManyRedirectsError,
     UnsafeRedirectError,
-    _get_with_safe_redirects,
+    get_with_safe_redirects,
     is_safe_cover_import_url,
 )
 from app.services.isbn_utils import normalize_isbn
@@ -766,7 +766,7 @@ async def _best_google_books_cover(
     Every URL taken from the Google Books payload is checked with
     :func:`~app.services.cover_import.is_safe_cover_import_url` before it is
     requested, and redirects are followed by
-    :func:`~app.services.cover_import._get_with_safe_redirects` one validated
+    :func:`~app.services.cover_import.get_with_safe_redirects` one validated
     hop at a time, never by httpx. A refused candidate never raises: it is
     skipped, and the function keeps its "no cover found" fallback behaviour.
     """
@@ -816,7 +816,7 @@ async def _best_google_books_cover(
             )
             continue
         try:
-            head = await _get_with_safe_redirects(
+            head = await get_with_safe_redirects(
                 lambda target: client.head(target, follow_redirects=False),
                 url,
             )

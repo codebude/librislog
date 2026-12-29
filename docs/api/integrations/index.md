@@ -11,7 +11,7 @@ API key to use them. You can create one either:
 - **Via the web UI** — go to your [Profile](/api/#creating-an-api-key)
   page and click "Create API Key".
 - **Via the API** — see the
-  [Headless Setup](/api/setup#3-create-an-api-key) guide for a
+  [Headless Setup](/api/setup#creating-an-api-key) guide for a
   CLI-based workflow.
 
 ## Embed Widgets (No Header Auth)

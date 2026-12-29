@@ -432,7 +432,7 @@ def test_restore_backup_full_flow(valid_backup_zip: bytes, tmp_db_path: str, bac
 
     # Monkeypatch engine.dispose and _recreate_engine to avoid touching the real engine
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
 
     result = br.restore_backup(
         backup_zip_bytes=valid_backup_zip,
@@ -469,7 +469,7 @@ def test_restore_backup_rolls_back_on_failure(valid_backup_zip: bytes, tmp_db_pa
     Path(db_file).parent.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
 
     # Make ZipFile.read fail on database.db so restore fails during DB read
     original_read = zipfile.ZipFile.read
@@ -505,7 +505,7 @@ def test_restore_backup_path_traversal_in_zip(valid_backup_zip: bytes, tmp_db_pa
     Path(db_file).parent.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
 
     # Build a malicious ZIP
     buf = BytesIO()
@@ -534,7 +534,7 @@ def test_restore_backup_single_file_too_large(valid_backup_zip: bytes, tmp_db_pa
     Path(db_file).parent.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
 
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
@@ -619,7 +619,7 @@ def test_restore_backup_creates_directory_entries(tmp_db_path: str, backup_dirs:
     Path(db_file).parent.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
 
     # Build a ZIP with a directory entry — use the real DB file
     buf = BytesIO()
@@ -650,7 +650,7 @@ def test_restore_backup_cleans_up_temp_db_on_move_failure(tmp_db_path: str, back
     Path(db_file).parent.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
 
     def _raise_move(*args: Any, **kwargs: Any) -> None:
         """Raise OSError unconditionally."""
@@ -703,7 +703,7 @@ def test_restore_backup_skips_data_root_entry(tmp_db_path: str, backup_dirs: dic
     Path(db_file).parent.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
 
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
@@ -731,7 +731,7 @@ def test_restore_backup_single_file_size_check_during_extraction(valid_backup_zi
     Path(db_file).parent.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
     # Bypass the pre-validation so the per-file check triggers
     monkeypatch.setattr(br, "_validate_zip_extraction", lambda zf: None)
 
@@ -810,6 +810,543 @@ def test_stamp_alembic_head_if_fresh_skips_when_version_table_has_rows(
 
     br._stamp_alembic_head_if_fresh()
     assert stamp_called is False
+
+
+def _head_revision() -> str:
+    """The head revision of the real migration tree, for a stamped-backup fixture."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config(os.path.join(os.path.dirname(br.__file__), "..", "..", "alembic.ini"))
+    head = ScriptDirectory.from_config(cfg).get_current_head()
+    assert head is not None
+    return head
+
+
+def _backup_shaped_db(db_path: str, medium_values: list[str], version: str | None) -> None:
+    """Build a restored-backup database: real tables, rows, and maybe no version row.
+
+    This is the shape a backup from before alembic versioning has: the tables of
+    the current schema and real rows, but nothing in ``alembic_version``. The
+    ``medium_values`` go in through raw SQL, which is how the data hygiene batch
+    endpoint wrote the values issue #156 was about.
+    """
+    import app.models  # noqa: F401  importing the models is what fills the metadata
+    from sqlalchemy import create_engine
+    from sqlmodel import SQLModel
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        # The four tables a book list needs, by the names the schema uses. The
+        # rest of the schema stays absent on purpose: the repair under test must
+        # not depend on tables the failing backup happened to have.
+        SQLModel.metadata.create_all(
+            engine,
+            tables=[
+                SQLModel.metadata.tables[name]
+                for name in ("user", "author", "book", "book_author")
+            ],
+        )
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT INTO user (id, firstname, lastname, email, hashed_password, role, "
+                "avatar_source, credentials_version) "
+                "VALUES (1, 'Restored', 'User', 'restored@example.com', 'not-a-hash', "
+                "'user', 'animal', 0)"
+            )
+            for index, medium in enumerate(medium_values, start=1):
+                conn.exec_driver_sql(
+                    "INSERT INTO book (id, user_id, title, page_count, reading_status, "
+                    "acquisition_status, medium) "
+                    "VALUES (:id, 1, :title, 100, 'want_to_read', 'owned', :medium)",
+                    {"id": index, "title": f"Book {index}", "medium": medium},
+                )
+            if version is not None:
+                conn.exec_driver_sql(
+                    "CREATE TABLE alembic_version (version_num TEXT PRIMARY KEY)"
+                )
+                conn.exec_driver_sql(
+                    "INSERT INTO alembic_version (version_num) VALUES (:version_num)",
+                    {"version_num": version},
+                )
+    finally:
+        engine.dispose()
+
+
+def _stored_mediums(db_path: str) -> dict[str, str | None]:
+    """What the ``book.medium`` column actually holds, keyed by title."""
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute("SELECT title, medium FROM book ORDER BY title").fetchall()
+    finally:
+        conn.close()
+    return {title: medium for title, medium in rows}
+
+
+def _stored_version(db_path: str) -> str | None:
+    conn = sqlite3.connect(db_path)
+    try:
+        try:
+            row = conn.execute("SELECT version_num FROM alembic_version").fetchone()
+        except sqlite3.OperationalError:
+            return None
+    finally:
+        conn.close()
+    return row[0] if row else None
+
+
+def _load_repair_revision() -> Any:
+    """Import revision ``c4d5e6f7a8b9`` as a module, the way alembic would."""
+    import importlib.util
+
+    path = os.path.join(
+        os.path.dirname(br.__file__),
+        "..",
+        "..",
+        "alembic",
+        "versions",
+        "c4d5e6f7a8b9_repair_invalid_book_medium.py",
+    )
+    spec = importlib.util.spec_from_file_location("repair_invalid_book_medium", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_restore_of_a_pre_versioning_backup_heals_poisoned_medium_values(
+    tmp_path: Path, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stamped backup is healed even though no migration ever runs on it.
+
+    Why this exists: ``_recreate_engine`` stamps a restored backup that has
+    tables but no ``alembic_version`` row straight at head, and the
+    ``_run_alembic_migrations`` call that follows then has nothing left to apply.
+    The repair in revision ``c4d5e6f7a8b9`` is therefore skipped on exactly the
+    backup that holds the poisoned ``book.medium`` values it exists to fix, and
+    every later read of a poisoned book fails with ``LookupError``. The stamp path
+    now runs the same repair itself and logs how many rows it corrected.
+
+    The restore is driven end to end, including ``_recreate_engine``, so the stamp
+    branch is reached the way a restore reaches it rather than being asserted on a
+    helper that nothing calls that way.
+    """
+    import logging
+
+    import app.database as db_mod
+    from sqlalchemy import create_engine
+    from sqlmodel import Session as SqlSession
+    from sqlmodel import col, select
+
+    from app.models import Book as BookModel, Medium
+    from app.services.data_repairs import repair_invalid_medium_values
+
+    head = _head_revision()
+    legacy_db = str(tmp_path / "legacy_backup.db")
+    _backup_shaped_db(
+        legacy_db, ["Stupid-medium", "not_a_medium", "ebook", "print"], version=None
+    )
+    assert _stored_version(legacy_db) is None
+
+    current_db = str(tmp_path / "current.db")
+    _backup_shaped_db(current_db, ["ebook"], version=head)
+
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.write(legacy_db, "database.db")
+        zf.writestr("metadata.json", json.dumps({"app_version": "0.0.0"}))
+        zf.writestr("data/", b"")
+    backup_zip = buf.getvalue()
+
+    monkeypatch.setattr(br.settings, "database_url", f"sqlite:///{current_db}")
+    monkeypatch.setattr(br.engine, "dispose", lambda: None)
+
+    original_engine = db_mod.engine
+    real_run_alembic_migrations = br._run_alembic_migrations
+    versions_seen_by_upgrade: list[str | None] = []
+
+    def _spy_run_alembic_migrations() -> None:
+        versions_seen_by_upgrade.append(_stored_version(current_db))
+        real_run_alembic_migrations()
+
+    monkeypatch.setattr(br, "_run_alembic_migrations", _spy_run_alembic_migrations)
+
+    try:
+        with caplog.at_level(logging.INFO, logger="app.services.backup_restore"):
+            br.restore_backup(
+                backup_zip_bytes=backup_zip,
+                database_url=f"sqlite:///{current_db}",
+                data_dir=backup_dirs["data_dir"],
+                covers_dir=backup_dirs["covers_dir"],
+                import_temp_dir=backup_dirs["import_temp_dir"],
+            )
+    finally:
+        if db_mod.engine is not original_engine:
+            db_mod.engine.dispose()
+        db_mod.engine = original_engine
+
+    # The upgrade ran against a database that was already at head, which is what
+    # shows the restore went through the stamp branch instead of a real migration.
+    assert versions_seen_by_upgrade == [head]
+
+    # The criterion itself, read off the stored value once the whole restore is
+    # over. The assertion above is taken while the restore is still running, so it
+    # only proves the stamp had landed by then; a repair that wrote the version
+    # table afterwards, or cleared it, would leave the database unversioned and the
+    # restore still looking correct.
+    assert _stored_version(current_db) == head
+
+    stored = _stored_mediums(current_db)
+    assert stored["Book 1"] is None, f"the poison survived: {stored['Book 1']!r}"
+    assert stored["Book 2"] is None
+    assert stored["Book 3"] == "ebook"
+    assert stored["Book 4"] == "print"
+
+    # The repair reports what it corrected.
+    assert "Corrected 2 row(s) with idempotent data repairs" in caplog.text
+
+    # Reading the healed rows as models is the point of the repair.
+    engine = create_engine(f"sqlite:///{current_db}")
+    try:
+        with SqlSession(engine) as session:
+            mediums = [
+                book.medium
+                for book in session.exec(select(BookModel).order_by(col(BookModel.id))).all()
+            ]
+    finally:
+        engine.dispose()
+    assert mediums == [None, None, Medium.ebook, Medium.print]
+
+    # Restoring the same old backup a second time corrects nothing the second time.
+    engine = create_engine(f"sqlite:///{current_db}")
+    try:
+        assert repair_invalid_medium_values(engine) == 0
+    finally:
+        engine.dispose()
+    assert _stored_mediums(current_db) == stored
+
+
+def test_stamp_alembic_head_if_fresh_leaves_a_migrated_backup_to_its_revision(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A backup that has a version row is still skipped, poison and all.
+
+    The repair must not become a second writer over a database alembic is about
+    to migrate: ``c4d5e6f7a8b9`` is the path that heals that one. This is also
+    what keeps the repair from running on every restore of a current backup.
+    """
+    db_path = str(tmp_path / "versioned.db")
+    _backup_shaped_db(db_path, ["Stupid-medium"], version="a6b7c8d9e0f1")
+    monkeypatch.setattr(br.settings, "database_url", f"sqlite:///{db_path}")
+
+    from alembic import command as alembic_command
+
+    stamps: list[str] = []
+    monkeypatch.setattr(
+        alembic_command, "stamp", lambda cfg, revision: stamps.append(str(revision))
+    )
+
+    br._stamp_alembic_head_if_fresh()
+
+    assert stamps == []
+    assert _stored_mediums(db_path) == {"Book 1": "Stupid-medium"}
+    assert _stored_version(db_path) == "a6b7c8d9e0f1"
+
+
+def test_the_stamp_branch_repairs_the_database_the_caller_named(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """The stamp branch works on the URL it was given, not on the singleton's.
+
+    Why this exists: the function read ``settings.database_url`` for everything,
+    while the restore that drives it takes a ``database_url`` of its own and is
+    under no obligation to agree with the singleton. A caller that named another
+    database would then have one file stamped and healed and a different file
+    restored, which is a silent split rather than an error. The two scratch
+    databases here make a wrong binding visible: only the caller's has no version
+    row, and only the caller's is allowed to change.
+    """
+    caller_db = str(tmp_path / "caller_named.db")
+    _backup_shaped_db(caller_db, ["Stupid-medium"], version=None)
+    configured_db = str(tmp_path / "settings_names.db")
+    _backup_shaped_db(configured_db, ["Stupid-medium"], version="a6b7c8d9e0f1")
+
+    # The database the process is configured with, deliberately not the one passed.
+    monkeypatch.setattr(br.settings, "database_url", f"sqlite:///{configured_db}")
+
+    from alembic import command as alembic_command
+
+    stamps: list[str] = []
+    monkeypatch.setattr(
+        alembic_command, "stamp", lambda cfg, revision: stamps.append(str(revision))
+    )
+
+    br._stamp_alembic_head_if_fresh(f"sqlite:///{caller_db}")
+
+    assert stamps, "the caller's database was not treated as fresh, so its URL was not read"
+    assert _stored_mediums(caller_db) == {"Book 1": None}, (
+        "the caller's database was never repaired"
+    )
+    assert _stored_mediums(configured_db) == {"Book 1": "Stupid-medium"}, (
+        "the configured database was written to, which the caller never named"
+    )
+
+
+def test_restore_passes_its_database_url_to_the_engine_recreation(
+    valid_backup_zip: bytes,
+    tmp_db_path: str,
+    backup_dirs: dict[str, str],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """``restore_backup`` hands its own URL down instead of letting it be looked up.
+
+    The other half of the same binding: ``_recreate_engine`` gets the caller's URL,
+    and the configured one, which here is the suite's own throwaway database, is
+    provably not what arrives.
+    """
+    monkeypatch.setattr(br.engine, "dispose", lambda: None)
+
+    seen: list[str | None] = []
+    monkeypatch.setattr(br, "_recreate_engine", lambda url=None: seen.append(url))
+
+    br.restore_backup(
+        backup_zip_bytes=valid_backup_zip,
+        database_url=f"sqlite:///{tmp_db_path}",
+        data_dir=backup_dirs["data_dir"],
+        covers_dir=backup_dirs["covers_dir"],
+        import_temp_dir=backup_dirs["import_temp_dir"],
+    )
+
+    assert seen == [f"sqlite:///{tmp_db_path}"]
+    assert seen[0] != br.settings.database_url
+
+
+def test_the_revision_and_the_restore_path_call_one_repair(tmp_path: Path) -> None:
+    """The alembic revision and the restore path must heal a column identically.
+
+    One canonical repair is the point: the revision imports the shared function
+    rather than holding its own SQL. Both halves of that are pinned here, that the
+    revision has no second implementation, and that running the two paths over the
+    same stored spellings leaves the same column, valid display forms included.
+    """
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine
+
+    from app.services import data_repairs
+
+    valid = ["print", "ebook", "audiobook", "comic_graphic_novel", "magazine_newspaper"]
+    unreadable = ["Stupid-medium", "", "print ", "PRINT", "42", "comic / graphic novel"]
+
+    revision = _load_repair_revision()
+    assert revision.repair_invalid_medium_values is data_repairs.repair_invalid_medium_values
+
+    revision_db = str(tmp_path / "via_revision.db")
+    stamp_db = str(tmp_path / "via_stamp.db")
+    _backup_shaped_db(revision_db, valid + unreadable, version=None)
+    _backup_shaped_db(stamp_db, valid + unreadable, version=None)
+
+    engine = create_engine(f"sqlite:///{revision_db}")
+    try:
+        with engine.connect() as conn:
+            with Operations.context(MigrationContext.configure(conn)):
+                revision.upgrade()
+            # Alembic commits the migration's transaction; without this the
+            # connection would roll the repair back on close.
+            conn.commit()
+    finally:
+        engine.dispose()
+
+    engine = create_engine(f"sqlite:///{stamp_db}")
+    try:
+        first = data_repairs.run_idempotent_data_repairs(engine)
+        second = data_repairs.run_idempotent_data_repairs(engine)
+    finally:
+        engine.dispose()
+
+    assert first == {"book.medium enum names": len(unreadable)}
+    assert second == {"book.medium enum names": 0}
+
+    via_revision = _stored_mediums(revision_db)
+    via_stamp = _stored_mediums(stamp_db)
+    assert via_revision == via_stamp, f"revision left {via_revision}, stamp left {via_stamp}"
+    for index, name in enumerate(valid, start=1):
+        assert via_stamp[f"Book {index}"] == name
+    for offset in range(len(unreadable)):
+        assert via_stamp[f"Book {len(valid) + offset + 1}"] is None
+
+
+# ── The repair's two shapes of nothing-to-do ───────────────────────────────────
+
+def _pre_medium_backup_db(db_path: str) -> None:
+    """Build a backup whose ``book`` table predates revision ``7a8b9c0d1e2f``.
+
+    That revision is what added ``book.medium``, so a backup taken by a release
+    before it has the tables of its own day and real rows, and no ``medium`` to
+    repair. Like every pre-versioning backup it has no ``alembic_version`` row.
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE user (id INTEGER PRIMARY KEY, firstname TEXT, lastname TEXT, "
+            "email TEXT, hashed_password TEXT, role VARCHAR(32), avatar_source VARCHAR(32), "
+            "credentials_version INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.execute(
+            "CREATE TABLE book (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT, "
+            "page_count INTEGER, reading_status VARCHAR(32), acquisition_status VARCHAR(32))"
+        )
+        conn.execute(
+            "INSERT INTO user (id, firstname, lastname, email, hashed_password, role, "
+            "avatar_source, credentials_version) "
+            "VALUES (1, 'Old', 'User', 'old@example.com', 'not-a-hash', 'user', 'animal', 0)"
+        )
+        conn.execute(
+            "INSERT INTO book (id, user_id, title, page_count, reading_status, "
+            "acquisition_status) VALUES (1, 1, 'Old Book', 100, 'want_to_read', 'owned')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_the_repair_reports_nothing_to_fix_on_a_database_with_no_book_table(
+    tmp_path: Path,
+) -> None:
+    """No ``book`` table at all is a no-op for the repair, not a failure.
+
+    Why this exists: that is the branch ``inspect(conn).has_table("book")`` is
+    there for, and no test had ever taken it. A restored backup of an empty or
+    freshly installed library has no ``book`` table, and a repair that turned that
+    into ``no such table: book`` would fail a restore that has nothing wrong with
+    it. The guard is also what lets the registry run every repair over a partial
+    schema without each one needing its own idea of a harmless database.
+    """
+    from sqlalchemy import create_engine
+
+    from app.services import data_repairs
+
+    db_path = str(tmp_path / "no_book_table.db")
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE user (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        assert data_repairs.run_idempotent_data_repairs(engine) == {
+            "book.medium enum names": 0
+        }
+    finally:
+        engine.dispose()
+
+
+def test_the_repair_refuses_a_book_table_that_predates_the_medium_column(
+    tmp_path: Path,
+) -> None:
+    """A ``book`` table with no ``medium`` column is refused by name, not by a SQL error.
+
+    Why this exists: ``book.medium`` only exists from revision ``7a8b9c0d1e2f``, so
+    the pre-versioning backup of an older release has a table this repair cannot
+    read, and the ``UPDATE`` used to answer with a bare ``no such column: medium``
+    from inside a restore. Refusing rather than reporting ``0`` is the deliberate
+    choice. The stamp branch has already marked this database current, so the
+    ``ALTER`` that would add the column never runs: repairing quietly here would
+    mean a restore that reports success and leaves a library where every read of
+    the ``Book`` model fails, and adding the column would make this a schema
+    migration, which a repair is not. Raising instead takes ``restore_backup``
+    through its rollback, which keeps the operator's library and tells them which
+    backup is too old.
+    """
+    from sqlalchemy import create_engine
+
+    from app.services import data_repairs
+
+    db_path = str(tmp_path / "predates_medium.db")
+    _pre_medium_backup_db(db_path)
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            data_repairs.run_idempotent_data_repairs(engine)
+    finally:
+        engine.dispose()
+
+    message = str(excinfo.value)
+    assert "no medium column" in message, message
+    assert "7a8b9c0d1e2f" in message, message
+
+    # The refusal is a refusal and not a partial run: the schema and the rows are
+    # exactly as the backup had them, and no version row appeared.
+    conn = sqlite3.connect(db_path)
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(book)")}
+        tables = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        books = conn.execute("SELECT title FROM book").fetchall()
+    finally:
+        conn.close()
+    assert "medium" not in columns
+    assert "alembic_version" not in tables
+    assert books == [("Old Book",)]
+
+
+def test_restoring_a_backup_older_than_the_medium_column_is_refused_and_rolled_back(
+    tmp_path: Path, backup_dirs: dict[str, str], monkeypatch: MonkeyPatch
+) -> None:
+    """The refusal above costs an operator nothing but the attempt.
+
+    The end to end half of the decision: a restore of a backup whose ``book`` table
+    predates ``medium`` fails, and the rollback leaves the library that was already
+    installed exactly as it was, still at head. This is what makes refusing kinder
+    than healing silently, which would have reported a working library that every
+    later read of ``Book`` fails on.
+    """
+    import app.database as db_mod
+
+    head = _head_revision()
+    current_db = str(tmp_path / "current.db")
+    _backup_shaped_db(current_db, ["ebook"], version=head)
+    before = _stored_mediums(current_db)
+
+    legacy_db = str(tmp_path / "predates_medium_backup.db")
+    _pre_medium_backup_db(legacy_db)
+
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.write(legacy_db, "database.db")
+        zf.writestr("metadata.json", json.dumps({"app_version": "0.0.0"}))
+        zf.writestr("data/", b"")
+
+    monkeypatch.setattr(br.settings, "database_url", f"sqlite:///{current_db}")
+    monkeypatch.setattr(br.engine, "dispose", lambda: None)
+
+    original_engine = db_mod.engine
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            br.restore_backup(
+                backup_zip_bytes=buf.getvalue(),
+                database_url=f"sqlite:///{current_db}",
+                data_dir=backup_dirs["data_dir"],
+                covers_dir=backup_dirs["covers_dir"],
+                import_temp_dir=backup_dirs["import_temp_dir"],
+            )
+    finally:
+        if db_mod.engine is not original_engine:
+            db_mod.engine.dispose()
+        db_mod.engine = original_engine
+
+    message = str(excinfo.value)
+    assert "Restore failed and was rolled back" in message, message
+    assert "no medium column" in message, message
+
+    # The library that was there before the attempt is the one still there.
+    assert _stored_mediums(current_db) == before
+    assert _stored_version(current_db) == head
 
 
 # ── Restore invalidates pre-restore browser sessions ───────────────────────────
@@ -925,7 +1462,7 @@ def test_restore_invalidates_pre_restore_sessions(
     engine.dispose()
 
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
     result = br.restore_backup(
         backup_zip_bytes=backup_zip,
         database_url=f"sqlite:///{current_db}",
@@ -1019,7 +1556,7 @@ def test_failed_restore_does_not_invalidate_sessions(
     backup_zip = _backup_zip_bytes(restored_src)
 
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
 
     original_read = zipfile.ZipFile.read
 
@@ -1066,7 +1603,7 @@ def _run_restore(
 ) -> dict[str, Any]:
     """Run a restore with engine recreation stubbed out (file-level restore)."""
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
     return br.restore_backup(
         backup_zip_bytes=backup_zip,
         database_url=f"sqlite:///{current_db}",
@@ -1231,7 +1768,7 @@ def test_restore_missing_credentials_schema_fails_and_rolls_back(
     # Represent the post-migration engine swap faithfully enough that the
     # failure is raised by the schema guard itself, not by a stub.
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
     with pytest.raises(RuntimeError, match="Restore failed and was rolled back"):
         br.restore_backup(
             backup_zip_bytes=backup_zip,
@@ -1271,7 +1808,7 @@ def test_late_invalidation_failure_rolls_back_and_disposes_engine(
     installed_engines: list[Any] = []
     dispose_calls: dict[int, int] = {}
 
-    def _fake_recreate_engine() -> None:
+    def _fake_recreate_engine(*_args: Any) -> None:
         """Install a fresh tracked engine, like the real _recreate_engine."""
         new_engine = _create_engine(
             f"sqlite:///{current_db}", connect_args={"check_same_thread": False}
@@ -1416,7 +1953,7 @@ def test_failed_restore_preserves_wal_committed_state(
         live.commit()
 
         monkeypatch.setattr(br.engine, "dispose", lambda: None)
-        monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+        monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
         original_read = zipfile.ZipFile.read
 
         def _bad_read(self: zipfile.ZipFile, name: str, pwd: bytes | None = None) -> bytes:
@@ -1512,7 +2049,7 @@ def test_restore_blocks_concurrent_password_reset_until_complete(
 
     monkeypatch.setattr(br, "_read_credentials_version_high_water", _pausing_read)
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
 
     restore_outcome: dict[str, Any] = {}
 
@@ -1709,7 +2246,7 @@ def test_restore_backup_restores_reviews(
 
     db_file = br._extract_db_path(f"sqlite:///{tmp_db_path}")
     monkeypatch.setattr(br.engine, "dispose", lambda: None)
-    monkeypatch.setattr(br, "_recreate_engine", lambda: None)
+    monkeypatch.setattr(br, "_recreate_engine", lambda *_args: None)
 
     br.restore_backup(
         backup_zip_bytes=backup_bytes,

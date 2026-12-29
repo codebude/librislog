@@ -13,6 +13,8 @@ const BACKEND_ERROR_MAP: Record<string, string> = {
 	'Import mapping not found.': 'error.importMappingNotFound',
 	'Confirmation phrase does not match.': 'error.invalidConfirmationPhrase',
 	'Batch update failed due to a database error': 'error.batchUpdateFailed',
+	'Medium must be one of: Print, eBook, Audiobook, Comic / Graphic Novel, Magazine / Newspaper.': 'error.invalidMediumValue',
+	'published_year must be an integer no greater than 2099': 'error.publishedYearRange',
 	'Cannot delete the last administrator account.': 'error.cannotDeleteLastAdmin',
 	'You cannot delete your own account here. Use Profile > Danger Zone.': 'error.cannotDeleteOwnAccountHere',
 };

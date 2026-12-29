@@ -23,7 +23,7 @@ from app.routers import import_ as import_router
 from app.schemas import BookImportCandidate
 from app.services import book_import
 from app.services import cover_import
-from app.services.cover_import import _MAX_REDIRECT_HOPS
+from app.services.cover_import import MAX_REDIRECT_HOPS
 
 
 @pytest.fixture(autouse=True)
@@ -1357,7 +1357,7 @@ def test_import_book_rejects_cover_redirect_chain_beyond_cap(
     """A chain longer than the hop budget is abandoned without storing anything."""
     monkeypatch.setattr(settings, "covers_dir", str(tmp_path))
     _resolve_every_host_publicly(monkeypatch)
-    routes, urls = _chain(_MAX_REDIRECT_HOPS + 1)
+    routes, urls = _chain(MAX_REDIRECT_HOPS + 1)
     fake = _FakeRedirectClient(routes)
     _install_fake_client(monkeypatch, fake)
 
@@ -1368,7 +1368,7 @@ def test_import_book_rejects_cover_redirect_chain_beyond_cap(
 
     assert resp.status_code == 201
     assert resp.json()["cover_url"] is None
-    assert fake.requested == urls[: _MAX_REDIRECT_HOPS + 1]
+    assert fake.requested == urls[: MAX_REDIRECT_HOPS + 1]
     assert urls[-1] not in fake.requested
     assert _stored_cover_names(tmp_path) == []
 
@@ -1449,10 +1449,14 @@ def test_normalize_language_invalid_code() -> None:
 
 
 def test_raise_integrity_conflict_isbn_unique() -> None:
-    """ISBN unique constraint violation should raise 409."""
+    """ISBN unique constraint violation should raise 409.
+
+    The helper now lives in app/routers/_integrity.py; reaching it through
+    the router module keeps proving that this router calls the shared one.
+    """
     exc = IntegrityError("insert", "params", Exception("UNIQUE constraint failed: book.isbn"))
     with pytest.raises(HTTPException) as exc_info:
-        import_router._raise_integrity_conflict(exc)
+        import_router.raise_integrity_conflict(exc)
     assert exc_info.value.status_code == 409
     assert "This ISBN is already used by another book." in exc_info.value.detail
 
@@ -1464,7 +1468,7 @@ def test_raise_integrity_conflict_other() -> None:
         try:
             raise exc
         except IntegrityError:
-            import_router._raise_integrity_conflict(exc)
+            import_router.raise_integrity_conflict(exc)
 
 
 def test_import_book_flush_integrity_error(client: TestClient, session: Session, monkeypatch: MonkeyPatch) -> None:

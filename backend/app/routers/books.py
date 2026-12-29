@@ -13,6 +13,7 @@ from app.auth import require_user
 from app.config import settings
 from app.database import get_session
 from app.models import AcquisitionStatus, Author, Book, BookAuthor, BookReview, BookTag, Medium, ReadingProgress, ReadingSession, ReadingStatus, Tag, User, UserSettings
+from app.routers._integrity import raise_integrity_conflict
 from app.schemas import (
     BookCreate,
     BookIdListResponse,
@@ -151,14 +152,6 @@ def _normalize_language(language: str | None) -> str | None:
     if len(normalized) != 2 or not normalized.isalpha():
         raise HTTPException(status_code=422, detail="Language must be a 2-letter ISO code (for example: EN, DE, FR).")
     return normalized
-
-
-def _raise_integrity_conflict(exc: IntegrityError) -> None:
-    """Convert ISBN unique-constraint violations to HTTP 409."""
-    message = str(exc.orig).lower() if exc.orig else str(exc).lower()
-    if ("book.isbn" in message or "uq_book_user_id_isbn" in message) and "unique" in message:
-        raise HTTPException(status_code=409, detail="This ISBN is already used by another book.") from exc
-    raise
 
 
 def _build_book_read_with_tags(book: Book, tags_text: str | None, authors: list[str] | None = None) -> BookRead:
@@ -566,7 +559,7 @@ async def create_book(
         session.flush()
     except IntegrityError as exc:
         session.rollback()
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     sync_book_tags(session, current_user.id, book.id or 0, book_in.tags)
     names = resolve_authors_payload(book_in.author, book_in.authors) or []
     sync_book_authors(session, current_user.id, book.id or 0, names)
@@ -574,7 +567,7 @@ async def create_book(
         session.commit()
     except IntegrityError as exc:
         session.rollback()
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     session.refresh(book)
     create_initial_session(session, book)
     session.commit()
@@ -744,7 +737,7 @@ def upsert_book_review(
     except IntegrityError as exc:
         # Only reachable on a concurrent first write for the same book; the
         # unique constraint on (book_id, user_id) is what keeps it at one row.
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     session.refresh(review)
     return BookReviewRead.model_validate(review, from_attributes=True)
 
@@ -846,7 +839,7 @@ async def update_book(
         session.flush()
     except IntegrityError as exc:
         session.rollback()
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     reconcile_book_sessions(session, book)
     if tags_provided:
         assert book.id is not None
@@ -860,7 +853,7 @@ async def update_book(
         session.commit()
     except IntegrityError as exc:
         session.rollback()
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     session.refresh(book)
     logger.info("Updated book: %r (id=%s) — changed %s", book.title, book.id, list(update_data))
     return build_book_read(session, book)

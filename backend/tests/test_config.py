@@ -1,6 +1,9 @@
 """Tests for app configuration validation and config endpoint."""
 
 import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -188,3 +191,162 @@ def test_developer_dotenv_values_do_not_reach_the_settings_singleton() -> None:
             leaked.append(key)
 
     assert leaked == [], f"backend/.env reached app.config.settings through: {leaked}"
+
+# ── Alembic database URL resolution ──────────────────────────────────────────
+#
+# backend/alembic/env.py must be able to reach a scratch database without going
+# through the application's own configuration. Without such a way in, a probe that
+# believes it targeted a scratch file migrates whatever ``settings.database_url``
+# names, which outside pytest is the developer's own library (``backend/.env``), and
+# in WAL mode the main file's mtime does not even move. These probes run alembic in
+# a subprocess and never let it near a database: every URL below uses a scheme that
+# exists in no dialect registry, so alembic fails while resolving the dialect. That
+# failure both names the channel env.py chose and makes a write impossible.
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+ALEMBIC_INI = str(BACKEND_DIR / "alembic.ini")
+ALEMBIC_PROBE_TIMEOUT_SECONDS = 300
+
+
+def _probe_url(channel: str) -> str:
+    """An unresolvable database URL that names the channel it stands for.
+
+    The scheme is what the assertions read: SQLAlchemy reports an unknown dialect
+    as ``sqlalchemy.dialects:<scheme>``, so the stderr of a failed run says exactly
+    which of the three channels env.py resolved.
+    """
+    return f"probe{channel}://librislog-alembic-probe/db"
+
+
+def _alembic_probe(x_url: str | None, env_override: str | None) -> tuple[int, str]:
+    """Run ``alembic upgrade head --sql`` off a probe URL and report the outcome.
+
+    ``DATABASE_URL`` is always set for the subprocess so the app-settings channel is
+    a probe URL too: an assertion that reads which dialect alembic tried to load then
+    also proves the two channels it did not use. ``ALEMBIC_DATABASE_URL`` is removed
+    first, so a developer's shell cannot decide the result.
+    """
+    environ = dict(os.environ)
+    environ["DATABASE_URL"] = _probe_url("appsettings")
+    environ.pop("ALEMBIC_DATABASE_URL", None)
+    if env_override is not None:
+        environ["ALEMBIC_DATABASE_URL"] = env_override
+
+    argv = [sys.executable, "-m", "alembic", "-c", ALEMBIC_INI]
+    if x_url is not None:
+        argv += ["-x", f"url={x_url}"]
+    argv += ["upgrade", "head", "--sql"]
+
+    finished = subprocess.run(
+        argv,
+        cwd=BACKEND_DIR,
+        env=environ,
+        capture_output=True,
+        text=True,
+        timeout=ALEMBIC_PROBE_TIMEOUT_SECONDS,
+    )
+    return finished.returncode, finished.stderr
+
+
+def _assert_resolved_channel(stderr: str, chosen: str, rejected: list[str]) -> None:
+    """The run must have tried exactly one channel's URL, and never connected."""
+    assert "NoSuchModuleError" in stderr, (
+        "the probe was expected to fail while resolving a dialect, which is what "
+        f"keeps it off any database; stderr ended with: {stderr[-400:]}"
+    )
+    assert f"sqlalchemy.dialects:{chosen}" in stderr, (
+        f"expected alembic to resolve the {chosen!r} channel; stderr: {stderr[-400:]}"
+    )
+    for other in rejected:
+        assert other not in stderr, f"alembic mentioned {other!r}, which it must not have read"
+
+
+def test_alembic_prefers_the_url_x_argument_over_every_other_channel() -> None:
+    """``-x url=`` outranks both the environment override and app settings.
+
+    Why this exists: the argument is the one channel that is scoped to a single
+    invocation, so it is the one a person reaches for when pointing alembic at a
+    scratch file. If it lost to ``settings.database_url`` the run would silently
+    continue against the database the application is configured with.
+    """
+    returncode, stderr = _alembic_probe(
+        _probe_url("xargument"), _probe_url("environment")
+    )
+
+    assert returncode != 0
+    _assert_resolved_channel(stderr, "probexargument", ["probeenvironment", "probeappsettings"])
+
+
+def test_alembic_prefers_the_url_environment_override_over_app_settings() -> None:
+    """``ALEMBIC_DATABASE_URL`` outranks ``settings.database_url``.
+
+    The environment channel exists for a run that must not disturb ``DATABASE_URL``
+    itself, which the application also reads: it lets the app keep its configured
+    database while alembic is sent somewhere else.
+    """
+    returncode, stderr = _alembic_probe(None, _probe_url("environment"))
+
+    assert returncode != 0
+    _assert_resolved_channel(stderr, "probeenvironment", ["probexargument", "probeappsettings"])
+
+
+def test_alembic_falls_back_to_app_settings_when_no_override_is_given() -> None:
+    """Normal operation must keep using ``settings.database_url`` and nothing else.
+
+    ``backend/entrypoint.sh`` runs a plain ``alembic upgrade head`` and
+    ``app.services.backup_restore`` drives alembic in-process from a ``Config`` built
+    in code: neither passes ``-x`` nor sets ``ALEMBIC_DATABASE_URL``, so both must
+    land here. This is the assertion that catches an override channel that shadows
+    the application's own database.
+    """
+    returncode, stderr = _alembic_probe(None, None)
+
+    assert returncode != 0
+    _assert_resolved_channel(stderr, "probeappsettings", ["probexargument", "probeenvironment"])
+
+
+def test_alembic_url_override_is_not_inherited_during_a_test_run() -> None:
+    """The alembic override must not leak in from the shell that started pytest.
+
+    Every alembic run in the suite pins its own scratch database, so an ambient
+    ``ALEMBIC_DATABASE_URL`` would silently redirect those runs. Deleting it is
+    enough here, because no test needs a value from outside: the two probes above
+    supply theirs through a subprocess environment.
+    """
+    assert "ALEMBIC_DATABASE_URL" not in os.environ
+
+
+def test_database_url_never_resolves_to_the_developer_library() -> None:
+    """``settings.database_url`` in a test run must be a throwaway, never the default.
+
+    Why this exists: the field's declared default is ``sqlite:///./data/librislog.db``,
+    the developer's own library, and more than one test reaches it without going
+    through a fixture, ``tests/test_database.py::test_create_db_and_tables`` most
+    directly, because ``app.database`` builds its engine from the singleton at import
+    time. Deleting ``DATABASE_URL`` from the environment, the way the hermetic
+    settings are handled, therefore fixes nothing: it leaves that default in place.
+    ``tests/conftest.py`` forces the variable to a file in the system temp directory
+    instead, and this is the tripwire for whoever turns that into a deletion.
+    """
+    from app.config import Settings, settings
+
+    declared_default = Settings.model_fields["database_url"].get_default(
+        call_default_factory=True
+    )
+    assert isinstance(declared_default, str)
+    assert settings.database_url != declared_default, (
+        f"settings.database_url is the declared default {declared_default!r}, which is "
+        "the developer's database: tests/conftest.py must force DATABASE_URL"
+    )
+    assert os.environ.get("DATABASE_URL") == settings.database_url, (
+        "the forced value must arrive through the environment, since that is the "
+        "channel both app.config and alembic/env.py read"
+    )
+
+    prefix = "sqlite:///"
+    assert settings.database_url.startswith(prefix)
+    forced_path = settings.database_url.removeprefix(prefix)
+    assert forced_path.startswith(str(Path(tempfile.gettempdir()))), (
+        f"{forced_path!r} is not inside the system temp directory"
+    )
+    assert Path(forced_path).name.startswith("librislog-pytest-"), forced_path
