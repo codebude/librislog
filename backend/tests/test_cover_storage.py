@@ -252,7 +252,7 @@ async def test_attempt_cover_download_reports_redirect_refused(
     tmp_path: Path, client: Any, expected: CoverRefusal
 ) -> None:
     """A refusal from the redirect layer becomes the category, never its detail."""
-    outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)  # ty: ignore[invalid-argument-type]
+    outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)
 
     assert outcome.reason is expected
     assert outcome.filename is None
@@ -265,7 +265,7 @@ async def test_attempt_cover_download_redirect_refused_leaks_nothing(
     """Security: the refused hop stays out of the value returned to the caller."""
     recorder = _install_recording_logger(monkeypatch)
 
-    outcome = await attempt_cover_download(  # ty: ignore[invalid-argument-type]
+    outcome = await attempt_cover_download(
         _IMAGE_URL, tmp_path, _SafetyFailingClient(), _USER_ID
     )
 
@@ -306,7 +306,7 @@ async def test_every_redirect_safety_error_reports_a_redirect_category(tmp_path:
     for cls in classes:
         client = _RaisingClient(cls(f"refused hop pointing at {_SafetyFailingClient.SECRET_TARGET}"))
 
-        outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)  # ty: ignore[invalid-argument-type]
+        outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)
 
         assert outcome.reason is CoverRefusal.REDIRECT_REFUSED, f"{cls.__name__} was not classified as a refused redirect"
         assert outcome.filename is None
@@ -328,7 +328,7 @@ async def test_attempt_cover_download_fetch_failed_leaks_no_target_from_exceptio
     error = httpx.ConnectError(f"Cannot connect to host 169.254.169.254:8080 ssl:default [connect failed for {secret}]")
     client = _RaisingClient(error)
 
-    outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)  # ty: ignore[invalid-argument-type]
+    outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)
 
     assert outcome.reason is CoverRefusal.FETCH_FAILED
     assert outcome.filename is None

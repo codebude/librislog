@@ -2315,12 +2315,15 @@ def test_cover_warning_collector_reports_url_within_the_bound() -> None:
     collector.add(2, over_bound, CoverRefusal.FETCH_FAILED)
     collector.add(3, "h" * 5_000, CoverRefusal.FETCH_FAILED)
 
-    kept, cut_by_one, cut_by_much = (entry["url"] for entry in collector.entries)
+    # entries is a JSON-shaped dict[str, object] (it is what the completion event
+    # carries), so the reported URL is narrowed to str here before it is measured.
+    reported_urls = [str(entry["url"]) for entry in collector.entries]
+    kept, cut_by_one, cut_by_much = reported_urls
     assert kept == at_bound, "a value at the bound is reported unchanged"
     assert len(cut_by_one) == bound
     assert cut_by_one == "h" * (bound - len(mark)) + mark
     assert len(cut_by_much) == bound
-    for reported in (kept, cut_by_one, cut_by_much):
+    for reported in reported_urls:
         assert len(reported) <= bound
 
 
