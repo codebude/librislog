@@ -922,6 +922,18 @@
       "showAllIssues": "Afficher tous les problèmes ({count})",
       "showAllFailures": "Afficher toutes les lignes échouées ({count})",
       "completed": "Importation terminée. Importés : {imported}, échoués : {failed}",
+      "coversSkipped": "Couvertures ignorées : {count}",
+      "showAllCoverWarnings": "Afficher toutes les couvertures ignorées ({count})",
+      "coverWarningsMore": "{count} autres couvertures ignorées ne sont pas listées.",
+      "coverReasons": {
+        "unsupportedScheme": "N'est pas une URL HTTP(S), ce serveur ne l'a donc jamais demandée.",
+        "unencodableUrl": "Contient des caractères que ce serveur ne peut pas traiter.",
+        "unsafeAddress": "Pointe vers une adresse privée, interne ou non résolvable que ce serveur ne demandera pas.",
+        "redirectRefused": "Redirigé vers une adresse que ce serveur ne suivra pas.",
+        "fetchFailed": "Ce serveur n'a pas pu télécharger la couverture.",
+        "notAnImage": "N'a pas renvoyé une image exploitable.",
+        "unknown": "La couverture n'a pas pu être chargée."
+      },
       "errors": {
         "parseFailed": "Échec de l'analyse du fichier.",
         "saveMappingFailed": "Échec de l'enregistrement du mappage.",

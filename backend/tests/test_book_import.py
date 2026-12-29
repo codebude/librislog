@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timezone
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -9,6 +10,8 @@ import pytest
 
 from app.schemas import BookImportCandidate
 from app.services import book_import as bi
+from app.services import cover_import
+from app.services.cover_import import _MAX_REDIRECT_HOPS
 
 
 @pytest.fixture(autouse=True)
@@ -23,6 +26,28 @@ def _all_sources_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(bi.settings, f"{spec.stage}_import_search_enabled", True)
     # Google Books is the fallback, not a registry entry.
     monkeypatch.setattr(bi.settings, "google_books_import_search_enabled", True)
+
+
+#: A public address every hostname resolves to in this module, so the cover
+#: URL safety checks never touch real DNS. Same value as the helpers in
+#: test_cover_import.py and test_import.py; it is globally routable.
+PUBLIC_IP: str = "93.184.216.34"
+
+
+@pytest.fixture(autouse=True)
+def _dns_resolves_publicly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin ``cover_import``'s DNS to one public address for the whole module.
+
+    ``is_safe_cover_import_url`` resolves host names before a cover URL is
+    probed; the tests here use placeholder host names, so resolution is
+    pinned rather than performed. Tests that need a name to resolve into a
+    restricted range re-patch ``getaddrinfo`` themselves.
+    """
+    monkeypatch.setattr(
+        cover_import.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(None, None, None, None, (PUBLIC_IP, 443))],
+    )
 
 
 # ── SourceBackendError ─────────────────────────────────────────────────────────
@@ -610,7 +635,282 @@ async def test_best_google_books_cover_no_candidates() -> None:
     assert result is None
 
 
+# ── _best_google_books_cover SSRF hardening ────────────────────────────────────
+
+#: Alibaba Cloud's metadata endpoint, inside carrier-grade-shared 100.64.0.0/10.
+_CGNAT_METADATA_URL: str = "http://100.100.100.200/latest/meta-data/"
+
+
+class _ProbeResponse:
+    """Minimal response stub for cover-probe tests."""
+
+    def __init__(
+        self,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> None:
+        self.status_code: int = status_code
+        self.headers: dict[str, str] = headers or {}
+        self._body: dict[str, Any] = body or {}
+
+    def raise_for_status(self) -> None:
+        if not 200 <= self.status_code < 300:
+            raise httpx.HTTPStatusError("error", request=None, response=self)  # ty: ignore[invalid-argument-type]
+
+    def json(self) -> dict[str, Any]:
+        return self._body
+
+
+class _ProbeClient:
+    """Fake httpx client that serves volume GETs and HEADs from route tables.
+
+    Every HEAD URL is recorded. The client raises when ``head`` is called with
+    ``follow_redirects=True`` and when any unexpected URL is requested:
+    redirect handling must stay with ``_get_with_safe_redirects``, which
+    validates each hop before requesting it, and never with httpx.
+    """
+
+    def __init__(
+        self,
+        head_routes: dict[str, _ProbeResponse],
+        get_routes: dict[str, _ProbeResponse] | None = None,
+    ) -> None:
+        self._head_routes = head_routes
+        self._get_routes = get_routes or {}
+        self.head_requested: list[str] = []
+
+    async def get(self, url: str, **_kwargs: Any) -> _ProbeResponse:
+        if url not in self._get_routes:
+            raise AssertionError(f"unexpected GET {url}")
+        return self._get_routes[url]
+
+    async def head(self, url: str, **kwargs: Any) -> _ProbeResponse:
+        assert kwargs.get("follow_redirects", False) is False, (
+            "httpx must not follow cover redirects on its own"
+        )
+        self.head_requested.append(url)
+        return self._head_routes.get(url, _ProbeResponse(404))
+
+
+def _volume_response(image_links: dict[str, object]) -> _ProbeResponse:
+    """A volume-record GET response carrying the given imageLink sizes.
+
+    The value type is deliberately wide: the non-string test feeds JSON
+    payload shapes (ints, lists) that a hostile or broken API could return.
+    """
+    return _ProbeResponse(200, body={"volumeInfo": {"imageLinks": image_links}})
+
+
+_VOLUME_ID: str = "vol1"
+_VOLUME_URL: str = f"{bi.GOOGLE_BOOKS_SEARCH_URL}/{_VOLUME_ID}"
+_FALLBACK_URL: str = "https://books.example.com/thumb.jpg"
+
+
+def _image_response() -> _ProbeResponse:
+    """A 200 image response large enough to be picked as the best cover."""
+    return _ProbeResponse(200, {"content-type": "image/jpeg", "content-length": "50000"})
+
+
+def _redirect(location: str) -> _ProbeResponse:
+    """A 302 response pointing at *location*."""
+    return _ProbeResponse(302, {"location": location})
+
+
+@pytest.mark.anyio
+async def test_best_cover_restricted_initial_url_issues_no_request() -> None:
+    """A candidate pointing at a restricted address is refused before any request."""
+    client = _ProbeClient({})
+
+    result = await bi._best_google_books_cover(None, _CGNAT_METADATA_URL, client)  # ty: ignore[invalid-argument-type]
+
+    assert client.head_requested == []
+    assert result is None
+
+
+@pytest.mark.anyio
+async def test_best_cover_redirect_into_restricted_address_is_refused() -> None:
+    """A safe host redirecting into a metadata address stops the chain dead.
+
+    The refused large candidate simply disappears; the thumbnail fallback is
+    still returned as the "no better cover found" answer, exactly as a failed
+    probe always has been. A later cover download re-validates it hop by hop.
+    """
+    large = "https://books.example.com/large.jpg"
+    restricted = "http://169.254.169.254/latest/meta-data/"
+    after_restricted = "https://cdn.example.org/cover.jpg"
+    client = _ProbeClient(
+        head_routes={
+            large: _redirect(restricted),
+            restricted: _redirect(after_restricted),
+            after_restricted: _image_response(),
+        },
+        get_routes={_VOLUME_URL: _volume_response({"large": large})},
+    )
+
+    result = await bi._best_google_books_cover(_VOLUME_ID, _FALLBACK_URL, client)  # ty: ignore[invalid-argument-type]
+
+    assert restricted not in client.head_requested, "the restricted redirect target was requested"
+    assert after_restricted not in client.head_requested, "hops behind the refusal were followed"
+    assert client.head_requested == [large, _FALLBACK_URL]
+    assert result == _FALLBACK_URL
+
+
+@pytest.mark.anyio
+async def test_best_cover_redirect_chain_beyond_hop_budget_is_refused() -> None:
+    """A redirect chain longer than the hop budget is abandoned without a cover
+    for that candidate, and the remaining candidates behave normally."""
+    urls = [
+        f"https://covers.example.com/cover-{index}.jpg"
+        for index in range(_MAX_REDIRECT_HOPS + 2)
+    ]
+    client = _ProbeClient(
+        head_routes={url: _redirect(urls[i + 1]) for i, url in enumerate(urls[:-1])}
+        | {urls[-1]: _image_response()},
+        get_routes={_VOLUME_URL: _volume_response({"large": urls[0]})},
+    )
+
+    result = await bi._best_google_books_cover(_VOLUME_ID, _FALLBACK_URL, client)  # ty: ignore[invalid-argument-type]
+
+    assert client.head_requested == urls[: _MAX_REDIRECT_HOPS + 1] + [_FALLBACK_URL]
+    assert urls[-1] not in client.head_requested
+    assert result == _FALLBACK_URL
+
+
+@pytest.mark.anyio
+async def test_best_cover_follows_redirect_to_other_safe_host() -> None:
+    """A legitimate redirect to another safe public host still yields the larger cover."""
+    large = "https://books.example.com/large.jpg"
+    final = "https://cdn.example.org/large.jpg"
+    client = _ProbeClient(
+        head_routes={large: _redirect(final), final: _image_response()},
+        get_routes={_VOLUME_URL: _volume_response({"large": large})},
+    )
+
+    result = await bi._best_google_books_cover(_VOLUME_ID, _FALLBACK_URL, client)  # ty: ignore[invalid-argument-type]
+
+    assert result == large
+    assert client.head_requested == [large, final]
+
+
+@pytest.mark.anyio
+async def test_best_cover_uppercase_http_metadata_url_cannot_bypass_checks() -> None:
+    """An uppercase HTTP:// payload value gets upgraded and then refused.
+
+    The old substring ``replace("http://", "https://")`` left ``HTTP://``
+    untouched, and httpx normalises the scheme anyway, so the restricted
+    address was requested as plain http. The scheme is now compared properly,
+    so the URL is upgraded, passes the scheme gate, and is refused by the
+    address check before anything is sent.
+    """
+    client = _ProbeClient({_CGNAT_METADATA_URL: _image_response()})
+
+    result = await bi._best_google_books_cover(None, "HTTP://100.100.100.200/latest/meta-data/", client)  # ty: ignore[invalid-argument-type]
+
+    assert client.head_requested == []
+    assert result is None
+
+
+@pytest.mark.anyio
+async def test_best_cover_uppercase_http_is_upgraded_before_requesting() -> None:
+    """An uppercase HTTP:// value on a safe host is requested as https only."""
+    start = "HTTP://books.example.com/large.jpg"
+    upgraded = "https://books.example.com/large.jpg"
+    client = _ProbeClient({upgraded: _image_response()})
+
+    result = await bi._best_google_books_cover(None, start, client)  # ty: ignore[invalid-argument-type]
+
+    assert result == upgraded
+    assert client.head_requested == [upgraded], "the uppercase http URL was requested"
+
+
+@pytest.mark.anyio
+async def test_best_cover_non_http_scheme_is_refused() -> None:
+    """A payload URL with a non-http(s) scheme never leaves and yields no cover."""
+    client = _ProbeClient({})
+
+    result = await bi._best_google_books_cover(None, "ftp://covers.example.com/cover.jpg", client)  # ty: ignore[invalid-argument-type]
+
+    assert client.head_requested == []
+    assert result is None
+
+
+@pytest.mark.anyio
+async def test_best_cover_uppercase_https_scheme_is_normalised() -> None:
+    """An uppercase HTTPS:// payload value is probed and returned as lowercase.
+
+    The scheme gate in ``is_external_cover_url`` is case-sensitive, so the
+    helper must rebuild a lowercase ``https`` prefix; handing the uppercase
+    value on would silently refuse a perfectly safe cover size. httpx itself
+    normalised scheme case, so the old code never noticed.
+    """
+    large = "HTTPS://books.example.com/large.jpg"
+    normalized = "https://books.example.com/large.jpg"
+    client = _ProbeClient(
+        head_routes={normalized: _image_response()},
+        get_routes={_VOLUME_URL: _volume_response({"large": large})},
+    )
+
+    result = await bi._best_google_books_cover(_VOLUME_ID, None, client)  # ty: ignore[invalid-argument-type]
+
+    assert result == normalized
+    assert client.head_requested == [normalized]
+
+
+@pytest.mark.anyio
+async def test_best_cover_non_string_image_link_is_skipped() -> None:
+    """An imageLink that is not a string is dropped, not raised out of.
+
+    JSON payload values may be numbers, lists, or dicts; a crash on one item
+    would discard every Google Books candidate for the query because the
+    cover-resolution gather has no per-item error handling.
+    """
+    client = _ProbeClient(
+        head_routes={_FALLBACK_URL: _image_response()},
+        get_routes={_VOLUME_URL: _volume_response({"large": 123, "medium": ["https://x/y.jpg"]})},
+    )
+
+    result = await bi._best_google_books_cover(_VOLUME_ID, _FALLBACK_URL, client)  # ty: ignore[invalid-argument-type]
+
+    assert client.head_requested == [_FALLBACK_URL]
+    assert result == _FALLBACK_URL
+
+
+@pytest.mark.anyio
+async def test_best_cover_malformed_content_length_skips_candidate() -> None:
+    """A 200 image response whose content-length cannot be parsed loses that
+    candidate and never raises out of the probe."""
+    large = "https://books.example.com/large.jpg"
+    client = _ProbeClient(
+        head_routes={
+            large: _ProbeResponse(200, {"content-type": "image/jpeg", "content-length": "abc"}),
+        },
+        get_routes={_VOLUME_URL: _volume_response({"large": large})},
+    )
+
+    result = await bi._best_google_books_cover(_VOLUME_ID, None, client)  # ty: ignore[invalid-argument-type]
+
+    assert client.head_requested == [large]
+    assert result is None
+
+
 # ── map_google_books ───────────────────────────────────────────────────────────
+
+
+def test_map_google_books_thumbnail_scheme_handling() -> None:
+    """The thumbnail goes through the strict scheme helper: uppercase http is
+    upgraded, and a non-string payload value yields no cover, not AttributeError."""
+    item_http = {
+        "volumeInfo": {
+            "title": "Book",
+            "imageLinks": {"thumbnail": "HTTP://books.example.com/t.jpg"},
+        }
+    }
+    assert bi.map_google_books(item_http).cover_url == "https://books.example.com/t.jpg"
+
+    item_int = {"volumeInfo": {"title": "Book", "imageLinks": {"thumbnail": 42}}}
+    assert bi.map_google_books(item_int).cover_url is None
+
 
 def test_map_google_books_full() -> None:
     item = {

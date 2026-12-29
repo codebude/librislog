@@ -150,6 +150,36 @@ Before importing:
 
 The import process shows progress with a count of imported and failed rows.
 
+### Cover images in an import
+
+The optional `cover_url` field takes an HTTP(S) URL to an image. LibrisLog downloads
+each cover itself and stores a local copy in `COVERS_DIR`, and it will not request an
+address it considers unsafe: loopback, private, link-local, carrier-grade NAT, and
+other non-public addresses are refused, as is a redirect that points at one of them.
+
+A cover that cannot be fetched never fails its row. The book is still imported, the
+import continues, and `failed` stays unchanged. Instead the completion result lists
+the skipped covers under **Covers skipped**, one entry per row with the reason it was
+skipped and the cover value from that row:
+
+| Reason shown | What it means |
+| --- | --- |
+| Not an HTTP(S) URL, so this server never requested it. | The cell is not an `http` or `https` URL, so it was never requested. A relative path or a base64 string lands here. |
+| Contains characters this server cannot process. | The value cannot be handled as a URL at all. |
+| Points at a private, internal, or unresolvable address, which this server will not request. | The address is one LibrisLog will not request, or the host name does not resolve. |
+| Redirected to an address this server will not follow. | The cover host sent the request somewhere unsafe, so the whole fetch was refused. |
+| This server could not download the cover. | The host answered with an error, refused the connection, or timed out. |
+| Did not return a usable image. | The URL answered but was not an image, or was too small to be a cover. |
+
+The list is capped at 50 entries and says how many further skipped covers are not
+listed, so a file with a broken cover on every row still produces a readable result.
+The **Simulate** step and the per-row preview warn about an unsafe cover URL before
+anything is downloaded, so you can fix the file instead of importing without covers.
+
+Reasons describe the refusal only. A cover host that redirects into a private network
+is reported as "Redirected to an address this server will not follow", and the address
+it pointed at is written to the server log rather than shown in the browser.
+
 ## Backup & Restore
 
 Backup and restore are admin-only features. See [Administration](./administration) for details.

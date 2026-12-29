@@ -922,6 +922,18 @@
       "showAllIssues": "Alle Probleme anzeigen ({count})",
       "showAllFailures": "Alle fehlgeschlagenen Zeilen anzeigen ({count})",
       "completed": "Import abgeschlossen. Importiert: {imported}, fehlgeschlagen: {failed}",
+      "coversSkipped": "Übersprungene Cover: {count}",
+      "showAllCoverWarnings": "Alle übersprungenen Cover anzeigen ({count})",
+      "coverWarningsMore": "{count} weitere übersprungene Cover sind nicht aufgelistet.",
+      "coverReasons": {
+        "unsupportedScheme": "Keine HTTP(S)-URL, deshalb hat dieser Server sie nie angefragt.",
+        "unencodableUrl": "Enthält Zeichen, die dieser Server nicht verarbeiten kann.",
+        "unsafeAddress": "Zeigt auf eine private, interne oder nicht auflösbare Adresse, die dieser Server nicht anfragt.",
+        "redirectRefused": "Wurde zu einer Adresse weitergeleitet, der dieser Server nicht folgt.",
+        "fetchFailed": "Dieser Server konnte das Cover nicht herunterladen.",
+        "notAnImage": "Hat kein verwendbares Bild zurückgegeben.",
+        "unknown": "Das Cover konnte nicht geladen werden."
+      },
       "errors": {
         "parseFailed": "Datei konnte nicht eingelesen werden.",
         "saveMappingFailed": "Zuordnung konnte nicht gespeichert werden.",
