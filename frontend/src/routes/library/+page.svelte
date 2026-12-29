@@ -616,7 +616,7 @@
 			<SearchHelp />
 			{#if searchQuery}
 				<span class="text-sm text-base-content/50 whitespace-nowrap shrink-0">
-					{totalCount} {totalCount === 1 ? $_('common.result') : $_('common.results')}
+					{$_('common.resultCount', { values: { count: totalCount } })}
 				</span>
 			{/if}
 		</div>

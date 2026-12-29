@@ -120,9 +120,7 @@
 			return $_('import.sourceSkipped', { values: { source } });
 		}
 		if ('reason' in s) return $_('import.sourceBackendError', { values: { source } });
-		return $_('import.resultCount', {
-			values: { source, count: s.count, suffix: s.count === 1 ? '' : 's' }
-		});
+		return $_('import.resultCount', { values: { source, count: s.count } });
 	}
 
 	function stageIcon(s: SearchStage): string {
@@ -460,10 +458,10 @@
 							{/if}
 							{#if selected.page_count}
 								<span>·</span>
-								<span>{selected.page_count} {$_('book.pages').toLowerCase()}</span>
+								<span>{$_('book.pagesCount', { values: { count: selected.page_count } })}</span>
 							{/if}
 							{#if group.variants.length > 1}
-								<span class="badge badge-ghost badge-xs">{group.variants.length} {$_('import.groupResultPlural')}</span>
+								<span class="badge badge-ghost badge-xs">{$_('import.groupResultCount', { values: { count: group.variants.length } })}</span>
 							{/if}
 						</div>
 						{#if groupImported}
@@ -532,7 +530,9 @@
 										{[
 											variant.published_year,
 											variant.language,
-											variant.page_count ? `${variant.page_count} ${$_('book.pages').toLowerCase()}` : null,
+											variant.page_count
+												? $_('book.pagesCount', { values: { count: variant.page_count } })
+												: null,
 											variant.isbn
 									].filter(Boolean).join(' · ')}
 									</p>

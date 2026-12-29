@@ -380,7 +380,7 @@ test.describe('Data Hygiene', () => {
 		const rows = page.locator('table tbody tr');
 		await rows.filter({ hasText: 'Missing ISBN' }).locator('input[type="checkbox"]').check();
 		await rows.filter({ hasText: 'Complete Book' }).locator('input[type="checkbox"]').check();
-		await expect(page.getByText('2 book(s) selected')).toBeVisible();
+		await expect(page.getByText('2 books selected')).toBeVisible();
 
 		const fieldSelect = page.getByLabel('Field to update');
 		await expect(fieldSelect.locator('option[value="isbn"]')).toHaveCount(1);
@@ -443,7 +443,7 @@ test.describe('Data Hygiene', () => {
 		// shape really exists in a user's library.
 		const rows = page.locator('table tbody tr');
 		await rows.filter({ hasText: 'Missing Publisher' }).locator('input[type="checkbox"]').check();
-		await expect(page.getByText('1 book(s) selected')).toBeVisible();
+		await expect(page.getByText('1 book selected')).toBeVisible();
 
 		const fieldSelect = page.getByLabel('Field to update');
 		await expect(fieldSelect.locator('option[value="published_year"]')).toHaveCount(1);

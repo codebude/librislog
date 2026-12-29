@@ -106,6 +106,38 @@ export async function mockImportSearchStream(page: Page, candidates: ImportCandi
 }
 
 /**
+ * Answer the import candidate stream with one `done` event per source.
+ *
+ * `mockImportSearchStream` reports a single source, so every progress line it
+ * produces carries the same count. A spec that shows the per source lines with
+ * different numbers, which is what the plural of `import.resultCount` is
+ * rendered against, needs each source to answer with its own count.
+ */
+export async function mockSourceCountStream(
+	page: Page,
+	counts: Record<string, number>,
+	candidates: ImportCandidate[]
+): Promise<void> {
+	const events = [
+		...Object.entries(counts).flatMap(([stage, count]) => [
+			{ stage, status: 'searching' },
+			{ stage, status: 'done', count }
+		]),
+		{ stage: 'complete', results: candidates }
+	]
+		.map((event) => `data: ${JSON.stringify(event)}\n\n`)
+		.join('');
+
+	await page.route('**/api/import/search/stream*', (route) =>
+		route.fulfill({
+			status: 200,
+			headers: { 'Content-Type': 'text/event-stream' },
+			body: events
+		})
+	);
+}
+
+/**
  * Answer `POST /api/covers/import-url` with a stored local cover path.
  *
  * The default is an asset the frontend really serves, so the drawer preview
