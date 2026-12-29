@@ -924,6 +924,18 @@
       "showAllIssues": "Show all issues ({count})",
       "showAllFailures": "Show all failed rows ({count})",
       "completed": "Import complete. Imported: {imported}, failed: {failed}",
+      "coversSkipped": "Covers skipped: {count}",
+      "showAllCoverWarnings": "Show all skipped covers ({count})",
+      "coverWarningsMore": "{count} further skipped covers are not listed.",
+      "coverReasons": {
+        "unsupportedScheme": "Not an HTTP(S) URL, so this server never requested it.",
+        "unencodableUrl": "Contains characters this server cannot process.",
+        "unsafeAddress": "Points at a private, internal, or unresolvable address, which this server will not request.",
+        "redirectRefused": "Redirected to an address this server will not follow.",
+        "fetchFailed": "This server could not download the cover.",
+        "notAnImage": "Did not return a usable image.",
+        "unknown": "The cover could not be loaded."
+      },
       "errors": {
         "parseFailed": "Failed to parse file.",
         "saveMappingFailed": "Failed to save mapping.",

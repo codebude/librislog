@@ -734,6 +734,28 @@ export interface PublicProfileResponse {
 	statistics: Record<string, unknown> | null;
 }
 
+/**
+ * Why a row's cover was skipped, as reported by the backend
+ * (`CoverRefusal` in `app/services/cover_storage.py`). The set is small and
+ * stable, and each reason only says what the user has to fix: it never carries
+ * a redirect target or an address the server learned while fetching.
+ */
+export type CoverWarningReason =
+	| 'unsupported_scheme'
+	| 'unencodable_url'
+	| 'unsafe_address'
+	| 'redirect_refused'
+	| 'fetch_failed'
+	| 'not_an_image';
+
+/** One skipped cover: the row it came from and the cover value that row held. */
+export interface CoverWarning {
+	row: number;
+	reason: CoverWarningReason;
+	/** The cover cell as submitted, never a URL derived from a response. */
+	url: string;
+}
+
 export type DataImportEvent =
 	| { event: 'start'; total_rows: number }
 	| { event: 'progress'; processed: number; total: number; percent: number }
@@ -742,5 +764,11 @@ export type DataImportEvent =
 			imported: number;
 			failed: number;
 			failures: Array<{ row: number; error: string; data: Record<string, unknown> }>;
+			/** Covers skipped across the whole run, including those left off the list. */
+			covers_skipped?: number;
+			/** The skipped covers this event lists, capped by the backend. */
+			cover_warnings?: CoverWarning[];
+			/** How many skipped covers the capped list leaves out. */
+			cover_warnings_omitted?: number;
 	  }
 	| { event: 'error'; message: string };

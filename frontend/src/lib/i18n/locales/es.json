@@ -922,6 +922,18 @@
       "showAllIssues": "Mostrar todos los problemas ({count})",
       "showAllFailures": "Mostrar todas las filas fallidas ({count})",
       "completed": "Importación completada. Importados: {imported}, fallidos: {failed}",
+      "coversSkipped": "Portadas omitidas: {count}",
+      "showAllCoverWarnings": "Mostrar todas las portadas omitidas ({count})",
+      "coverWarningsMore": "No se listan {count} portadas omitidas más.",
+      "coverReasons": {
+        "unsupportedScheme": "No es una URL HTTP(S), así que este servidor nunca la solicitó.",
+        "unencodableUrl": "Contiene caracteres que este servidor no puede procesar.",
+        "unsafeAddress": "Apunta a una dirección privada, interna o no resoluble que este servidor no solicitará.",
+        "redirectRefused": "Redirigió a una dirección que este servidor no seguirá.",
+        "fetchFailed": "Este servidor no pudo descargar la portada.",
+        "notAnImage": "No devolvió una imagen utilizable.",
+        "unknown": "No se pudo cargar la portada."
+      },
       "errors": {
         "parseFailed": "Error al analizar el archivo.",
         "saveMappingFailed": "Error al guardar la asignación.",

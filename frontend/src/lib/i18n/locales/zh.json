@@ -922,6 +922,18 @@
       "showAllIssues": "显示所有问题 ({count})",
       "showAllFailures": "显示所有失败行 ({count})",
       "completed": "导入完成。已导入：{imported}，失败：{failed}",
+      "coversSkipped": "已跳过封面：{count}",
+      "showAllCoverWarnings": "显示全部跳过的封面（{count}）",
+      "coverWarningsMore": "另有 {count} 个跳过的封面未列出。",
+      "coverReasons": {
+        "unsupportedScheme": "不是 HTTP(S) URL，本服务器从未请求它。",
+        "unencodableUrl": "包含本服务器无法处理的字符。",
+        "unsafeAddress": "指向私有、内部或无法解析的地址，本服务器不会请求。",
+        "redirectRefused": "被重定向到本服务器不会跟随的地址。",
+        "fetchFailed": "本服务器无法下载该封面。",
+        "notAnImage": "未返回可用的图片。",
+        "unknown": "无法加载该封面。"
+      },
       "errors": {
         "parseFailed": "解析文件失败。",
         "saveMappingFailed": "保存映射失败。",
