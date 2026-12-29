@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.services.cover_storage import download_cover
+from app.services.cover_storage import CoverRefusal, RedirectSafetyError, download_cover
 
 logger = logging.getLogger(__name__)
 
@@ -21,11 +21,11 @@ _MAX_REDIRECT_HOPS: int = 3
 _REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 
 
-class UnsafeRedirectError(ValueError):
+class UnsafeRedirectError(RedirectSafetyError, ValueError):
     """Raised when a URL, or a redirect target, fails the cover import checks."""
 
 
-class TooManyRedirectsError(ValueError):
+class TooManyRedirectsError(RedirectSafetyError, ValueError):
     """Raised when a redirect chain is longer than the allowed hop budget."""
 
 

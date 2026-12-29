@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 from app.time_utils import utcnow
 from app.services.authors import parse_authors, sync_book_authors
 from app.services.cover_import import SafeRedirectClient, is_safe_cover_import_url
-from app.services.cover_storage import download_cover
+from app.services.cover_storage import attempt_cover_download
 from app.services.tags import sync_book_tags
 from app.services.isbn_utils import normalize_isbn
 
@@ -1028,9 +1028,9 @@ async def execute_import(
                     elif not is_safe_cover_import_url(cover_candidate):
                         logger.warning("Skipping cover URL for unsafe address: %s", cover_candidate)
                     else:
-                        filename = await download_cover(cover_candidate, settings.covers_dir, fetcher, user.id)
-                        if filename:
-                            cover_url = f"/api/covers/{filename}"
+                        outcome = await attempt_cover_download(cover_candidate, settings.covers_dir, fetcher, user.id)
+                        if outcome.stored:
+                            cover_url = f"/api/covers/{outcome.filename}"
 
                 page_count = _parse_int(row_data.get("page_count"), "page_count")
                 book = Book(

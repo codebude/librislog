@@ -21,6 +21,7 @@ from app.services.cover_import import (
     is_external_cover_url,
     is_safe_cover_import_url,
 )
+from app.services.cover_storage import CoverRefusal, RedirectSafetyError
 
 
 def test_is_external_cover_url_http_and_https() -> None:
@@ -572,3 +573,35 @@ async def test_get_with_safe_redirects_rejects_surrogate_location(
         await _get_with_safe_redirects(_fetch, _SAFE_URL)
 
     assert requested == [_SAFE_URL]
+
+
+def test_redirect_safety_errors_are_the_classified_family() -> None:
+    """Both redirect refusals are recognisable without naming the redirect layer.
+
+    ``cover_storage`` classifies a refused hop through this marker, and cannot
+    import ``cover_import`` because that module imports it. A new refusal type
+    that skips the marker would be reported as an ordinary failed fetch.
+    """
+    assert issubclass(UnsafeRedirectError, RedirectSafetyError)
+    assert issubclass(TooManyRedirectsError, RedirectSafetyError)
+    assert issubclass(UnsafeRedirectError, ValueError)
+
+
+def test_cover_import_declares_no_refusal_without_the_marker() -> None:
+    """Every exception the redirect layer can raise carries the marker.
+
+    :mod:`app.services.cover_storage` turns a refused hop into
+    :attr:`CoverRefusal.REDIRECT_REFUSED` by catching the marker. A refusal added
+    here that forgot to inherit it would still refuse the cover, but would be
+    reported to the user as an ordinary failed download, which points them at the
+    wrong fix. This catches that without naming the classes, so the family can grow.
+    """
+    declared = {
+        name: member
+        for name, member in vars(cover_import).items()
+        if isinstance(member, type) and issubclass(member, Exception) and member.__module__ == cover_import.__name__
+    }
+
+    assert {"UnsafeRedirectError", "TooManyRedirectsError"} <= set(declared)
+    unmarked = sorted(name for name, member in declared.items() if not issubclass(member, RedirectSafetyError))
+    assert unmarked == []

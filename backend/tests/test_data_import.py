@@ -23,6 +23,7 @@ from app.schemas import ImportFieldConfig
 from app.services import cover_import
 from app.services import data_import as di
 from app.services.cover_import import _MAX_REDIRECT_HOPS
+from app.services.cover_storage import CoverDownload, CoverRefusal
 from app.services.authors import authors_list_for_book, sync_book_authors
 from app.services.data_export import _serialize_datetime, build_export_zip
 from app.services.tags import sync_book_tags, tags_list_for_book
@@ -1092,11 +1093,11 @@ async def test_execute_import_cover_download(session: Session, tmp_path: Path, m
 
     calls: list[tuple[str, str, int]] = []
 
-    async def _fake_download(url: str, covers_dir: str, client: Any, user_id: int) -> str:
+    async def _fake_download(url: str, covers_dir: str, client: Any, user_id: int) -> CoverDownload:
         calls.append((url, covers_dir, user_id))
-        return "cover_123.jpg"
+        return CoverDownload(filename="cover_123.jpg")
 
-    monkeypatch.setattr(di, "download_cover", _fake_download)
+    monkeypatch.setattr(di, "attempt_cover_download", _fake_download)
 
     events = []
     async for event in di.execute_import(
