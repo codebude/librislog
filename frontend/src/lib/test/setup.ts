@@ -12,35 +12,30 @@ if (typeof crypto !== 'undefined' && !crypto.randomUUID) {
 }
 
 // --- Mock svelte-i18n ($lib/i18n) ---
-// Use a static translator based on English locale so tests can assert on real text.
+// The app's own setup needs a settings request and a locale store, so tests get
+// a stand-in module instead. Its translator is the real svelte-i18n formatter
+// fed with the English catalogue: a hand-written `{key}` substitution would not
+// understand the ICU `{count, plural, ...}` messages, and the component tests
+// would then assert on text no browser ever renders.
+const { readable } = await import('svelte/store');
+const svelteI18n = await import('svelte-i18n');
 const enTranslations: Record<string, unknown> = (await import('#lib/i18n/locales/en.json')).default;
 
-function translate(key: string, options?: { values?: Record<string, unknown> }): string {
-	const keys = key.split('.');
-	let value: unknown = enTranslations;
-	for (const k of keys) {
-		value = (value as Record<string, unknown>)?.[k];
-	}
-	let result = typeof value === 'string' ? value : key;
-	if (options?.values) {
-		for (const [k, v] of Object.entries(options.values)) {
-			result = result.replace(new RegExp(`{${k}}`, 'g'), String(v));
-		}
-	}
-	return result;
-}
+svelteI18n.init({ fallbackLocale: 'en', initialLocale: 'en' });
+svelteI18n.addMessages('en', enTranslations as never);
+await svelteI18n.waitLocale('en');
+const formatMessage = svelteI18n.unwrapFunctionStore(svelteI18n._);
 
-vi.mock('#lib/i18n/index.js', async () => {
-	const { readable } = await import('svelte/store');
-	return {
-		_: readable(translate),
-		locale: readable('en'),
-		setupI18n: () => Promise.resolve(),
-		setLocale: () => {},
-		getConfiguredDefaultLocale: () => 'en',
-		SUPPORTED_LOCALES: ['en', 'de'] as const
-	};
-});
+vi.mock('#lib/i18n/index.js', () => ({
+	_: readable((key: string, options?: { values?: Record<string, unknown> }) =>
+		formatMessage(key, options as never)
+	),
+	locale: readable('en'),
+	setupI18n: () => Promise.resolve(),
+	setLocale: () => {},
+	getConfiguredDefaultLocale: () => 'en',
+	SUPPORTED_LOCALES: ['en', 'de'] as const
+}));
 
 // --- Mock $app/state and $app/navigation ---
 // SvelteKit 3 removed $app/stores; `page` is now a plain reactive object rather

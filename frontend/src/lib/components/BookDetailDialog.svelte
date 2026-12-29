@@ -829,7 +829,7 @@
 				{:else}
 					<div class="text-center mb-3">
 						<span class="text-2xl font-bold text-primary">{progressPercent}%</span>
-						<span class="text-sm text-base-content/50 ml-2">{currentPage} / {book.page_count} {$_('book.pages')}</span>
+						<span class="text-sm text-base-content/50 ml-2">{currentPage} / {$_('book.pagesCount', { values: { count: book.page_count } })}</span>
 					</div>
 
 					<input

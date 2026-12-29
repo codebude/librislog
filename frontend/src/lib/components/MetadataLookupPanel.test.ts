@@ -65,6 +65,18 @@ function onAbort(signal: AbortSignal | undefined, handler: () => void) {
 }
 
 /** A stream that reports one source and finishes with the given results. */
+/**
+ * A spent edition only appears once its counted control is opened. Tests that
+ * work with such an edition must reveal it first.
+ */
+async function revealSpentEditions() {
+	await waitFor(() =>
+		expect(screen.getByRole('button', { name: /with nothing new/ })).toBeInTheDocument()
+	);
+	await fireEvent.click(screen.getByRole('button', { name: /with nothing new/ }));
+	await waitFor(() => expect(screen.getAllByRole('radio').length).toBeGreaterThan(0));
+}
+
 function streamWith(results: BookImportCandidate[]) {
 	return async function* (
 		_q: unknown,
@@ -274,18 +286,19 @@ describe('MetadataLookupPanel', () => {
 		expect(screen.getByRole('checkbox', { name: /Pages/ })).toBeChecked();
 	});
 
-	it('disables fields the candidate does not provide', async () => {
+	it('hides fields the candidate does not provide', async () => {
 		mockSearchStream.mockImplementation(
 			streamWith([candidate({ language: null, publisher: null })])
 		);
-		await openSearch(props());
+		await openSearch(props({ currentLanguage: 'DE', currentPublisher: 'Some Press' }));
 		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
 		await fireEvent.click(screen.getByRole('radio'));
 
-		expect(screen.getByRole('checkbox', { name: /Language/ })).toBeDisabled();
-		expect(screen.getByRole('checkbox', { name: /Publisher/ })).toBeDisabled();
-		expect(screen.getAllByText('This edition has no value for the field.')).toHaveLength(3);
-		expect(screen.getByRole('checkbox', { name: /Cover/ })).toBeDisabled();
+		// A value the edition lacks is no longer offered as a dimmed row, and a
+		// cover the edition lacks takes its row with it.
+		expect(screen.queryByRole('checkbox', { name: /Language/ })).not.toBeInTheDocument();
+		expect(screen.queryByRole('checkbox', { name: /Publisher/ })).not.toBeInTheDocument();
+		expect(screen.queryByRole('checkbox', { name: /Cover/ })).not.toBeInTheDocument();
 	});
 
 	it('refuses a language code the book form cannot hold', async () => {
@@ -295,12 +308,15 @@ describe('MetadataLookupPanel', () => {
 		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
 		await fireEvent.click(screen.getByRole('radio'));
 
-		expect(screen.getByRole('checkbox', { name: /Language/ })).toBeDisabled();
-		expect(screen.getByRole('checkbox', { name: /Year/ })).toBeDisabled();
+		// Values the form cannot hold are not offered at all.
+		expect(screen.queryByRole('checkbox', { name: /Language/ })).not.toBeInTheDocument();
+		expect(screen.queryByRole('checkbox', { name: /Year/ })).not.toBeInTheDocument();
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
 		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
 		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({
+			title: 'Dune',
+			authors: ['Frank Herbert'],
 			publisher: 'Pygmalion',
 			page_count: 512
 		});
@@ -317,6 +333,8 @@ describe('MetadataLookupPanel', () => {
 
 		await waitFor(() =>
 			expect(onApply).toHaveBeenCalledWith({
+				title: 'Dune',
+				authors: ['Frank Herbert'],
 				publisher: 'Pygmalion',
 				published_year: 1990,
 				page_count: 512,
@@ -339,9 +357,9 @@ describe('MetadataLookupPanel', () => {
 		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(2));
 
 		await fireEvent.click(screen.getAllByRole('radio')[1]);
-		// All four fields are empty in the form, so all of them arrive pre-ticked.
-		// Keep the publisher only.
-		for (const name of [/Year/, /Pages/, /Language/]) {
+		// All offered fields are empty in the form, so all of them arrive
+		// pre-ticked. Keep the publisher only.
+		for (const name of [/Title/, /Author\(s\)/, /Year/, /Pages/, /Language/]) {
 			const box = screen.getByRole('checkbox', { name }) as HTMLInputElement;
 			if (box.checked) await fireEvent.click(box);
 		}
@@ -550,12 +568,780 @@ describe('MetadataLookupPanel', () => {
 	it('does not apply anything when no field is ticked', async () => {
 		const onApply = vi.fn();
 		mockSearchStream.mockImplementation(streamWith([candidate()]));
-		await openSearch(props({ onApply, currentPublisher: 'A', currentPublishedYear: '1999', currentPageCount: '300', currentLanguage: 'DE' }));
+		await openSearch(props({ onApply, currentTitle: 'Dune', currentAuthors: ['Frank Herbert'], currentPublisher: 'A', currentPublishedYear: '1999', currentPageCount: '300', currentLanguage: 'DE' }));
 		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
 		await fireEvent.click(screen.getByRole('radio'));
 
+		// Title and authors match the edition exactly, so they are not even offered.
+		expect(screen.queryByRole('checkbox', { name: /Title/ })).not.toBeInTheDocument();
+		expect(screen.queryByRole('checkbox', { name: /Author\(s\)/ })).not.toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Apply selected fields' })).toBeDisabled();
 		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
 		expect(onApply).not.toHaveBeenCalled();
+	});
+
+	// --- Extended fields: title, subtitle, authors, description -------------
+
+	it('offers title, subtitle, authors and description rows when the edition differs', async () => {
+		mockSearchStream.mockImplementation(
+			streamWith([
+				candidate({
+					subtitle: 'The Great Desert',
+					blurb: 'A desert epic of politics and prophecy.',
+					authors: ['Frank Herbert', 'Brian Herbert']
+				})
+			])
+		);
+		await openSearch(props());
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// Every extended field is empty on the form, so each offered row starts ticked.
+		expect(screen.getByRole('checkbox', { name: /Title/ })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: /Subtitle/ })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: /Author\(s\)/ })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: /Description/ })).toBeChecked();
+		expect(screen.getByText(/A desert epic of politics and prophecy\./)).toBeInTheDocument();
+	});
+
+	it('preselects only the still-empty extended fields when the book already holds a title', async () => {
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ subtitle: 'The Great Desert', blurb: 'A desert epic.' })])
+		);
+		await openSearch(props({ currentTitle: 'Dune', currentAuthors: ['Frank Herbert'] }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// Title and authors already match the edition exactly, so they are not offered.
+		expect(screen.queryByRole('checkbox', { name: /Title/ })).not.toBeInTheDocument();
+		expect(screen.queryByRole('checkbox', { name: /Author\(s\)/ })).not.toBeInTheDocument();
+		// The empty fields are offered and pre-ticked.
+		expect(screen.getByRole('checkbox', { name: /Subtitle/ })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: /Description/ })).toBeChecked();
+	});
+
+	it('applies title, subtitle, blurb and authors in the patch', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([
+				candidate({
+					subtitle: 'The Great Desert',
+					blurb: 'A desert epic of politics and prophecy.',
+					authors: ['Frank Herbert', 'Brian Herbert']
+				})
+			])
+		);
+		await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toMatchObject({
+			title: 'Dune',
+			subtitle: 'The Great Desert',
+			blurb: 'A desert epic of politics and prophecy.',
+			authors: ['Frank Herbert', 'Brian Herbert']
+		});
+	});
+
+	it('replaces the whole author list when the authors field is applied', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ authors: ['Frank Herbert', 'Brian Herbert'] })])
+		);
+		await openSearch(props({ onApply, currentAuthors: ['Someone Else'] }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// The book already holds an author, so overwriting is opt-in.
+		const authorsBox = screen.getByRole('checkbox', { name: /Author\(s\)/ });
+		expect(authorsBox).not.toBeChecked();
+		await fireEvent.click(authorsBox);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toHaveProperty('authors', [
+			'Frank Herbert',
+			'Brian Herbert'
+		]);
+	});
+
+	it('falls back to the deprecated singular author', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ authors: null, author: '  Frank Herbert  ' })])
+		);
+		await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(screen.getByRole('checkbox', { name: /Author\(s\)/ })).toBeChecked();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toHaveProperty('authors', [
+			'Frank Herbert'
+		]);
+	});
+
+	it('offers no authors row and no authors patch member when the candidate has no usable author', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ authors: ['   ', ''], author: '  ' })])
+		);
+		await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// The panel is otherwise offering its extended fields, so the missing
+		// authors row is a decision rather than an absent feature.
+		expect(screen.getByRole('checkbox', { name: /Title/ })).toBeChecked();
+		expect(screen.queryByRole('checkbox', { name: /Author\(s\)/ })).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).not.toHaveProperty('authors');
+	});
+
+	// --- Only differing fields are offered ----------------------------------
+
+	it('hides rows whose edition value equals the current value', async () => {
+		mockSearchStream.mockImplementation(streamWith([candidate()]));
+		await openSearch(
+			props({
+				currentTitle: '  dune  ',
+				currentAuthors: ['FRANK   HERBERT'],
+				currentPublisher: 'pygmalion',
+				currentPublishedYear: '1990',
+				currentPageCount: '512',
+				currentLanguage: 'en'
+			})
+		);
+		await revealSpentEditions();
+		await fireEvent.click(screen.getByRole('radio'));
+
+		for (const name of [/Title/, /Author\(s\)/, /Publisher/, /Year/, /Pages/, /Language/]) {
+			expect(screen.queryByRole('checkbox', { name })).not.toBeInTheDocument();
+		}
+	});
+
+	it('hides rows the edition does not report', async () => {
+		mockSearchStream.mockImplementation(
+			streamWith([
+				candidate({
+					subtitle: null,
+					blurb: null,
+					publisher: null,
+					language: null,
+					published_year: null,
+					page_count: null,
+					authors: null,
+					author: null,
+					cover_url: null
+				})
+			])
+		);
+		await openSearch(
+			props({
+				currentTitle: 'Dune',
+				currentSubtitle: 'Old Subtitle',
+				currentAuthors: ['Frank Herbert'],
+				currentPublisher: 'Old Press',
+				currentPublishedYear: '1999',
+				currentPageCount: '300',
+				currentLanguage: 'DE',
+				currentBlurb: 'Old blurb'
+			})
+		);
+		await revealSpentEditions();
+		await fireEvent.click(screen.getByRole('radio'));
+
+		for (const name of [/Title/, /Subtitle/, /Author\(s\)/, /Publisher/, /Year/, /Pages/, /Language/, /Description/, /Cover/]) {
+			expect(screen.queryByRole('checkbox', { name })).not.toBeInTheDocument();
+		}
+	});
+
+	it('hides the authors row when only the order of the same authors differs', async () => {
+		mockSearchStream.mockImplementation(
+			streamWith([
+				candidate({ authors: ['Frank Herbert', 'Brian Herbert'], subtitle: 'The Great Desert' })
+			])
+		);
+		await openSearch(props({ currentAuthors: ['Brian Herbert', 'Frank Herbert'] }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// Another differing field is offered, so the hidden authors row is a
+		// deliberate diff result rather than a missing feature.
+		expect(screen.getByRole('checkbox', { name: /Subtitle/ })).toBeInTheDocument();
+		expect(screen.queryByRole('checkbox', { name: /Author\(s\)/ })).not.toBeInTheDocument();
+	});
+
+	it('replaces the field list with a note when the edition already matches', async () => {
+		mockSearchStream.mockImplementation(streamWith([candidate()]));
+		await openSearch(
+			props({
+				currentTitle: 'Dune',
+				currentAuthors: ['Frank Herbert'],
+				currentPublisher: 'Pygmalion',
+				currentPublishedYear: '1990',
+				currentPageCount: '512',
+				currentLanguage: 'EN'
+			})
+		);
+		await revealSpentEditions();
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(
+			screen.getByText('This edition has nothing new to offer for this book.')
+		).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Apply selected fields' })).toBeDisabled();
+	});
+
+	it('shows the cover-only note and keeps Apply available for the cover', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ cover_url: 'https://covers.test/dune.jpg' })])
+		);
+		mockImportFromUrl.mockResolvedValue('/api/covers/local-dune.jpg');
+		await openSearch(
+			props({
+				onApply,
+				currentTitle: 'Dune',
+				currentAuthors: ['Frank Herbert'],
+				currentPublisher: 'Pygmalion',
+				currentPublishedYear: '1990',
+				currentPageCount: '512',
+				currentLanguage: 'EN'
+			})
+		);
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(
+			screen.getByText('This edition offers nothing else. Only its cover can be taken from it.')
+		).toBeInTheDocument();
+		// The book has no cover, so the offered cover starts ticked.
+		expect(screen.getByRole('checkbox', { name: /Cover/ })).toBeChecked();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		const patch = onApply.mock.calls[0][0] as BookMetadataPatch;
+		expect(patch).toHaveProperty('cover_url', '/api/covers/local-dune.jpg');
+		expect(patch).not.toHaveProperty('title');
+		expect(patch).not.toHaveProperty('publisher');
+	});
+
+	// --- Fix 5: the note must be true for omitted and unusable values too ---
+
+	it('shows the nothing-new note when the edition only omits fields the book holds', async () => {
+		mockSearchStream.mockImplementation(
+			streamWith([
+				candidate({
+					subtitle: null,
+					blurb: null,
+					publisher: null,
+					language: null,
+					published_year: null,
+					page_count: null,
+					authors: null,
+					author: null,
+					cover_url: null
+				})
+			])
+		);
+		await openSearch(
+			props({
+				currentTitle: 'Dune',
+				currentSubtitle: 'Held Subtitle',
+				currentAuthors: ['Frank Herbert'],
+				currentPublisher: 'Held Press',
+				currentPublishedYear: '1999',
+				currentPageCount: '300',
+				currentLanguage: 'DE',
+				currentBlurb: 'Held blurb'
+			})
+		);
+		await revealSpentEditions();
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// Nothing was reported for the fields the book holds, so the note may
+		// only say there is nothing to offer, never that the values match.
+		expect(
+			screen.getByText('This edition has nothing new to offer for this book.')
+		).toBeInTheDocument();
+	});
+
+	it('shows the nothing-new note when the candidate values are unusable', async () => {
+		mockSearchStream.mockImplementation(
+			streamWith([
+				candidate({
+					language: 'eng',
+					published_year: 0,
+					page_count: 0,
+					publisher: null,
+					authors: null,
+					author: null,
+					subtitle: null,
+					blurb: null,
+					cover_url: null
+				})
+			])
+		);
+		await openSearch(
+			props({
+				currentTitle: 'Dune',
+				currentAuthors: ['Frank Herbert'],
+				currentLanguage: 'DE'
+			})
+		);
+		await revealSpentEditions();
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(
+			screen.getByText('This edition has nothing new to offer for this book.')
+		).toBeInTheDocument();
+	});
+
+	it('offers a cover over an already-set cover unticked and needs an explicit tick', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ cover_url: 'https://covers.test/dune.jpg' })])
+		);
+		mockImportFromUrl.mockResolvedValue('/api/covers/local-dune.jpg');
+		await openSearch(
+			props({
+				onApply,
+				currentCoverUrl: '/api/covers/old.jpg',
+				currentTitle: 'Dune',
+				currentAuthors: ['Frank Herbert'],
+				currentPublisher: 'Pygmalion',
+				currentPublishedYear: '1990',
+				currentPageCount: '512',
+				currentLanguage: 'EN'
+			})
+		);
+		await revealSpentEditions();
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(
+			screen.getByText('This edition offers nothing else. Only its cover can be taken from it.')
+		).toBeInTheDocument();
+		const coverBox = screen.getByRole('checkbox', { name: /Cover/ });
+		expect(coverBox).not.toBeChecked();
+		expect(screen.getByRole('button', { name: 'Apply selected fields' })).toBeDisabled();
+
+		await fireEvent.click(coverBox);
+		expect(screen.getByRole('button', { name: 'Apply selected fields' })).toBeEnabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toHaveProperty(
+			'cover_url',
+			'/api/covers/local-dune.jpg'
+		);
+	});
+
+	// --- Fix 1: a field that is not offered never reaches the patch ---------
+
+	it('drops a still-ticked field from the patch once it is no longer offered', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate()]));
+		const { rerender } = await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// Language starts pre-ticked against an empty form...
+		expect(screen.getByRole('checkbox', { name: /Language/ })).toBeChecked();
+		// ...and then the user's own language input happens to equal the edition.
+		await rerender({ currentLanguage: 'EN' });
+		expect(screen.queryByRole('checkbox', { name: /Language/ })).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		// The row is gone, so its stale tick must never write into the patch.
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).not.toHaveProperty('language');
+	});
+
+	// --- Fix 2: defaults follow the form; explicit ticks survive -------------
+
+	it('un-ticks a pre-ticked row when the user fills that field by hand', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate()]));
+		const { rerender } = await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// Publisher was pre-ticked against the empty form.
+		expect(screen.getByRole('checkbox', { name: /Publisher/ })).toBeChecked();
+		// The user types a publisher while the panel is open. It differs from
+		// the edition, so the row stays offered but must follow the form now.
+		await rerender({ currentPublisher: 'Harper' });
+		expect(screen.getByRole('checkbox', { name: /Publisher/ })).not.toBeChecked();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).not.toHaveProperty('publisher');
+	});
+
+	it('keeps a hand-typed title out of the patch and lets another row apply', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate()]));
+		const { rerender } = await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// Title started pre-ticked against the empty form; the user types one.
+		await rerender({ currentTitle: 'My Own Title' });
+		expect(screen.getByRole('checkbox', { name: /Title/ })).not.toBeChecked();
+
+		// Tick another row explicitly and apply.
+		const pagesBox = screen.getByRole('checkbox', { name: /Pages/ });
+		if (!(pagesBox as HTMLInputElement).checked) await fireEvent.click(pagesBox);
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		const patch = onApply.mock.calls[0][0] as BookMetadataPatch;
+		expect(patch).not.toHaveProperty('title');
+		expect(patch).toHaveProperty('page_count', 512);
+	});
+
+	it('keeps an explicit tick across later form edits', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate()]));
+		const { rerender } = await openSearch(props({ onApply, currentPublisher: 'Old Press' }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// Offered and, with a value held, unticked by default: tick it myself.
+		const publisherBox = screen.getByRole('checkbox', { name: /Publisher/ });
+		expect(publisherBox).not.toBeChecked();
+		await fireEvent.click(publisherBox);
+
+		// The user then edits the publisher themselves; the explicit tick stays.
+		await rerender({ currentPublisher: 'Edited Press' });
+		expect(screen.getByRole('checkbox', { name: /Publisher/ })).toBeChecked();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toHaveProperty('publisher', 'Pygmalion');
+	});
+
+	it('clears explicit ticks when another edition is chosen', async () => {
+		mockSearchStream.mockImplementation(
+			streamWith([
+				candidate(),
+				candidate({ isbn: '9780000000001', publisher: 'Gollancz' })
+			])
+		);
+		await openSearch(props({ currentPublisher: 'A' }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(2));
+		await fireEvent.click(screen.getAllByRole('radio')[0]);
+
+		const publisherBox = screen.getByRole('checkbox', { name: /Publisher/ });
+		expect(publisherBox).not.toBeChecked();
+		await fireEvent.click(publisherBox);
+		expect(publisherBox).toBeChecked();
+
+		// The next edition starts from its own defaults: no carried-over ticks.
+		await fireEvent.click(screen.getAllByRole('radio')[1]);
+		expect(screen.getByRole('checkbox', { name: /Publisher/ })).not.toBeChecked();
+	});
+
+	it('recomputes ticks and the patch when the current values move under the panel', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate()]));
+		const { rerender } = await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// The user fills title and authors with the edition's own values and
+		// publisher with something else, all while the panel stays open.
+		await rerender({
+			currentTitle: 'Dune',
+			currentAuthors: ['Frank Herbert'],
+			currentPublisher: 'Different Press'
+		});
+
+		// Title and authors are now equal: not offered, hence not ticked.
+		expect(screen.queryByRole('checkbox', { name: /Title/ })).not.toBeInTheDocument();
+		expect(screen.queryByRole('checkbox', { name: /Author\(s\)/ })).not.toBeInTheDocument();
+		// Publisher still differs but now holds a value: offered, unticked.
+		expect(screen.getByRole('checkbox', { name: /Publisher/ })).not.toBeChecked();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({
+			published_year: 1990,
+			page_count: 512,
+			language: 'EN'
+		});
+	});
+
+	// --- Fix 3: applied authors are deduplicated ----------------------------
+
+	it('deduplicates candidate authors in the applied patch', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ authors: ['Frank Herbert', ' frank   HERBERT ', 'Frank Herbert'] })])
+		);
+		await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toHaveProperty('authors', [
+			'Frank Herbert'
+		]);
+	});
+
+	// --- Fix 4: the applied single-line value equals the preview -------------
+
+	it('applies title, subtitle and publisher with their whitespace collapsed as previewed', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([
+				candidate({
+					title: 'Dune\nMessiah',
+					subtitle: 'The\tGreat Desert',
+					publisher: 'Harper \n Voyager'
+				})
+			])
+		);
+		await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		const patch = onApply.mock.calls[0][0] as BookMetadataPatch;
+		expect(patch).toHaveProperty('title', 'Dune Messiah');
+		expect(patch).toHaveProperty('subtitle', 'The Great Desert');
+		expect(patch).toHaveProperty('publisher', 'Harper Voyager');
+	});
+
+	it('keeps internal line breaks of a blurb, which lands in a textarea', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ blurb: 'Line one\nLine two  spaced' })])
+		);
+		await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toHaveProperty(
+			'blurb',
+			'Line one\nLine two  spaced'
+		);
+	});
+
+	// --- Fix 6: the live region exists before an edition is chosen -----------
+
+	it('renders the apply status region before any edition is selected', async () => {
+		mockSearchStream.mockImplementation(streamWith([candidate()]));
+		await openSearch(props());
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+
+		// The status element must already be in the DOM so the first note that
+		// appears next to it is announced by assistive tech.
+		expect(document.getElementById('book-metadata-apply-status')).not.toBeNull();
+		expect(
+			document.getElementById('book-metadata-search-status')?.getAttribute('aria-label')
+		).toBeTruthy();
+		expect(
+			document.getElementById('book-metadata-apply-status')?.getAttribute('aria-label')
+		).toBeTruthy();
+	});
+
+	// --- Fix 7: language pre-tick follows the stored code, not any text ------
+
+	it('pre-ticks a language row whose stored current value is no code', async () => {
+		mockSearchStream.mockImplementation(streamWith([candidate({ language: 'EN' })]));
+		await openSearch(props({ currentLanguage: 'eng' }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(screen.getByRole('checkbox', { name: /Language/ })).toBeChecked();
+	});
+
+	it('offers a different real language unticked', async () => {
+		mockSearchStream.mockImplementation(streamWith([candidate({ language: 'EN' })]));
+		await openSearch(props({ currentLanguage: 'DE' }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(screen.getByRole('checkbox', { name: /Language/ })).not.toBeChecked();
+	});
+
+	// --- Fix 8: a manual form edit during a cover import supersedes ----------
+
+	it('drops an apply when the form is edited while its cover was loading', async () => {
+		const onApply = vi.fn();
+		const loading = gate('/api/covers/local-dune.jpg');
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ cover_url: 'https://covers.test/dune.jpg' })])
+		);
+		mockImportFromUrl.mockImplementation(() => loading.promise);
+		const { rerender } = await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(mockImportFromUrl).toHaveBeenCalledTimes(1));
+
+		// The user types into the title while the cover is on its way.
+		await rerender({ currentTitle: 'Half-Typed Title' });
+		loading.resolve('/api/covers/local-dune.jpg');
+		await settle();
+		await settle();
+
+		expect(onApply).not.toHaveBeenCalled();
+		expect(
+			screen.getByText('The selection changed while the cover was loading, so nothing was applied.')
+		).toBeInTheDocument();
+	});
+
+	// --- Editions with nothing new collapse behind a count -------------------
+
+	/**
+	 * An edition that reports nothing the empty form does not already hold:
+	 * no title, no authors, no publisher, no numbers, no language, no blurb,
+	 * no cover. Exhausted against the default props.
+	 */
+	function spent(overrides: Partial<BookImportCandidate> = {}): BookImportCandidate {
+		return candidate({
+			title: '',
+			subtitle: null,
+			author: null,
+			authors: null,
+			publisher: null,
+			published_year: 0,
+			page_count: 0,
+			language: null,
+			blurb: null,
+			cover_url: null,
+			...overrides
+		});
+	}
+
+	it('collapses editions with nothing new behind a counted control', async () => {
+		mockSearchStream.mockImplementation(
+			streamWith([candidate(), spent(), spent({ source: 'google_books' })])
+		);
+		await openSearch(props());
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+
+		const control = screen.getByRole('button', { name: '2 editions with nothing new' });
+		expect(control).toHaveAttribute('aria-expanded', 'false');
+		// Collapsed rows leave no radio in the DOM: the count is the only
+		// trace of them, and the main group holds exactly the offering row.
+		expect(screen.getAllByRole('radio')).toHaveLength(1);
+	});
+
+	it('renders the collapsed editions when expanded, and they stay selectable', async () => {
+		mockSearchStream.mockImplementation(
+			streamWith([candidate(), spent(), spent({ source: 'google_books' })])
+		);
+		await openSearch(props());
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+
+		const control = screen.getByRole('button', { name: '2 editions with nothing new' });
+		await fireEvent.click(control);
+		expect(control).toHaveAttribute('aria-expanded', 'true');
+		expect(screen.getAllByRole('radio')).toHaveLength(3);
+
+		// Choosing a collapsed edition still works and still answers with the
+		// per-edition nothing-new note in the status region.
+		await fireEvent.click(screen.getAllByRole('radio')[1]);
+		expect(
+			screen.getByText('This edition has nothing new to offer for this book.')
+		).toBeInTheDocument();
+	});
+
+	it('counts a cover the book already has as nothing new, and a missing cover as an offer', async () => {
+		// The edition's only extra is a cover.
+		mockSearchStream.mockImplementation(
+			streamWith([spent({ cover_url: 'https://covers.test/dune.jpg' })])
+		);
+		const { rerender } = await openSearch(props({ currentCoverUrl: '/api/covers/old.jpg' }));
+		await waitFor(() =>
+			expect(screen.getByRole('button', { name: '1 edition with nothing new' })).toBeInTheDocument()
+		);
+		expect(screen.queryAllByRole('radio')).toHaveLength(0);
+		expect(
+			screen.getByText('None of the editions found has anything new to offer for this book.')
+		).toBeInTheDocument();
+
+		// The same edition against a book without a cover offers that cover.
+		await rerender({ currentCoverUrl: null });
+		expect(screen.getAllByRole('radio')).toHaveLength(1);
+		expect(
+			screen.queryByRole('button', { name: /with nothing new/ })
+		).not.toBeInTheDocument();
+	});
+
+	it('says no edition has anything new when all are exhausted, counting every one', async () => {
+		mockSearchStream.mockImplementation(streamWith([spent(), spent({ source: 'google_books' })]));
+		await openSearch(props());
+		await waitFor(() =>
+			expect(
+				screen.getByText('None of the editions found has anything new to offer for this book.')
+			).toBeInTheDocument()
+		);
+
+		const control = screen.getByRole('button', { name: '2 editions with nothing new' });
+		expect(screen.queryAllByRole('radio')).toHaveLength(0);
+
+		// Nothing is silently dropped from the total: expanding shows both.
+		await fireEvent.click(control);
+		expect(screen.getAllByRole('radio')).toHaveLength(2);
+	});
+
+	it('keeps a spent selection in the main list and out of the collapsed count', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate(), spent()]));
+		const { rerender } = await openSearch(props({ onApply }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+
+		// The drawer wrote the patch into the form: the edition in use is now
+		// exhausted itself, like the other one.
+		await rerender({
+			currentTitle: 'Dune',
+			currentAuthors: ['Frank Herbert'],
+			currentPublisher: 'Pygmalion',
+			currentPublishedYear: '1990',
+			currentPageCount: '512',
+			currentLanguage: 'EN'
+		});
+
+		// The edition being worked with keeps its radio in the main list...
+		expect(screen.getAllByRole('radio')).toHaveLength(1);
+		// ...and the collapsed count holds only the row actually inside it.
+		expect(screen.getByRole('button', { name: '1 edition with nothing new' })).toBeInTheDocument();
+	});
+
+	it('moves an edition the user matched by hand into the collapsed section', async () => {
+		const publisherOnly = spent({ publisher: 'Press X' });
+		mockSearchStream.mockImplementation(streamWith([candidate(), publisherOnly]));
+		const { rerender } = await openSearch(props());
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(2));
+		expect(screen.queryByRole('button', { name: /with nothing new/ })).not.toBeInTheDocument();
+
+		// The user types that edition's only value themselves: it has nothing
+		// left to offer and belongs behind the count now.
+		await rerender({ currentPublisher: 'Press X' });
+		expect(screen.getAllByRole('radio')).toHaveLength(1);
+		expect(screen.getByRole('button', { name: '1 edition with nothing new' })).toBeInTheDocument();
 	});
 });

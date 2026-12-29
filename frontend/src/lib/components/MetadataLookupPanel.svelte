@@ -11,10 +11,27 @@
 	import { toasts } from '#lib/toasts.js';
 	import { formatAuthors } from '#lib/utils/authors.js';
 	import { groupCandidates } from '#lib/utils/importSearch.js';
+	import {
+		authorsChange,
+		candidateAuthors,
+		hasText,
+		languageChange,
+		languageCode,
+		normalizeAuthorList,
+		normalizeWhitespace,
+		numberChange,
+		positiveInt,
+		positiveIntFromText,
+		textChange
+	} from '#lib/utils/metadataDiff.js';
 	import { ChevronDown, ChevronRight, Sparkles } from '@lucide/svelte';
 
 	let {
 		isbn = '',
+		currentTitle = '',
+		currentSubtitle = '',
+		currentAuthors = [],
+		currentBlurb = '',
 		currentPublisher = '',
 		currentPublishedYear = '',
 		currentPageCount = '',
@@ -27,9 +44,14 @@
 	}: {
 		/** ISBN currently typed in the book form. The lookup never runs without it. */
 		isbn?: string;
+		currentTitle?: string;
+		currentSubtitle?: string;
+		/** The author list currently in the book form, used for the set comparison. */
+		currentAuthors?: string[];
+		currentBlurb?: string;
 		currentPublisher?: string;
-		currentPublishedYear?: string;
-		currentPageCount?: string;
+		currentPublishedYear?: string | number;
+		currentPageCount?: string | number;
 		currentLanguage?: string;
 		currentCoverUrl?: string | null;
 		disabled?: boolean;
@@ -47,13 +69,25 @@
 		onApply?: (patch: BookMetadataPatch) => void;
 	} = $props();
 
-	type MetadataField = 'publisher' | 'published_year' | 'page_count' | 'language' | 'cover';
+	type MetadataField =
+		| 'title'
+		| 'subtitle'
+		| 'authors'
+		| 'publisher'
+		| 'published_year'
+		| 'page_count'
+		| 'language'
+		| 'blurb'
+		| 'cover';
 
 	interface FieldRow {
 		field: MetadataField;
 		label: string;
-		sourceText: string | null;
+		/** The value the edition offers. A row exists only when it is usable. */
+		sourceText: string;
 		currentText: string | null;
+		/** True for values that can be whole paragraphs, previewed clamped. */
+		multiline?: boolean;
 	}
 
 	interface SelectableCandidate {
@@ -70,7 +104,14 @@
 	let stages = $state<SearchStage[]>([]);
 	let results = $state<BookImportCandidate[]>([]);
 	let selectedKey = $state<string | null>(null);
-	let fieldSelection = $state<Record<MetadataField, boolean>>(emptySelection());
+	// A tick is either an explicit user choice (true/false) or absent, which
+	// means "follow the default". The default is recomputed against the live
+	// `current*` props, so a field the user fills in by hand un-ticks itself,
+	// while an explicit tick survives those edits.
+	let fieldOverrides = $state<Partial<Record<MetadataField, boolean>>>({});
+	// Editions that would offer nothing collapse into a disclosure below the
+	// main list; the section starts folded for every new search.
+	let exhaustedExpanded = $state(false);
 	let abortController: AbortController | null = null;
 	let lastSearchedIsbn = '';
 	// Bumped by every new search, so a stream that was replaced mid flight can
@@ -94,66 +135,152 @@
 
 	const selected = $derived(selectable.find((item) => item.key === selectedKey) ?? null);
 
-	const coverAvailable = $derived(!!selected?.candidate.cover_url);
+	const coverAvailable = $derived(!!selected?.candidate.cover_url?.trim());
 
-	// Only values the book form can actually hold are offered, so applying a
-	// candidate can never put the form into a state the backend rejects.
-	function languageCode(value: string | null | undefined): string | null {
-		const trimmed = value?.trim() ?? '';
-		// The backend stores uppercase ISO 639-1, so an accepted code is stored
-		// the same way whether the source wrote "en", "en", or "EN".
-		return /^[A-Za-z]{2}$/.test(trimmed) ? trimmed.toUpperCase() : null;
+	/**
+	 * True when an edition would produce at least one field row against the
+	 * current form values, or reports a cover the book does not already hold.
+	 * The same rules `fieldRows` applies, evaluated per variant. Live props
+	 * included: an edition moves between the offering list and the collapsed
+	 * exhausted section as the user edits the form or applies fields, exactly
+	 * like the rows do.
+	 */
+	function editionOffers(candidate: BookImportCandidate): boolean {
+		if (candidate.cover_url?.trim() && !currentCoverUrl) return true;
+		return (
+			textChange(candidate.title, currentTitle) ||
+			textChange(candidate.subtitle, currentSubtitle) ||
+			authorsChange(candidateAuthors(candidate), currentAuthors) ||
+			textChange(candidate.publisher, currentPublisher) ||
+			numberChange(candidate.published_year, currentPublishedYear) ||
+			numberChange(candidate.page_count, currentPageCount) ||
+			languageChange(candidate.language, currentLanguage) ||
+			textChange(candidate.blurb, currentBlurb)
+		);
 	}
 
-	function yearValue(value: number | null): number | null {
-		return value !== null && value > 0 ? value : null;
-	}
+	// The chosen edition never moves into the collapsed section while it is
+	// selected: after an apply it is usually exhausted, and pulling the radio
+	// and its field list out from under the user mid-work is worse than
+	// showing a spent row. It is therefore excluded from the exhausted count.
+	const offeringSelectable = $derived(
+		selectable.filter((item) => item.key === selectedKey || editionOffers(item.candidate))
+	);
+	const exhaustedSelectable = $derived(
+		selectable.filter((item) => item.key !== selectedKey && !editionOffers(item.candidate))
+	);
 
-	function pagesValue(value: number | null): number | null {
-		return value !== null && value > 0 ? value : null;
-	}
-
+	// Only values the book form can actually hold are offered, and only when
+	// the chosen edition reports a value that differs from the book's own. A
+	// field the edition lacks, or one whose value is already identical, is not
+	// listed at all, so applying a candidate can never blank a field and the
+	// user never sees a checkbox that would change nothing. The comparison
+	// rules live in `lib/utils/metadataDiff.ts`.
 	const fieldRows = $derived.by<FieldRow[]>(() => {
 		const candidate = selected?.candidate;
 		if (!candidate) return [];
-		const year = yearValue(candidate.published_year);
-		const pages = pagesValue(candidate.page_count);
-		const code = languageCode(candidate.language);
-		return [
-			{
+		const rows: FieldRow[] = [];
+
+		if (textChange(candidate.title, currentTitle)) {
+			rows.push({
+				field: 'title',
+				label: $_('book.title'),
+				sourceText: normalizeWhitespace(candidate.title),
+				currentText: normalizeWhitespace(currentTitle) || null
+			});
+		}
+		if (textChange(candidate.subtitle, currentSubtitle)) {
+			rows.push({
+				field: 'subtitle',
+				label: $_('book.subtitle'),
+				sourceText: normalizeWhitespace(candidate.subtitle),
+				currentText: normalizeWhitespace(currentSubtitle) || null
+			});
+		}
+		const candidateAuthorList = candidateAuthors(candidate);
+		if (authorsChange(candidateAuthorList, currentAuthors)) {
+			const currentList = normalizeAuthorList(currentAuthors);
+			rows.push({
+				field: 'authors',
+				label: $_('book.authorsLabel'),
+				sourceText: formatAuthors(candidateAuthorList),
+				currentText: currentList.length > 0 ? formatAuthors(currentList) : null
+			});
+		}
+		if (textChange(candidate.publisher, currentPublisher)) {
+			rows.push({
 				field: 'publisher',
 				label: $_('book.publisher'),
-				sourceText: candidate.publisher?.trim() || null,
-				currentText: currentPublisher.trim() || null
-			},
-			{
+				sourceText: normalizeWhitespace(candidate.publisher),
+				currentText: normalizeWhitespace(currentPublisher) || null
+			});
+		}
+		if (numberChange(candidate.published_year, currentPublishedYear)) {
+			const year = positiveInt(candidate.published_year);
+			const currentYear = positiveIntFromText(currentPublishedYear);
+			rows.push({
 				field: 'published_year',
 				label: $_('book.year'),
-				sourceText: year !== null ? String(year) : null,
-				currentText: currentPublishedYear.trim() || null
-			},
-			{
+				sourceText: String(year),
+				currentText: currentYear !== null ? String(currentYear) : null
+			});
+		}
+		if (numberChange(candidate.page_count, currentPageCount)) {
+			const pages = positiveInt(candidate.page_count);
+			const currentPages = positiveIntFromText(currentPageCount);
+			rows.push({
 				field: 'page_count',
 				label: $_('book.pages'),
-				sourceText: pages !== null ? String(pages) : null,
-				currentText: positiveOrEmpty(currentPageCount)
-			},
-			{
+				sourceText: String(pages),
+				currentText: currentPages !== null ? String(currentPages) : null
+			});
+		}
+		if (languageChange(candidate.language, currentLanguage)) {
+			rows.push({
 				field: 'language',
 				label: $_('book.language'),
-				sourceText: code,
+				sourceText: languageCode(candidate.language) ?? '',
 				currentText: currentLanguage.trim() || null
-			}
-		];
+			});
+		}
+		if (textChange(candidate.blurb, currentBlurb)) {
+			rows.push({
+				field: 'blurb',
+				label: $_('book.blurb'),
+				sourceText: (candidate.blurb ?? '').trim(),
+				currentText: currentBlurb.trim() || null,
+				multiline: true
+			});
+		}
+		return rows;
 	});
+
+	// The fields the chosen edition actually offers, exactly as rendered. The
+	// checkbox binding, `canApply`, and `apply()` all read this one set, so a
+	// field that is not on screen can never reach the patch.
+	const offeredFields = $derived<Set<MetadataField>>(
+		new Set([
+			...fieldRows.map((row) => row.field),
+			...(coverAvailable ? (['cover'] as MetadataField[]) : [])
+		])
+	);
+
+	const selectionDefaults = $derived.by<Record<MetadataField, boolean>>(() => {
+		const candidate = selected?.candidate;
+		return candidate ? defaultSelection(candidate) : emptySelection();
+	});
+
+	/** The tick a row shows: the user's explicit choice, or the live default. */
+	function isTicked(field: MetadataField): boolean {
+		return fieldOverrides[field] ?? selectionDefaults[field];
+	}
 
 	const canApply = $derived(
 		!!selected &&
 			!loading &&
 			!applying &&
 			!disabled &&
-			(fieldRows.some((row) => row.sourceText !== null && fieldSelection[row.field]) ||
-				(coverAvailable && fieldSelection.cover))
+			[...offeredFields].some((field) => isTicked(field))
 	);
 
 	// A different ISBN makes every result below stale, so drop them all: applying
@@ -174,22 +301,16 @@
 
 	function emptySelection(): Record<MetadataField, boolean> {
 		return {
+			title: false,
+			subtitle: false,
+			authors: false,
 			publisher: false,
 			published_year: false,
 			page_count: false,
 			language: false,
+			blurb: false,
 			cover: false
 		};
-	}
-
-	function positiveOrEmpty(value: string): string | null {
-		const trimmed = value.trim();
-		if (!trimmed || trimmed === '0') return null;
-		return trimmed;
-	}
-
-	function hasCurrentValue(value: string): boolean {
-		return positiveOrEmpty(value) !== null;
 	}
 
 	function abortSearch() {
@@ -211,7 +332,8 @@
 		stages = [];
 		results = [];
 		selectedKey = null;
-		fieldSelection = emptySelection();
+		fieldOverrides = {};
+		exhaustedExpanded = false;
 	}
 
 	async function search() {
@@ -231,7 +353,8 @@
 		stages = [];
 		results = [];
 		selectedKey = null;
-		fieldSelection = emptySelection();
+		fieldOverrides = {};
+		exhaustedExpanded = false;
 		try {
 			for await (const event of api.import.searchStream(value, 'isbn', 'auto', controller.signal)) {
 				if (seq !== searchSeq) return;
@@ -276,12 +399,29 @@
 	function defaultSelection(candidate: BookImportCandidate): Record<MetadataField, boolean> {
 		// Missing fields are offered pre-ticked, filled ones only change on an
 		// explicit tick, so a lookup can never silently overwrite what is there.
+		// The offers mirror `fieldRows` exactly: only offered fields can start
+		// ticked. A current value the form cannot hold (junk text where a
+		// number belongs, a language name where a code belongs) counts as
+		// empty for the pre-tick, exactly like the number rows do.
+		const textOffered = (offered: boolean, current: string) => offered && !hasText(current);
 		return {
-			publisher: !!candidate.publisher?.trim() && !hasCurrentValue(currentPublisher),
-			published_year: yearValue(candidate.published_year) !== null && !hasCurrentValue(currentPublishedYear),
-			page_count: pagesValue(candidate.page_count) !== null && !hasCurrentValue(currentPageCount),
-			language: languageCode(candidate.language) !== null && !hasCurrentValue(currentLanguage),
-			cover: !!candidate.cover_url && !currentCoverUrl
+			title: textOffered(textChange(candidate.title, currentTitle), currentTitle),
+			subtitle: textOffered(textChange(candidate.subtitle, currentSubtitle), currentSubtitle),
+			authors:
+				authorsChange(candidateAuthors(candidate), currentAuthors) &&
+				normalizeAuthorList(currentAuthors).length === 0,
+			publisher: textOffered(textChange(candidate.publisher, currentPublisher), currentPublisher),
+			published_year:
+				numberChange(candidate.published_year, currentPublishedYear) &&
+				positiveIntFromText(currentPublishedYear) === null,
+			page_count:
+				numberChange(candidate.page_count, currentPageCount) &&
+				positiveIntFromText(currentPageCount) === null,
+			language:
+				languageChange(candidate.language, currentLanguage) &&
+				languageCode(currentLanguage) === null,
+			blurb: textOffered(textChange(candidate.blurb, currentBlurb), currentBlurb),
+			cover: !!candidate.cover_url?.trim() && !currentCoverUrl
 		};
 	}
 
@@ -290,12 +430,14 @@
 		selectionSeq += 1;
 		applied = false;
 		superseded = false;
-		const item = selectable.find((entry) => entry.key === key);
-		fieldSelection = item ? defaultSelection(item.candidate) : emptySelection();
+		// A new edition starts from its own defaults: explicit ticks from the
+		// previous one never carry over.
+		fieldOverrides = {};
 	}
 
 	function toggleField(field: MetadataField) {
-		fieldSelection = { ...fieldSelection, [field]: !fieldSelection[field] };
+		// Record the user's explicit choice, flipping what the row shows now.
+		fieldOverrides = { ...fieldOverrides, [field]: !isTicked(field) };
 		selectionSeq += 1;
 		applied = false;
 		superseded = false;
@@ -306,18 +448,39 @@
 		isbn: string;
 		seq: number;
 		sel: number;
+		// Fingerprint of the form values the patch would overwrite, so a hand
+		// edit during a cover import makes the apply stale too.
+		form: string;
+	}
+
+	/** Snapshot of the nine form values an apply can write, for staleness checks. */
+	function formFingerprint(): string {
+		return JSON.stringify([
+			currentTitle,
+			currentSubtitle,
+			normalizeAuthorList(currentAuthors),
+			currentPublisher,
+			currentPublishedYear,
+			currentPageCount,
+			currentLanguage,
+			currentBlurb,
+			currentCoverUrl
+		]);
 	}
 
 	/**
 	 * True when the form has moved on since Apply was pressed: another edition or
-	 * field tick chosen, the ISBN edited, or a newer search started.
+	 * field tick chosen, the ISBN edited, a newer search started, or the user
+	 * typed into one of the fields the patch would write while a cover import
+	 * was still on its way.
 	 */
 	function staleApply(token: ApplyToken): boolean {
 		return (
 			token.key !== selectedKey ||
 			token.isbn !== isbn.trim() ||
 			token.seq !== searchSeq ||
-			token.sel !== selectionSeq
+			token.sel !== selectionSeq ||
+			token.form !== formFingerprint()
 		);
 	}
 
@@ -331,27 +494,51 @@
 			key: item.key,
 			isbn: isbn.trim(),
 			seq: searchSeq,
-			sel: selectionSeq
+			sel: selectionSeq,
+			form: formFingerprint()
 		};
 		const patch: BookMetadataPatch = {};
 
-		if (fieldSelection.publisher && candidate.publisher?.trim()) {
-			patch.publisher = candidate.publisher.trim();
+		// Only offered fields can be applied: the same `offeredFields` set the
+		// rows render from gates every assignment, so a tick left over for a
+		// field the panel no longer lists never reaches the form.
+		const chosen = (field: MetadataField) => offeredFields.has(field) && isTicked(field);
+
+		// The patch values are the normalized ones the rows preview, so what
+		// lands in the input is exactly what the user read.
+		if (chosen('title') && hasText(candidate.title)) {
+			patch.title = normalizeWhitespace(candidate.title);
 		}
-		const year = yearValue(candidate.published_year);
-		if (fieldSelection.published_year && year !== null) {
+		if (chosen('subtitle') && hasText(candidate.subtitle)) {
+			patch.subtitle = normalizeWhitespace(candidate.subtitle);
+		}
+		const authorList = normalizeAuthorList(candidateAuthors(candidate));
+		if (chosen('authors') && authorList.length > 0) {
+			// Applying authors replaces the whole list: a lookup cannot merge
+			// into what the book holds without inventing duplicates.
+			patch.authors = authorList;
+		}
+		if (chosen('publisher') && hasText(candidate.publisher)) {
+			patch.publisher = normalizeWhitespace(candidate.publisher);
+		}
+		const year = positiveInt(candidate.published_year);
+		if (chosen('published_year') && year !== null) {
 			patch.published_year = year;
 		}
-		const pages = pagesValue(candidate.page_count);
-		if (fieldSelection.page_count && pages !== null) {
+		const pages = positiveInt(candidate.page_count);
+		if (chosen('page_count') && pages !== null) {
 			patch.page_count = pages;
 		}
 		const code = languageCode(candidate.language);
-		if (fieldSelection.language && code !== null) {
+		if (chosen('language') && code !== null) {
 			patch.language = code;
 		}
+		if (chosen('blurb') && hasText(candidate.blurb)) {
+			// The blurb lands in a textarea, which keeps its line breaks.
+			patch.blurb = (candidate.blurb ?? '').trim();
+		}
 
-		if (fieldSelection.cover && candidate.cover_url) {
+		if (chosen('cover') && candidate.cover_url) {
 			// Reuse the validated cover import so the stored cover is a local,
 			// server-side copy instead of a hotlinked external URL.
 			applying = true;
@@ -400,12 +587,12 @@
 	}
 
 	function candidateMeta(candidate: BookImportCandidate): string {
-		const year = yearValue(candidate.published_year);
-		const pages = pagesValue(candidate.page_count);
+		const year = positiveInt(candidate.published_year);
+		const pages = positiveInt(candidate.page_count);
 		return [
 			sourceLabel(candidate.source),
 			year !== null ? String(year) : null,
-			pages !== null ? `${pages} ${$_('book.pages').toLowerCase()}` : null,
+			pages !== null ? $_('book.pagesCount', { values: { count: pages } }) : null,
 			candidate.publisher?.trim() || null,
 			languageCode(candidate.language),
 			candidate.isbn?.trim() || null
@@ -427,9 +614,7 @@
 			return $_('import.sourceSkipped', { values: { source } });
 		}
 		if ('reason' in stage) return $_('import.sourceBackendError', { values: { source } });
-		return $_('import.resultCount', {
-			values: { source, count: stage.count, suffix: stage.count === 1 ? '' : 's' }
-		});
+		return $_('import.resultCount', { values: { source, count: stage.count } });
 	}
 
 	function stageClass(stage: SearchStage): string {
@@ -481,7 +666,12 @@
 					<p class="text-xs text-base-content/60">{$_('book.findMissingMetadataHint')}</p>
 
 					<div class="flex flex-wrap items-center gap-2 text-sm">
-						<p id="book-metadata-search-status" role="status" aria-live="polite">
+						<p
+							id="book-metadata-search-status"
+							role="status"
+							aria-live="polite"
+							aria-label={$_('book.metadataSearchStatus')}
+						>
 							{#if loading}
 								<span class="flex items-center gap-2">
 									<span class="loading loading-spinner loading-sm" aria-hidden="true"></span>
@@ -509,133 +699,198 @@
 					{/if}
 
 					{#if selectable.length > 0}
-						<fieldset class="flex flex-col gap-1">
-							<legend class="text-xs font-medium text-base-content/70">
-								{$_('book.metadataChooseEdition')}
-							</legend>
-							{#each selectable as item (item.key)}
-								<label
-									class="flex cursor-pointer items-start gap-2 rounded-lg border-2 p-2 {item.key === selectedKey
-										? 'border-primary bg-primary/10'
-										: 'border-base-200'}"
-								>
-									<input
-										type="radio"
-										name="metadata-candidate"
-										class="radio radio-sm mt-0.5 shrink-0"
-										checked={item.key === selectedKey}
-										disabled={disabled}
-										onchange={() => selectEdition(item.key)}
-									/>
-									{#if item.candidate.cover_url}
-										<img
-											src={item.candidate.cover_url}
-											alt=""
-											loading="lazy"
-											referrerpolicy="no-referrer"
-											class="w-8 shrink-0 rounded object-cover"
-										/>
-									{:else}
-										<div class="h-11 w-8 shrink-0 rounded bg-base-200"></div>
-									{/if}
-									<span class="flex min-w-0 flex-col">
-										<span class="text-sm font-medium break-words">{item.candidate.title}</span>
-										{#if item.candidate.authors?.length}
-											<span class="text-xs text-base-content/60">
-												{formatAuthors(item.candidate.authors, item.candidate.authors[0])}
-											</span>
-										{/if}
-										<span class="text-xs break-words text-base-content/50">
-											{candidateMeta(item.candidate)}
-										</span>
-									</span>
-								</label>
-							{/each}
-						</fieldset>
-					{/if}
-
-					{#if selected}
-						<fieldset class="flex flex-col gap-2">
-							<legend class="text-xs font-medium text-base-content/70">
-								{$_('book.metadataFieldsHint')}
-							</legend>
-							{#each fieldRows as row (row.field)}
-								{@const available = row.sourceText !== null}
-								<label class="flex items-start gap-2 text-sm {available ? '' : 'opacity-50'}">
-									<input
-										type="checkbox"
-										class="checkbox checkbox-sm mt-0.5 shrink-0"
-										checked={fieldSelection[row.field]}
-										disabled={!available || disabled}
-										onchange={() => toggleField(row.field)}
-									/>
-									<span class="flex min-w-0 flex-col gap-0.5">
-										<span class="font-medium">{row.label}</span>
-										{#if available}
-											<span class="text-xs text-base-content/60">
-												{$_('book.metadataFrom', { values: { value: row.sourceText ?? '' } })}
-											</span>
-										{:else}
-											<span class="text-xs text-base-content/40">
-												{$_('book.metadataNoSourceValue')}
-											</span>
-										{/if}
-										{#if row.currentText}
-											<span class="text-xs text-base-content/60">
-												{$_('book.metadataCurrent', { values: { value: row.currentText } })}
-											</span>
-											<span class="text-xs text-warning">{$_('book.metadataReplaceNote')}</span>
-										{/if}
-									</span>
-								</label>
-							{/each}
-
-							<label class="flex items-start gap-2 text-sm {coverAvailable ? '' : 'opacity-50'}">
+						<!-- One card layout, rendered into the offering list and into the
+						     collapsed exhausted section alike. -->
+						{#snippet editionCard(item: SelectableCandidate)}
+							<label
+								class="flex cursor-pointer items-start gap-2 rounded-lg border-2 p-2 {item.key === selectedKey
+									? 'border-primary bg-primary/10'
+									: 'border-base-200'}"
+							>
 								<input
-									type="checkbox"
-									class="checkbox checkbox-sm mt-0.5 shrink-0"
-									checked={fieldSelection.cover}
-									disabled={!coverAvailable || disabled}
-									onchange={() => toggleField('cover')}
+									type="radio"
+									name="metadata-candidate"
+									class="radio radio-sm mt-0.5 shrink-0"
+									checked={item.key === selectedKey}
+									disabled={disabled}
+									onchange={() => selectEdition(item.key)}
 								/>
-								<span class="flex min-w-0 flex-col gap-0.5">
-									<span class="font-medium">{$_('book.cover')}</span>
-									{#if coverAvailable}
+								{#if item.candidate.cover_url}
+									<img
+										src={item.candidate.cover_url}
+										alt=""
+										loading="lazy"
+										referrerpolicy="no-referrer"
+										class="w-8 shrink-0 rounded object-cover"
+									/>
+								{:else}
+									<div class="h-11 w-8 shrink-0 rounded bg-base-200"></div>
+								{/if}
+								<span class="flex min-w-0 flex-col">
+									<span class="text-sm font-medium break-words">{item.candidate.title}</span>
+									{#if item.candidate.authors?.length}
 										<span class="text-xs text-base-content/60">
-											{$_('book.metadataCoverFrom', {
-												values: { source: sourceLabel(selected.candidate.source) }
-											})}
-										</span>
-									{:else}
-										<span class="text-xs text-base-content/40">
-											{$_('book.metadataNoSourceValue')}
+											{formatAuthors(item.candidate.authors, item.candidate.authors[0])}
 										</span>
 									{/if}
-									{#if currentCoverUrl}
-										<span class="text-xs text-base-content/60">
-											{$_('book.metadataCoverCurrent')}
-										</span>
-										<span class="text-xs text-warning">{$_('book.metadataReplaceNote')}</span>
-									{/if}
+									<span class="text-xs break-words text-base-content/50">
+										{candidateMeta(item.candidate)}
+									</span>
 								</span>
 							</label>
-						</fieldset>
+						{/snippet}
 
-						<!-- The apply feedback sits beside the button that caused it, so on a
-						     phone it is on screen where the user has just tapped. -->
-						<div class="flex flex-col gap-2">
-							<p id="book-metadata-apply-status" class="flex flex-wrap items-center gap-2 text-xs" role="status" aria-live="polite">
-								{#if applying}
-									<span class="flex items-center gap-2">
-										<span class="loading loading-spinner loading-sm" aria-hidden="true"></span>
-										<span>{$_('book.metadataImportingCover')}</span>
+						{#if offeringSelectable.length > 0}
+							<fieldset class="flex flex-col gap-1">
+								<legend class="text-xs font-medium text-base-content/70">
+									{$_('book.metadataChooseEdition')}
+								</legend>
+								{#each offeringSelectable as item (item.key)}
+									{@render editionCard(item)}
+								{/each}
+							</fieldset>
+						{:else}
+							<!-- Every edition is spent: say so, in the same weight as the
+							     no-results line, instead of showing an empty list that looks
+							     like a broken search. -->
+							<p class="text-xs text-base-content/60">{$_('book.metadataNoOffering')}</p>
+						{/if}
+
+						{#if exhaustedSelectable.length > 0}
+							<!-- Same fold pattern as the panel's own body. The rows exist
+							     only while open, so a collapsed edition leaves no radio in
+							     the DOM and is not tabbable. -->
+							<div class="flex flex-col rounded-lg border border-base-300">
+								<button
+									type="button"
+									class="flex w-full items-center justify-between gap-2 p-2 text-xs font-medium text-base-content/70"
+									aria-expanded={exhaustedExpanded}
+									aria-controls="book-metadata-exhausted-list"
+									onclick={() => (exhaustedExpanded = !exhaustedExpanded)}
+								>
+									<span>
+										{$_('book.metadataExhaustedCount', { values: { count: exhaustedSelectable.length } })}
 									</span>
-								{:else if applied}
-									<span class="text-success">{$_('book.metadataApplied')}</span>
-								{:else if superseded}
-									<span class="text-warning">{$_('book.metadataSuperseded')}</span>
+									{#if exhaustedExpanded}
+										<ChevronDown class="w-4 h-4 shrink-0" />
+									{:else}
+										<ChevronRight class="w-4 h-4 shrink-0" />
+									{/if}
+								</button>
+								{#if exhaustedExpanded}
+									<div id="book-metadata-exhausted-list" class="flex flex-col gap-1 p-2 pt-0">
+										{#each exhaustedSelectable as item (item.key)}
+											{@render editionCard(item)}
+										{/each}
+									</div>
 								{/if}
-							</p>
+							</div>
+						{/if}
+					{/if}
+
+					<!-- The apply feedback lives in a live region that is present for as long
+						     as the panel is open, so the first note it gains (the nothing-new
+						     note on the very first edition choice) is announced: assistive
+						     tech does not announce text inserted together with the live
+						     region itself. The branches below that need an edition are
+						     guarded by `selected`. -->
+					<p
+						id="book-metadata-apply-status"
+						class="flex flex-wrap items-center gap-2 text-xs"
+						role="status"
+						aria-live="polite"
+						aria-label={$_('book.metadataApplyStatus')}
+					>
+						{#if applying}
+							<span class="flex items-center gap-2">
+								<span class="loading loading-spinner loading-sm" aria-hidden="true"></span>
+								<span>{$_('book.metadataImportingCover')}</span>
+							</span>
+						{:else if applied}
+							<span class="text-success">{$_('book.metadataApplied')}</span>
+						{:else if superseded}
+							<span class="text-warning">{$_('book.metadataSuperseded')}</span>
+						{:else if selected && fieldRows.length === 0}
+							<span>
+								{coverAvailable
+									? $_('book.metadataNothingNewExceptCover')
+									: $_('book.metadataNothingNew')}
+							</span>
+						{/if}
+					</p>
+
+					{#if selected}
+						{#if fieldRows.length > 0 || coverAvailable}
+							<fieldset class="flex flex-col gap-2">
+								<legend class="text-xs font-medium text-base-content/70">
+									{$_('book.metadataFieldsHint')}
+								</legend>
+								{#each fieldRows as row (row.field)}
+									<label class="flex items-start gap-2 text-sm">
+										<input
+											type="checkbox"
+											class="checkbox checkbox-sm mt-0.5 shrink-0"
+											checked={isTicked(row.field)}
+											disabled={disabled}
+											onchange={() => toggleField(row.field)}
+										/>
+										<span class="flex min-w-0 flex-col gap-0.5">
+											<span class="font-medium">{row.label}</span>
+											{#if row.multiline}
+												<!-- A description can be a paragraph: the preview is clamped,
+												     and the full text stays readable via the tooltip. -->
+												<span
+													class="text-xs leading-snug break-words whitespace-pre-line text-base-content/60 line-clamp-4"
+													title={row.sourceText}
+												>
+													{$_('book.metadataFrom', { values: { value: row.sourceText } })}
+												</span>
+											{:else}
+												<span class="text-xs break-words text-base-content/60">
+													{$_('book.metadataFrom', { values: { value: row.sourceText } })}
+												</span>
+											{/if}
+											{#if row.currentText}
+												<span class="text-xs break-words text-base-content/60">
+													{$_('book.metadataCurrent', { values: { value: row.currentText } })}
+												</span>
+												<span class="text-xs text-warning">{$_('book.metadataReplaceNote')}</span>
+											{/if}
+										</span>
+									</label>
+								{/each}
+
+								{#if coverAvailable}
+									<!-- A cover image cannot be compared for equality, so the row appears
+									     whenever the edition offers a cover, independent of the diff rules. -->
+									<label class="flex items-start gap-2 text-sm">
+										<input
+											type="checkbox"
+											class="checkbox checkbox-sm mt-0.5 shrink-0"
+											checked={isTicked('cover')}
+											disabled={disabled}
+											onchange={() => toggleField('cover')}
+										/>
+										<span class="flex min-w-0 flex-col gap-0.5">
+											<span class="font-medium">{$_('book.cover')}</span>
+											<span class="text-xs text-base-content/60">
+												{$_('book.metadataCoverFrom', {
+													values: { source: sourceLabel(selected.candidate.source) }
+												})}
+											</span>
+											{#if currentCoverUrl}
+												<span class="text-xs text-base-content/60">
+													{$_('book.metadataCoverCurrent')}
+												</span>
+												<span class="text-xs text-warning">{$_('book.metadataReplaceNote')}</span>
+											{/if}
+										</span>
+									</label>
+								{/if}
+							</fieldset>
+						{/if}
+
+						<div class="flex flex-col gap-2">
 							<button
 								type="button"
 								class="btn btn-primary btn-sm w-full justify-center"
