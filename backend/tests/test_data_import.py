@@ -1407,6 +1407,99 @@ async def test_execute_import_follows_cover_redirect_to_other_safe_host(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("import_mode", ["continue_on_error", "rollback_all"])
+async def test_execute_import_continues_after_refused_cover(
+    session: Session,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    import_mode: str,
+) -> None:
+    """Refused covers must not fail a row or abort the import, in either mode."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    _write_cover_upload(
+        user,
+        "exec_continue",
+        [
+            {"title": "Poisoned", "cover": "http://169.254.169.254/latest/meta-data/cover.jpg"},
+            {"title": "Malicious Redirect", "cover": "https://evil.example.com/cover.jpg"},
+            {"title": "Fine", "cover": "https://covers.example.org/good.jpg"},
+        ],
+    )
+    evil_url = "https://evil.example.com/cover.jpg"
+    good_url = "https://covers.example.org/good.jpg"
+    fake = _FakeRedirectClient(
+        {
+            evil_url: _redirect("http://127.0.0.1:8000/admin"),
+            good_url: _image(),
+        }
+    )
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("exec_continue", user, session, import_mode)
+
+    assert [e["event"] for e in events if e["event"] == "error"] == []
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 3
+    assert complete["failed"] == 0
+    books = _books_by_title(session, user)
+    assert books["Poisoned"].cover_url is None
+    assert books["Malicious Redirect"].cover_url is None
+    assert books["Fine"].cover_url is not None
+    assert books["Fine"].cover_url.startswith("/api/covers/")
+    assert fake.requested == [evil_url, good_url]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("import_mode", ["continue_on_error", "rollback_all"])
+@pytest.mark.parametrize(
+    "malformed_port_url",
+    ["http://example.com:99999/cover.jpg", "http://example.com:abc/cover.jpg"],
+)
+async def test_execute_import_rolls_back_nothing_for_malformed_cover_port(
+    session: Session,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    import_mode: str,
+    malformed_port_url: str,
+) -> None:
+    """A malformed cover port refuses that row's cover, it never fails the row.
+
+    Regression guard for the helper raising ``ValueError`` inside the per-row
+    handler, which in ``rollback_all`` mode (the frontend default) aborted the
+    whole import over one bad cell.
+    """
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    good_url = "https://covers.example.org/good.jpg"
+    _write_cover_upload(
+        user,
+        "exec_bad_port",
+        [
+            {"title": "Bad Port", "cover": malformed_port_url},
+            {"title": "Fine", "cover": good_url},
+        ],
+    )
+    fake = _FakeRedirectClient({good_url: _image()})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("exec_bad_port", user, session, import_mode)
+
+    assert [e["event"] for e in events if e["event"] == "error"] == []
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 2
+    assert complete["failed"] == 0
+    books = _books_by_title(session, user)
+    assert books["Bad Port"].cover_url is None
+    assert books["Fine"].cover_url is not None
+    assert fake.requested == [good_url], "the malformed cover URL must never be requested"
+
+
+@pytest.mark.anyio
 async def test_execute_import_resolves_relative_cover_redirect(
     session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:

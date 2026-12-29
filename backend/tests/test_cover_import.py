@@ -15,6 +15,7 @@ from app.services.cover_import import (
     UnsafeRedirectError,
     _get_with_safe_redirects,
     _MAX_REDIRECT_HOPS,
+    _require_safe_cover_url,
     import_cover_from_url,
     is_external_cover_url,
     is_safe_cover_import_url,
@@ -110,6 +111,54 @@ def test_is_safe_cover_import_url_urlparse_exception() -> None:
         side_effect=ValueError("bad url"),
     ):
         assert is_safe_cover_import_url("https://example.com/cover.jpg") is False
+
+
+# The helper gates untrusted input as a boolean, so malformed input must be
+# refused instead of raising out of it.
+_MALFORMED_URLS: list[str] = [
+    "http://example.com:99999/cover.jpg",
+    "http://example.com:abc/cover.jpg",
+    "http://\ud800/cover.jpg",
+    "http://ex\ud800ample.com/cover.jpg",
+    "http://[::1/cover.jpg",
+]
+
+
+@pytest.mark.parametrize("malformed_url", _MALFORMED_URLS)
+def test_is_safe_cover_import_url_refuses_malformed_url_without_raising(
+    malformed_url: str,
+) -> None:
+    """A bad port, an unencodable host, and a broken IPv6 literal return False."""
+    assert is_safe_cover_import_url(malformed_url) is False
+
+
+@pytest.mark.parametrize("malformed_url", _MALFORMED_URLS)
+def test_require_safe_cover_url_raises_only_its_own_error_for_malformed_url(
+    malformed_url: str,
+) -> None:
+    """The raising variant reports a refusal, never a bare ValueError or UnicodeError."""
+    with pytest.raises(UnsafeRedirectError):
+        _require_safe_cover_url(malformed_url)
+
+
+def test_is_safe_cover_import_url_accepts_valid_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A well formed URL with an explicit port is still accepted, so nothing was loosened."""
+    _resolve_every_host_publicly(monkeypatch)
+    assert is_safe_cover_import_url("https://example.com:8443/cover.jpg") is True
+
+
+def test_is_safe_cover_import_url_refuses_private_host_with_valid_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The port path is checked before resolution, and a private host is still refused."""
+    monkeypatch.setattr(
+        cover_import.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(None, None, None, None, ("192.168.1.5", 443))],
+    )
+    assert is_safe_cover_import_url("https://internal.example.com:8443/cover.jpg") is False
 
 
 # ── redirect handling ────────────────────────────────────────────────────────

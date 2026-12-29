@@ -1367,6 +1367,28 @@ def test_import_book_rejects_cover_redirect_chain_beyond_cap(
     assert _stored_cover_names(tmp_path) == []
 
 
+@pytest.mark.parametrize("malformed_port_url", ["http://example.com:99999/cover.jpg", "http://example.com:abc/cover.jpg"])
+def test_import_book_refuses_candidate_cover_url_with_malformed_port(
+    client: TestClient,
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    malformed_port_url: str,
+) -> None:
+    """A malformed port in a candidate cover URL refuses the cover, it does not fail the request."""
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path))
+    fake = _FakeRedirectClient({})
+    _install_fake_client(monkeypatch, fake)
+
+    resp = client.post(
+        "/api/import",
+        json=_import_payload("Bad Port Cover", "9780000000008", malformed_port_url),
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["cover_url"] is None
+    assert fake.requested == [], "a malformed cover URL must never be requested"
+
+
 # ── import router unit tests for uncovered lines ───────────────────────────────
 
 def test_normalize_language_empty_string() -> None:

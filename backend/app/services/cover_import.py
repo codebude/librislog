@@ -38,39 +38,64 @@ def is_safe_cover_import_url(url: str) -> bool:
     """Validate that *url* does not point to a private or loopback address.
 
     Performs both direct IP checks and DNS resolution to prevent SSRF attacks.
+
+    The check is total: an input it can not classify, such as a malformed port
+    or a host name that can not be IDNA-encoded, is refused with ``False``
+    rather than raised. Callers use this as a boolean gate on untrusted input,
+    so a raising helper would surface as a failed import row or an endpoint
+    error instead of a refused cover URL.
     """
     try:
         parsed = urlparse(url)
     except Exception:
         return False
 
-    if not parsed.hostname:
+    try:
+        # ``port`` is a property that parses and range checks its value, so a
+        # bad port raises on access, and a host name carrying a lone surrogate
+        # can not be IDNA-encoded for the resolution below.
+        hostname = parsed.hostname
+        port = parsed.port
+        has_credentials = bool(parsed.username or parsed.password)
+    except (ValueError, UnicodeError):
         return False
 
-    hostname = parsed.hostname.lower()
+    if not hostname:
+        return False
+
+    hostname = hostname.lower()
     if hostname in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
         return False
 
-    if parsed.username or parsed.password:
+    if has_credentials:
         return False
 
     try:
         ip = ipaddress.ip_address(hostname)
-        if _is_restricted_ip(ip):
-            return False
     except ValueError:
-        try:
-            resolved = socket.getaddrinfo(hostname, parsed.port or 80, type=socket.SOCK_STREAM)
-        except OSError:
-            return False
+        return _resolves_to_unrestricted_host(hostname, port)
 
-        for _, _, _, _, sockaddr in resolved:
-            try:
-                resolved_ip = ipaddress.ip_address(sockaddr[0])
-            except ValueError:
-                return False
-            if _is_restricted_ip(resolved_ip):
-                return False
+    return not _is_restricted_ip(ip)
+
+
+def _resolves_to_unrestricted_host(hostname: str, port: int | None) -> bool:
+    """Return True when every address *hostname* resolves to is unrestricted.
+
+    A name that fails to resolve, or that the resolver stack can not handle at
+    all, is refused rather than raised. See :func:`is_safe_cover_import_url`.
+    """
+    try:
+        resolved = socket.getaddrinfo(hostname, port or 80, type=socket.SOCK_STREAM)
+    except (OSError, ValueError, UnicodeError):
+        return False
+
+    for _, _, _, _, sockaddr in resolved:
+        try:
+            resolved_ip = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            return False
+        if _is_restricted_ip(resolved_ip):
+            return False
 
     return True
 
@@ -125,6 +150,10 @@ def _require_safe_cover_url(url: str) -> None:
     Combines the scheme allowlist with the IP and DNS checks from
     :func:`is_safe_cover_import_url`, so a redirect cannot escape to a
     non-HTTP scheme or to a private, loopback, or otherwise restricted host.
+    Malformed input is a refusal too rather than a ``ValueError`` or
+    ``UnicodeError`` escaping from the checks below, because
+    :func:`is_safe_cover_import_url` is total: this function raises only
+    :class:`UnsafeRedirectError`.
     """
     if not is_external_cover_url(url):
         raise UnsafeRedirectError(f"Cover URL has a disallowed scheme: {url}")
