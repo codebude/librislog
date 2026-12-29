@@ -116,7 +116,7 @@ async def import_cover_from_url(
         timeout=timeout_seconds,
         follow_redirects=False,
     ) as client:
-        return await download_cover(url, covers_dir, _SafeRedirectClient(client), user_id)
+        return await download_cover(url, covers_dir, SafeRedirectClient(client), user_id)
 
 
 def _require_safe_cover_url(url: str) -> None:
@@ -196,7 +196,7 @@ async def _get_with_safe_redirects(
     )
 
 
-class _SafeRedirectClient:
+class SafeRedirectClient:
     """Adapter that makes the redirect requests of ``download_cover`` safe.
 
     :func:`~app.services.cover_storage.download_cover` only ever calls ``get``
@@ -205,6 +205,11 @@ class _SafeRedirectClient:
     following any redirect manually. The wrapped client is created with
     ``follow_redirects=False``, which keeps httpx from issuing a request for a
     hop that has not been validated.
+
+    Every caller that hands a client to ``download_cover`` should wrap it in
+    this adapter, so that no download path lets httpx follow redirects on its
+    own. That currently covers the cover picker and missing-covers flow (here),
+    the book import endpoint, and the CSV/JSON data import.
     """
 
     def __init__(self, client: httpx.AsyncClient, max_hops: int = _MAX_REDIRECT_HOPS) -> None:

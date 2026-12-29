@@ -29,6 +29,7 @@ from app.services.reading_sessions import create_initial_session
 logger = logging.getLogger(__name__)
 from app.time_utils import utcnow
 from app.services.authors import parse_authors, sync_book_authors
+from app.services.cover_import import SafeRedirectClient, is_safe_cover_import_url
 from app.services.cover_storage import download_cover
 from app.services.tags import sync_book_tags
 from app.services.isbn_utils import normalize_isbn
@@ -945,7 +946,10 @@ async def execute_import(
 
     transform_cache = _build_transform_cache(mapping)
 
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        # Row cover URLs come straight from user mapping data, so redirects are
+        # re-validated per hop instead of being followed blindly by httpx.
+        fetcher = SafeRedirectClient(client)
         for idx, row in enumerate(rows, start=1):
             try:
                 row_transform_errors: list[str] = []
@@ -1012,8 +1016,19 @@ async def execute_import(
                 raw_cover = row_data.get("cover_url")
                 if raw_cover:
                     cover_candidate = str(raw_cover).strip()
-                    if cover_candidate.startswith("http://") or cover_candidate.startswith("https://"):
-                        filename = await download_cover(cover_candidate, settings.covers_dir, client, user.id)
+                    # Cover URLs are untrusted input: require an http(s) scheme
+                    # and reject targets that resolve to a loopback, private,
+                    # link-local, or otherwise restricted address. A refused or
+                    # unfetchable cover only loses that row's cover, it never
+                    # fails the row or aborts the import.
+                    if not (
+                        cover_candidate.startswith("http://") or cover_candidate.startswith("https://")
+                    ):
+                        logger.warning("Skipping cover URL with a disallowed scheme: %s", cover_candidate)
+                    elif not is_safe_cover_import_url(cover_candidate):
+                        logger.warning("Skipping cover URL for unsafe address: %s", cover_candidate)
+                    else:
+                        filename = await download_cover(cover_candidate, settings.covers_dir, fetcher, user.id)
                         if filename:
                             cover_url = f"/api/covers/{filename}"
 

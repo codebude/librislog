@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from openpyxl import Workbook
 from pytest import MonkeyPatch
@@ -19,7 +20,9 @@ from sqlmodel import Session, select
 from app.config import settings
 from app.models import AcquisitionStatus, Book, ReadingStatus, User, UserRole
 from app.schemas import ImportFieldConfig
+from app.services import cover_import
 from app.services import data_import as di
+from app.services.cover_import import _MAX_REDIRECT_HOPS
 from app.services.authors import authors_list_for_book, sync_book_authors
 from app.services.data_export import _serialize_datetime, build_export_zip
 from app.services.tags import sync_book_tags, tags_list_for_book
@@ -1074,6 +1077,9 @@ async def test_execute_import_date_started_after_finished(session: Session, tmp_
 async def test_execute_import_cover_download(session: Session, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
     monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    # The cover URL is now checked before it is fetched, which resolves the
+    # hostname. Keep the test hermetic by pinning DNS to a public address.
+    _resolve_every_host_publicly(monkeypatch)
     user = _create_test_user(session)
     payload = {
         "rows": [{"title": "Book", "cover": "https://example.com/cover.jpg"}],
@@ -1084,7 +1090,10 @@ async def test_execute_import_cover_download(session: Session, tmp_path: Path, m
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload))
 
+    calls: list[tuple[str, str, int]] = []
+
     async def _fake_download(url: str, covers_dir: str, client: Any, user_id: int) -> str:
+        calls.append((url, covers_dir, user_id))
         return "cover_123.jpg"
 
     monkeypatch.setattr(di, "download_cover", _fake_download)
@@ -1096,6 +1105,379 @@ async def test_execute_import_cover_download(session: Session, tmp_path: Path, m
         events.append(event)
     complete = [e for e in events if e["event"] == "complete"][0]
     assert complete["imported"] == 1
+
+    # The URL must survive the safety gate and reach the downloader, and the
+    # returned filename must land on the book as a local cover URL. A test that
+    # only asserted "imported" would also pass when the gate refused the URL.
+    assert calls == [("https://example.com/cover.jpg", str(tmp_path / "covers"), user.id)]
+    book = session.exec(select(Book).where(Book.user_id == user.id)).one()
+    assert book.cover_url == "/api/covers/cover_123.jpg"
+
+
+# ── execute_import cover URL safety (SSRF) ────────────────────────────────────
+
+#: Redirect status codes a fake server may answer with.
+_FAKE_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+
+#: A public address every hostname resolves to in these tests, so no DNS is used.
+_PUBLIC_IP: str = "93.184.216.34"
+
+#: The cover URL used by the row data below.
+_COVER_URL: str = "https://covers.example.com/cover.jpg"
+
+#: Body of the fake image response, large enough to pass the cover size check.
+_COVER_BODY: bytes = b"X" * 10_000
+
+_COVER_HEADERS: dict[str, str] = {"content-type": "image/jpeg"}
+
+
+class _FakeRedirectResponse:
+    """Minimal httpx response stub for redirect-chain tests."""
+
+    def __init__(self, status_code: int = 200, headers: dict[str, str] | None = None, body: bytes = b"") -> None:
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.content = body
+        self.is_success = 200 <= status_code < 300
+
+    def raise_for_status(self) -> None:
+        if not self.is_success:
+            raise httpx.HTTPStatusError(
+                "error",
+                request=None,  # ty: ignore[invalid-argument-type]
+                response=self,  # ty: ignore[invalid-argument-type]
+            )
+
+
+class _FakeRedirectClient:
+    """Fake ``httpx.AsyncClient`` that records requests and serves route tables.
+
+    Mirrors the client used by ``tests/test_cover_import.py``: it honours the
+    ``follow_redirects`` flag it is constructed with, so a client built with
+    ``follow_redirects=True`` would fetch a restricted redirect target on its
+    own. The restricted-target tests below then record that hop in
+    ``requested`` and fail, which keeps this module honest if the import loop
+    ever hands redirect handling back to httpx.
+    """
+
+    def __init__(self, routes: dict[str, _FakeRedirectResponse]) -> None:
+        self._routes = routes
+        self.requested: list[str] = []
+        self.follow_redirects = False
+
+    async def __aenter__(self) -> "_FakeRedirectClient":
+        return self
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        return None
+
+    async def get(self, url: str, **_kwargs: Any) -> _FakeRedirectResponse:
+        current = url
+        while True:
+            self.requested.append(current)
+            response = self._routes.get(current, _FakeRedirectResponse(404, {}, b""))
+            location = response.headers.get("location")
+            if not (
+                self.follow_redirects
+                and location
+                and response.status_code in _FAKE_REDIRECT_STATUSES
+            ):
+                return response
+            current = _join_like_production(current, str(location))
+
+
+def _join_like_production(base: str, location: str) -> str:
+    """Resolve *location* against *base* the way ``_resolve_redirect`` does.
+
+    Uses ``httpx.URL.join`` rather than ``urllib.parse.urljoin`` so the fake
+    exercises the same relative-redirect resolution as the code under test.
+    """
+    target = httpx.URL(location)
+    if target.is_relative_url:
+        target = httpx.URL(base).join(target)
+    return str(target)
+
+
+def _install_fake_client(monkeypatch: MonkeyPatch, client: _FakeRedirectClient) -> dict[str, Any]:
+    """Route the cover client of ``execute_import`` to *client*.
+
+    Returns the kwargs ``execute_import`` built the client with, so a test can
+    pin the redirect policy it asks httpx for.
+    """
+    captured: dict[str, Any] = {}
+
+    def _factory(**kwargs: Any) -> _FakeRedirectClient:
+        captured.update(kwargs)
+        client.follow_redirects = bool(kwargs.get("follow_redirects", False))
+        return client
+
+    monkeypatch.setattr(di.httpx, "AsyncClient", _factory)
+    return captured
+
+
+def _resolve_every_host_publicly(monkeypatch: MonkeyPatch) -> None:
+    """Make the DNS checks in ``cover_import`` resolve to a public address."""
+    monkeypatch.setattr(
+        cover_import.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(None, None, None, None, (_PUBLIC_IP, 443))],
+    )
+
+
+def _redirect(location: str) -> _FakeRedirectResponse:
+    """A 302 response pointing at *location*."""
+    return _FakeRedirectResponse(302, {"location": location}, b"")
+
+
+def _image() -> _FakeRedirectResponse:
+    """A successful image response."""
+    return _FakeRedirectResponse(200, _COVER_HEADERS, _COVER_BODY)
+
+
+def _stored_cover_names(tmp_path: Path) -> list[str]:
+    """Every file name under ``tmp_path/covers``, for "nothing stored" checks."""
+    covers = tmp_path / "covers"
+    if not covers.exists():
+        return []
+    return sorted(p.name for p in covers.iterdir())
+
+
+def _write_cover_upload(user: User, file_id: str, rows: list[dict[str, Any]]) -> None:
+    """Persist a parsed upload whose rows carry the given ``cover`` column."""
+    path = di._temp_file_path(user.id, file_id)  # ty: ignore[invalid-argument-type]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"rows": rows, "source_fields": ["title", "cover"]})
+    )
+
+
+_COVER_MAPPING: dict[str, ImportFieldConfig] = {
+    "title": ImportFieldConfig(source="title"),
+    "cover_url": ImportFieldConfig(source="cover"),
+}
+
+
+async def _run_cover_import(
+    file_id: str,
+    user: User,
+    session: Session,
+    import_mode: str = "continue_on_error",
+) -> list[dict[str, Any]]:
+    """Run ``execute_import`` with the cover mapping and collect its events."""
+    events: list[dict[str, Any]] = []
+    async for event in di.execute_import(
+        file_id, user, dict(_COVER_MAPPING), session, import_mode
+    ):
+        events.append(event)
+    return events
+
+
+def _books_by_title(session: Session, user: User) -> dict[str, Book]:
+    """Imported books of *user*, keyed by title."""
+    return {
+        book.title: book
+        for book in session.exec(select(Book).where(Book.user_id == user.id)).all()
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "restricted_target",
+    [
+        "http://127.0.0.1:8000/cover.jpg",
+        "http://localhost:8000/cover.jpg",
+        "http://[::1]/cover.jpg",
+        "http://10.0.0.5/cover.jpg",
+        "http://192.168.1.20/cover.jpg",
+        "http://169.254.169.254/latest/meta-data/cover.jpg",
+        "http://172.16.0.9/cover.jpg",
+    ],
+)
+async def test_execute_import_rejects_cover_redirect_to_restricted_target(
+    session: Session,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    restricted_target: str,
+) -> None:
+    """A row cover that redirects to an internal address must not be fetched."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    _write_cover_upload(user, "exec_redirect_ssrf", [{"title": "Book", "cover": _COVER_URL}])
+    fake = _FakeRedirectClient({_COVER_URL: _redirect(restricted_target)})
+    captured = _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("exec_redirect_ssrf", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 1
+    assert complete["failed"] == 0
+    assert _books_by_title(session, user)["Book"].cover_url is None
+    assert captured["follow_redirects"] is False
+    assert fake.requested == [_COVER_URL], "the restricted redirect target was requested"
+    assert _stored_cover_names(tmp_path) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "unsafe_cover",
+    [
+        "http://127.0.0.1:8000/cover.jpg",
+        "http://localhost:8000/cover.jpg",
+        "http://[::1]/cover.jpg",
+        "http://10.0.0.5/cover.jpg",
+        "http://192.168.1.20/cover.jpg",
+        "http://169.254.169.254/latest/meta-data/cover.jpg",
+        "http://172.16.0.9/cover.jpg",
+    ],
+)
+async def test_execute_import_rejects_private_cover_url_before_any_request(
+    session: Session,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    unsafe_cover: str,
+) -> None:
+    """The initial cover URL of a row is validated too, not just its scheme."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    _write_cover_upload(user, "exec_initial_ssrf", [{"title": "Book", "cover": unsafe_cover}])
+    fake = _FakeRedirectClient({})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("exec_initial_ssrf", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 1
+    assert complete["failed"] == 0
+    assert _books_by_title(session, user)["Book"].cover_url is None
+    assert fake.requested == [], "a restricted cover URL must never be requested"
+    assert _stored_cover_names(tmp_path) == []
+
+
+@pytest.mark.anyio
+async def test_execute_import_rejects_non_http_cover_scheme(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A cover value that is not http(s) is skipped without any request."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    _write_cover_upload(user, "exec_scheme", [{"title": "Book", "cover": "ftp://covers.example.com/c.jpg"}])
+    fake = _FakeRedirectClient({})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("exec_scheme", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 1
+    assert _books_by_title(session, user)["Book"].cover_url is None
+    assert fake.requested == []
+    assert _stored_cover_names(tmp_path) == []
+
+
+@pytest.mark.anyio
+async def test_execute_import_follows_cover_redirect_to_other_safe_host(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A redirect to another public host is followed and the cover is stored."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    final_url = "https://cdn.example.org/cover.jpg"
+    _write_cover_upload(user, "exec_redirect_ok", [{"title": "Book", "cover": _COVER_URL}])
+    fake = _FakeRedirectClient({_COVER_URL: _redirect(final_url), final_url: _image()})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("exec_redirect_ok", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 1
+    cover_url = _books_by_title(session, user)["Book"].cover_url
+    assert cover_url is not None and cover_url.startswith("/api/covers/")
+    assert fake.requested == [_COVER_URL, final_url]
+    stored = _stored_cover_names(tmp_path)
+    assert len(stored) == 1
+    assert (tmp_path / "covers" / stored[0]).read_bytes() == _COVER_BODY
+    assert cover_url == f"/api/covers/{stored[0]}"
+
+
+@pytest.mark.anyio
+async def test_execute_import_resolves_relative_cover_redirect(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A relative Location is resolved against the URL that redirected, then fetched."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    final_url = "https://covers.example.com/cdn/cover.jpg"
+    _write_cover_upload(user, "exec_relative", [{"title": "Book", "cover": _COVER_URL}])
+    fake = _FakeRedirectClient({_COVER_URL: _redirect("/cdn/cover.jpg"), final_url: _image()})
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("exec_relative", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 1
+    assert fake.requested == [_COVER_URL, final_url]
+    cover_url = _books_by_title(session, user)["Book"].cover_url
+    assert cover_url is not None and cover_url.startswith("/api/covers/")
+
+
+@pytest.mark.anyio
+async def test_execute_import_rejects_second_cover_hop_to_restricted_target(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A safe first hop that then redirects inward is refused, and nothing is stored."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    safe_hop = "https://cdn.example.org/cover.jpg"
+    _write_cover_upload(user, "exec_two_hop", [{"title": "Book", "cover": _COVER_URL}])
+    fake = _FakeRedirectClient(
+        {_COVER_URL: _redirect(safe_hop), safe_hop: _redirect("http://127.0.0.1:8000/cover.jpg")}
+    )
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("exec_two_hop", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 1
+    assert _books_by_title(session, user)["Book"].cover_url is None
+    assert fake.requested == [_COVER_URL, safe_hop], "the restricted second hop was requested"
+    assert _stored_cover_names(tmp_path) == []
+
+
+@pytest.mark.anyio
+async def test_execute_import_rejects_cover_redirect_chain_beyond_cap(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A chain longer than the hop budget is abandoned without storing anything."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path / "covers"))
+    _resolve_every_host_publicly(monkeypatch)
+    user = _create_test_user(session)
+    urls = [f"https://covers.example.com/cover-{index}.jpg" for index in range(_MAX_REDIRECT_HOPS + 2)]
+    routes = {url: _redirect(urls[i + 1]) for i, url in enumerate(urls[:-1])}
+    routes[urls[-1]] = _image()
+    _write_cover_upload(user, "exec_chain", [{"title": "Book", "cover": urls[0]}])
+    fake = _FakeRedirectClient(routes)
+    _install_fake_client(monkeypatch, fake)
+
+    events = await _run_cover_import("exec_chain", user, session)
+
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 1
+    assert _books_by_title(session, user)["Book"].cover_url is None
+    assert fake.requested == urls[: _MAX_REDIRECT_HOPS + 1]
+    assert urls[-1] not in fake.requested
+    assert _stored_cover_names(tmp_path) == []
 
 
 @pytest.mark.anyio
