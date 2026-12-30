@@ -108,6 +108,8 @@ Search results are also checked against your own library, and the marker follows
 
 Two results with different ISBNs are treated as different books: they are grouped separately, marked separately, and can each be imported and sit in the basket next to the other. The check is made per grouped book, so when one of a group's editions matches your library, every edition in that group carries the same marker. Title-and-author matching is exact (title and author names trimmed and lowercased, both title and at least one author required), with no fuzzy matching: under this rule the same title by a different author is not flagged, though a result whose ISBN matches a library book is badged regardless of author.
 
+The check is refreshed whenever you start a new search, so a book you added on another device is picked up in an open dialog without closing it. If the check could not be loaded at all, a warning line appears above the results instead of the list silently looking clean.
+
 ### ISBN Barcode Scan
 
 Use the camera to scan ISBN barcodes. The app uses the device's camera with real-time barcode detection to quickly look up books.
