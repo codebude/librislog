@@ -46,6 +46,23 @@ function closestGrid(el: Element | null): Element | null {
 	return el?.closest('.grid') ?? null;
 }
 
+/** The colour classes of the stacked bar segments of a chart card, in order. */
+function barClasses(cardHeading: string): string[] {
+	const card = screen.getByText(cardHeading).closest('.card');
+	const bar = card?.querySelector('[role="img"]');
+	return Array.from(bar?.children ?? []).map((child) => child.className);
+}
+
+/** The legend of a chart card as swatch class plus "label: value" text, in order. */
+function legendEntries(cardHeading: string): { swatch: string; text: string }[] {
+	const card = screen.getByText(cardHeading).closest('.card');
+	const legend = card?.querySelector('.flex.flex-wrap.gap-3');
+	return Array.from(legend?.children ?? []).map((entry) => ({
+		swatch: entry.querySelector('span')?.className ?? '',
+		text: entry.textContent?.trim() ?? ''
+	}));
+}
+
 describe('StatisticsPage', () => {
 	beforeEach(() => {
 		mockGetPagesPerDay.mockRejectedValue(new Error('no calendar data'));
@@ -107,5 +124,74 @@ describe('StatisticsPage', () => {
 
 		expect(screen.queryByText('Owned: 0')).not.toBeInTheDocument();
 		expect(screen.queryByText('Not owned anymore: 0')).not.toBeInTheDocument();
+	});
+
+	it('pairs each ownership legend entry with its count and chart colour, in enum order', async () => {
+		// The ownership chart pairs three things per state: the label from the
+		// shared possession table, the count from the distribution, and the
+		// chart colour from the page's own colour record. Swapping two colour
+		// record entries or two label keys is invisible to every other test,
+		// so the pairing is asserted literally, in the order the chart has to
+		// render it (zero counts drop out; digital_access is zero here).
+		mockStatisticsGet.mockResolvedValue(createMockStats());
+
+		render(StatisticsPage);
+
+		await waitFor(() => {
+			expect(screen.getByText('Books by Ownership')).toBeInTheDocument();
+		});
+
+		expect(barClasses('Books by Ownership')).toEqual([
+			'h-full bg-primary',
+			'h-full bg-secondary',
+			'h-full bg-warning',
+			'h-full bg-neutral'
+		]);
+		expect(legendEntries('Books by Ownership')).toEqual([
+			{ swatch: 'inline-block w-3 h-3 rounded bg-primary', text: 'Owned: 2' },
+			{ swatch: 'inline-block w-3 h-3 rounded bg-secondary', text: 'Borrowed: 1' },
+			{ swatch: 'inline-block w-3 h-3 rounded bg-warning', text: 'Needs to be acquired: 1' },
+			{ swatch: 'inline-block w-3 h-3 rounded bg-neutral', text: 'Not owned anymore: 3' }
+		]);
+	});
+
+	it('labels the medium distribution legend from the shared medium table, in the order the API sent', async () => {
+		// Medium colours are positional (the page cycles a palette over the
+		// list the API returned), so this pins label-to-count pairing and the
+		// palette order rather than a per-medium colour. The values are the
+		// medium display strings; a swapped label key in the shared table
+		// would put the wrong format name next to a count.
+		mockStatisticsGet.mockResolvedValue(
+			createMockStats({
+				medium_distribution: [
+					{ medium: 'Print', count: 1 },
+					{ medium: 'eBook', count: 2 },
+					{ medium: 'Audiobook', count: 3 },
+					{ medium: 'Comic / Graphic Novel', count: 4 },
+					{ medium: 'Magazine / Newspaper', count: 5 }
+				]
+			})
+		);
+
+		render(StatisticsPage);
+
+		await waitFor(() => {
+			expect(screen.getByText('Medium Distribution')).toBeInTheDocument();
+		});
+
+		expect(barClasses('Medium Distribution')).toEqual([
+			'h-full bg-primary',
+			'h-full bg-secondary',
+			'h-full bg-accent',
+			'h-full bg-info',
+			'h-full bg-success'
+		]);
+		expect(legendEntries('Medium Distribution')).toEqual([
+			{ swatch: 'inline-block w-3 h-3 rounded bg-primary', text: 'Print: 1' },
+			{ swatch: 'inline-block w-3 h-3 rounded bg-secondary', text: 'eBook: 2' },
+			{ swatch: 'inline-block w-3 h-3 rounded bg-accent', text: 'Audiobook: 3' },
+			{ swatch: 'inline-block w-3 h-3 rounded bg-info', text: 'Comic / Graphic Novel: 4' },
+			{ swatch: 'inline-block w-3 h-3 rounded bg-success', text: 'Magazine / Newspaper: 5' }
+		]);
 	});
 });
