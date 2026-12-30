@@ -157,6 +157,74 @@ describe('AddBookModal', () => {
 		expect(screen.getByLabelText(/Description/)).toBeInTheDocument();
 	});
 
+	it('keeps the manual form a flat ordered field list with series and volume in place', () => {
+		// The slim-form rule made testable. This dialog is one flat list of
+		// labelled fields and no sections, and the way it grows is someone
+		// adding a labelled block of their own. Pinning the whole field set in
+		// document order catches both ways it can drift: a reorder changes the
+		// list, and so does an added section. Labels come from the
+		// .label-text span every field here uses, with the required marker
+		// stripped; the controls are pinned by tag and name as well, so an
+		// unlabelled extra input cannot slip in between the labels. The lists
+		// are those of a freshly opened dialog with no cover chosen: the one
+		// conditional field block is the cover picker, which swaps its file
+		// input for a preview once a cover is set, and this test never sets one.
+		render(AddBookModal, { props: { open: true } });
+		const form = document.querySelector('form') as HTMLElement;
+
+		const labelOrder = Array.from(form.querySelectorAll('span.label-text')).map(
+			(el) => (el.textContent ?? '').replace(/\s+/g, ' ').replace(/\s*\*\s*$/, '').trim()
+		);
+		expect(labelOrder).toStrictEqual([
+			'Title',
+			'Subtitle',
+			'Author(s)',
+			'ISBN',
+			'Publisher',
+			'Year',
+			'Series',
+			'Volume',
+			'Pages',
+			'Language',
+			'Rating',
+			'Tags',
+			'Status',
+			'Medium',
+			'Possession',
+			'Notes',
+			'Description',
+			'Cover'
+		]);
+
+		const controlOrder = Array.from(form.querySelectorAll('input, select, textarea')).map(
+			(el) => `${el.tagName.toLowerCase()}:${(el as HTMLInputElement).getAttribute('name')}`
+		);
+		expect(controlOrder).toStrictEqual([
+			'input:title',
+			'input:subtitle',
+			'input:author',
+			'input:isbn',
+			'input:publisher',
+			'input:published_year',
+			'input:series',
+			'input:volume_number',
+			'input:page_count',
+			'input:language',
+			'input:tags',
+			'select:status',
+			'select:medium',
+			'select:acquisition_status',
+			'textarea:notes',
+			'textarea:blurb',
+			'input:cover-file',
+			'input:cover-url'
+		]);
+
+		// The only heading in the dialog is its title, in the modal header
+		// outside the form, so the form itself must hold none.
+		expect(form.querySelectorAll('h1, h2, h3, h4, h5, h6')).toHaveLength(0);
+	});
+
 	it('has status options in dropdown', () => {
 		render(AddBookModal, { props: { open: true } });
 		const select = screen.getByLabelText(/Status/);
@@ -514,6 +582,97 @@ describe('AddBookModal', () => {
 		await fireEvent.click(resetBtn);
 
 		expect(titleInput).toHaveValue('');
+	});
+
+	describe('series and volume number', () => {
+		const value = (name: string) =>
+			(document.querySelector(`input[name="${name}"]`) as HTMLInputElement | null)?.value;
+
+		// Shared helper: the three guards a manual add has to clear before
+		// submitManual sends anything (title, authors, page_count).
+		async function fillRequired() {
+			await fireEvent.input(screen.getByLabelText(/Title/), { target: { value: 'A Wizard of Earthsea' } });
+			fillAuthorAndPages('Ursula K. Le Guin');
+		}
+
+		it('sends the filled series and volume pair in the create payload', async () => {
+			mockBooksCreate.mockResolvedValue({ id: 1, title: 'A Wizard of Earthsea' });
+			render(AddBookModal, { props: { open: true } });
+
+			await fillRequired();
+			await fireEvent.input(screen.getByLabelText(/^Series$/), { target: { value: 'Earthsea' } });
+			await fireEvent.input(screen.getByLabelText(/^Volume$/), { target: { value: '1' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Add Book' }));
+
+			await waitFor(() =>
+				expect(mockBooksCreate).toHaveBeenCalledWith(
+					expect.objectContaining({ series: 'Earthsea', volume_number: 1 })
+				)
+			);
+		});
+
+		it('sends null for both when the inputs are left empty', async () => {
+			// The component's convention for an empty optional field is an
+			// explicit null in the payload, the same as subtitle, publisher and
+			// language above, never an omitted key.
+			mockBooksCreate.mockResolvedValue({ id: 1, title: 'A Wizard of Earthsea' });
+			render(AddBookModal, { props: { open: true } });
+
+			await fillRequired();
+			await fireEvent.click(screen.getByRole('button', { name: 'Add Book' }));
+
+			await waitFor(() => expect(mockBooksCreate).toHaveBeenCalled());
+			const payload = mockBooksCreate.mock.calls[0][0] as Record<string, unknown>;
+			expect('series' in payload).toBe(true);
+			expect('volume_number' in payload).toBe(true);
+			expect(payload.series).toBeNull();
+			expect(payload.volume_number).toBeNull();
+		});
+
+		it('sends volume_number 0 when the user types 0 into the volume input', async () => {
+			// Zero is a legal stored volume, so the guard is emptiness, not
+			// falsiness: a 0 must reach the payload as the number 0.
+			mockBooksCreate.mockResolvedValue({ id: 1, title: 'A Wizard of Earthsea' });
+			render(AddBookModal, { props: { open: true } });
+
+			await fillRequired();
+			await fireEvent.input(screen.getByLabelText(/^Series$/), { target: { value: 'Earthsea' } });
+			await fireEvent.input(screen.getByLabelText(/^Volume$/), { target: { value: '0' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Add Book' }));
+
+			await waitFor(() => expect(mockBooksCreate).toHaveBeenCalled());
+			const payload = mockBooksCreate.mock.calls[0][0] as Record<string, unknown>;
+			expect(payload.volume_number).toBe(0);
+			expect(payload.series).toBe('Earthsea');
+		});
+
+		it('limits the series input to 255 characters and the volume input to zero or higher', () => {
+			// Mirrors what the API accepts on create (max_length 255 on series)
+			// and the owner rule that a volume is never negative, the same
+			// bound the drawer's volume input carries.
+			render(AddBookModal, { props: { open: true } });
+
+			const seriesInput = document.querySelector('input[name="series"]') as HTMLInputElement | null;
+			const volumeInput = document.querySelector('input[name="volume_number"]') as HTMLInputElement | null;
+			expect(seriesInput).not.toBeNull();
+			expect(volumeInput).not.toBeNull();
+			expect(seriesInput?.getAttribute('maxlength')).toBe('255');
+			expect(volumeInput?.getAttribute('min')).toBe('0');
+		});
+
+		it('Clear Form wipes the series and volume inputs', async () => {
+			render(AddBookModal, { props: { open: true } });
+
+			await fireEvent.input(screen.getByLabelText(/^Series$/), { target: { value: 'Earthsea' } });
+			await fireEvent.input(screen.getByLabelText(/^Volume$/), { target: { value: '3' } });
+			expect(value('series')).toBe('Earthsea');
+			expect(value('volume_number')).toBe('3');
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Clear Form' }));
+
+			expect(value('series')).toBe('');
+			expect(value('volume_number')).toBe('');
+		});
 	});
 
 	describe('basket', () => {

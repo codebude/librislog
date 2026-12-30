@@ -53,6 +53,14 @@ export interface BookListResponse {
 export interface BookImportCandidate {
 	title: string;
 	subtitle: string | null;
+	/**
+	 * Series name the source reports, when it reports one. Optional because no
+	 * source mapper fills it yet: a candidate that carries nothing offers
+	 * nothing, which the metadata panel reads as "no row".
+	 */
+	series?: string | null;
+	/** Position in a series. Same caveat as `series`. */
+	volume_number?: number | null;
 	author: string | null;
 	authors: string[] | null;
 	isbn: string | null;
@@ -88,6 +96,8 @@ export interface BookMetadataPatch {
 	authors?: string[];
 	publisher?: string;
 	published_year?: number;
+	series?: string;
+	volume_number?: number;
 	page_count?: number;
 	language?: string;
 	blurb?: string;

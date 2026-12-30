@@ -154,11 +154,12 @@ could be improved. Open the book, click **Edit**, and use **Find missing metadat
    showing an empty list. The edition you are working with never moves out from under you while it
    is selected, even after you apply its fields.
 3. Tick the fields you want from the ones the panel lists: title, subtitle, author list,
-   publisher, publication year, page count, language, and description. A field appears only when
-   the chosen edition reports a value for it and that value differs from what the book already
-   holds. A field that is still empty on the book is pre-ticked. A field that already holds a
-   value is not, and only changes when you tick it yourself. The ticks follow the form: fill a
-   field in by hand while the panel is open and its pre-tick goes away, and a tick you gave
+   publisher, publication year, series, volume number, page count, language, and description. A
+   field appears only when the chosen edition reports a value for it and that value differs from
+   what the book already holds. A field that is still empty on the book is pre-ticked. A field
+   that already holds a value is not, and only changes when you tick it yourself. The ticks
+   follow the form: fill a field in by hand while the panel is open and its pre-tick goes
+   away, and a tick you gave
    yourself survives further edits until you pick another edition or search again. Text values are
    compared ignoring letter case and extra spaces, and the author list is compared as a set, so the
    same authors in another order are not offered as a change. Applying an author list also drops

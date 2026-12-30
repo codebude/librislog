@@ -34,6 +34,8 @@
 		currentBlurb = '',
 		currentPublisher = '',
 		currentPublishedYear = '',
+		currentSeries = '',
+		currentVolumeNumber = '',
 		currentPageCount = '',
 		currentLanguage = '',
 		currentCoverUrl = null,
@@ -51,6 +53,10 @@
 		currentBlurb?: string;
 		currentPublisher?: string;
 		currentPublishedYear?: string | number;
+		/** Series name currently in the book form. */
+		currentSeries?: string;
+		/** Volume number currently in the form, kept as text like the year. */
+		currentVolumeNumber?: string | number;
 		currentPageCount?: string | number;
 		currentLanguage?: string;
 		currentCoverUrl?: string | null;
@@ -75,6 +81,8 @@
 		| 'authors'
 		| 'publisher'
 		| 'published_year'
+		| 'series'
+		| 'volume_number'
 		| 'page_count'
 		| 'language'
 		| 'blurb'
@@ -153,6 +161,8 @@
 			authorsChange(candidateAuthors(candidate), currentAuthors) ||
 			textChange(candidate.publisher, currentPublisher) ||
 			numberChange(candidate.published_year, currentPublishedYear) ||
+			textChange(candidate.series, currentSeries) ||
+			numberChange(candidate.volume_number, currentVolumeNumber) ||
 			numberChange(candidate.page_count, currentPageCount) ||
 			languageChange(candidate.language, currentLanguage) ||
 			textChange(candidate.blurb, currentBlurb)
@@ -223,6 +233,26 @@
 				label: $_('book.year'),
 				sourceText: String(year),
 				currentText: currentYear !== null ? String(currentYear) : null
+			});
+		}
+		// Plan 93 D24: these two rows sit between the year and the page count,
+		// the relative order of the edit drawer's metadata grid.
+		if (textChange(candidate.series, currentSeries)) {
+			rows.push({
+				field: 'series',
+				label: $_('book.series'),
+				sourceText: normalizeWhitespace(candidate.series),
+				currentText: normalizeWhitespace(currentSeries) || null
+			});
+		}
+		if (numberChange(candidate.volume_number, currentVolumeNumber)) {
+			const volume = positiveInt(candidate.volume_number);
+			const currentVolume = positiveIntFromText(currentVolumeNumber);
+			rows.push({
+				field: 'volume_number',
+				label: $_('book.volume'),
+				sourceText: String(volume),
+				currentText: currentVolume !== null ? String(currentVolume) : null
 			});
 		}
 		if (numberChange(candidate.page_count, currentPageCount)) {
@@ -306,6 +336,8 @@
 			authors: false,
 			publisher: false,
 			published_year: false,
+			series: false,
+			volume_number: false,
 			page_count: false,
 			language: false,
 			blurb: false,
@@ -414,6 +446,10 @@
 			published_year:
 				numberChange(candidate.published_year, currentPublishedYear) &&
 				positiveIntFromText(currentPublishedYear) === null,
+			series: textOffered(textChange(candidate.series, currentSeries), currentSeries),
+			volume_number:
+				numberChange(candidate.volume_number, currentVolumeNumber) &&
+				positiveIntFromText(currentVolumeNumber) === null,
 			page_count:
 				numberChange(candidate.page_count, currentPageCount) &&
 				positiveIntFromText(currentPageCount) === null,
@@ -453,7 +489,7 @@
 		form: string;
 	}
 
-	/** Snapshot of the nine form values an apply can write, for staleness checks. */
+	/** Snapshot of the form values an apply can write, for staleness checks. */
 	function formFingerprint(): string {
 		return JSON.stringify([
 			currentTitle,
@@ -461,6 +497,8 @@
 			normalizeAuthorList(currentAuthors),
 			currentPublisher,
 			currentPublishedYear,
+			currentSeries,
+			currentVolumeNumber,
 			currentPageCount,
 			currentLanguage,
 			currentBlurb,
@@ -524,6 +562,13 @@
 		const year = positiveInt(candidate.published_year);
 		if (chosen('published_year') && year !== null) {
 			patch.published_year = year;
+		}
+		if (chosen('series') && hasText(candidate.series)) {
+			patch.series = normalizeWhitespace(candidate.series);
+		}
+		const volume = positiveInt(candidate.volume_number);
+		if (chosen('volume_number') && volume !== null) {
+			patch.volume_number = volume;
 		}
 		const pages = positiveInt(candidate.page_count);
 		if (chosen('page_count') && pages !== null) {

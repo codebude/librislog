@@ -473,6 +473,8 @@
 		if (patch.authors !== undefined) authors = [...patch.authors];
 		if (patch.publisher !== undefined) publisher = patch.publisher;
 		if (patch.published_year !== undefined) published_year = String(patch.published_year);
+		if (patch.series !== undefined) series = patch.series;
+		if (patch.volume_number !== undefined) volume_number = String(patch.volume_number);
 		if (patch.page_count !== undefined) page_count = String(patch.page_count);
 		if (patch.language !== undefined) language = patch.language;
 		if (patch.blurb !== undefined) blurb = patch.blurb;
@@ -559,6 +561,8 @@
 				currentBlurb={blurb}
 				currentPublisher={publisher}
 				currentPublishedYear={published_year}
+				currentSeries={series}
+				currentVolumeNumber={volume_number}
 				currentPageCount={page_count}
 				currentLanguage={language}
 				currentCoverUrl={cover_url}
