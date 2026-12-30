@@ -24,6 +24,7 @@ from app.i18n import translate
 FIELD_COLUMNS: dict[str, Any] = {
     "title": Book.title,
     "publisher": Book.publisher,
+    "series": Book.series,
     "language": Book.language,
     "notes": Book.notes,
     "description": Book.blurb,
