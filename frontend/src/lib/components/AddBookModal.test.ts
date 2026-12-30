@@ -265,7 +265,11 @@ describe('AddBookModal', () => {
 		expect(mockBooksCreate).not.toHaveBeenCalled();
 	});
 
-	it('does not submit when availability is not selected', async () => {
+	it('submits with the preselected Owned possession when the user never touches it', async () => {
+		// Replaces the old "does not submit when availability is not selected":
+		// with the remembered-defaults feature a fresh dialog always carries a
+		// possession (owned, or the last choice), so that scenario is gone.
+		mockBooksCreate.mockResolvedValue({ id: 1, title: 'Test Book' });
 		render(AddBookModal, { props: { open: true } });
 
 		const titleInput = screen.getByLabelText(/Title/);
@@ -279,7 +283,153 @@ describe('AddBookModal', () => {
 		const submitBtn = screen.getByRole('button', { name: 'Add Book' });
 		await fireEvent.click(submitBtn);
 
-		expect(mockBooksCreate).not.toHaveBeenCalled();
+		await waitFor(() => {
+			expect(mockBooksCreate).toHaveBeenCalledWith(
+				expect.objectContaining({ acquisition_status: 'owned' })
+			);
+		});
+	});
+
+	describe('remembered defaults', () => {
+		// Literal key names on purpose: the stored contract is part of the
+		// observable behaviour and must not drift with the constant.
+		const ACQ_KEY = 'librislog_addbook_acquisition_status';
+		const MED_KEY = 'librislog_addbook_medium';
+
+		beforeEach(() => {
+			localStorage.clear();
+		});
+
+		function possessionSelect(): HTMLSelectElement {
+			return screen.getByRole('combobox', { name: /Possession/ }) as HTMLSelectElement;
+		}
+
+		function mediumSelect(): HTMLSelectElement {
+			return screen.getByLabelText(/Medium/) as HTMLSelectElement;
+		}
+
+		function basketCandidate(id: number, title: string): BookImportCandidate {
+			return {
+				title,
+				subtitle: null,
+				author: 'Iain M. Banks',
+				authors: ['Iain M. Banks'],
+				isbn: `978000000000${id}`,
+				cover_url: null,
+				publisher: null,
+				published_year: null,
+				page_count: null,
+				language: null,
+				tags: null,
+				blurb: null,
+				source: 'open_library'
+			};
+		}
+
+		it('preselects Owned for possession and leaves the medium unselected when nothing is stored', () => {
+			render(AddBookModal, { props: { open: true } });
+
+			expect(possessionSelect().value).toBe('owned');
+			expect(mediumSelect().value).toBe('');
+		});
+
+		it('does not gate Add to Basket behind a possession choice on a fresh dialog', async () => {
+			mockSearchStream.mockImplementation(async function* () {
+				yield { stage: 'complete', results: [basketCandidate(1, 'Use The Life')] } as unknown as SearchStage;
+			});
+			render(AddBookModal, { props: { open: true } });
+
+			await fireEvent.click(screen.getByRole('tab', { name: 'Search & Import' }));
+			const input = screen.getByPlaceholderText(/Search by title or author/);
+			await fireEvent.input(input, { target: { value: 'Use the Life' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+			await waitFor(() => {
+				expect(screen.getByText('Use The Life')).toBeInTheDocument();
+			});
+
+			// The user has not touched the possession select; the remembered
+			// preselection must already satisfy the guard, so the affordance
+			// is enabled before any interaction.
+			expect(screen.getByRole('button', { name: 'Add to Basket' })).toBeEnabled();
+		});
+
+		it('restores the stored possession and medium pair when the dialog opens', () => {
+			localStorage.setItem(ACQ_KEY, 'borrowed');
+			localStorage.setItem(MED_KEY, 'Comic / Graphic Novel');
+
+			render(AddBookModal, { props: { open: true } });
+
+			expect(possessionSelect().value).toBe('borrowed');
+			expect(mediumSelect().value).toBe('Comic / Graphic Novel');
+		});
+
+		it('a fresh untouched dialog stores nothing, even after it is opened and closed', async () => {
+			// Persistence must record choices, not component mounts: the
+			// library page and the layout both mount this component on every
+			// page load, so a page view that never opened the dialog may not
+			// leave any stored preference behind.
+			render(AddBookModal, { props: { open: true } });
+			expect(localStorage.getItem(ACQ_KEY)).toBeNull();
+			expect(localStorage.getItem(MED_KEY)).toBeNull();
+
+			await fireEvent.click(screen.getByRole('button', { name: /close/i }));
+
+			expect(localStorage.getItem(ACQ_KEY)).toBeNull();
+			expect(localStorage.getItem(MED_KEY)).toBeNull();
+		});
+
+		it('choosing a possession and a medium stores both before anything is submitted', async () => {
+			render(AddBookModal, { props: { open: true } });
+
+			await fireEvent.change(possessionSelect(), { target: { value: 'borrowed' } });
+			await fireEvent.change(mediumSelect(), { target: { value: 'Audiobook' } });
+
+			// An abandoned dialog still informs the next one: both values are
+			// stored at selection time, with no import or add involved.
+			expect(localStorage.getItem(ACQ_KEY)).toBe('borrowed');
+			expect(localStorage.getItem(MED_KEY)).toBe('Audiobook');
+
+			// The next open (modelled by a fresh mount; the library page keeps
+			// the component mounted and only toggles `open`) preselects both.
+			cleanup();
+			render(AddBookModal, { props: { open: true } });
+			expect(possessionSelect().value).toBe('borrowed');
+			expect(mediumSelect().value).toBe('Audiobook');
+		});
+
+		it('a deliberately cleared medium is remembered as no medium for the next open', async () => {
+			render(AddBookModal, { props: { open: true } });
+
+			await fireEvent.change(mediumSelect(), { target: { value: 'Audiobook' } });
+			expect(localStorage.getItem(MED_KEY)).toBe('Audiobook');
+
+			// Picking the empty Medium option is a selection too, so it must
+			// erase the remembered medium instead of keeping it alive.
+			await fireEvent.change(mediumSelect(), { target: { value: '' } });
+			expect(localStorage.getItem(MED_KEY)).toBe('');
+
+			cleanup();
+			render(AddBookModal, { props: { open: true } });
+			expect(mediumSelect().value).toBe('');
+		});
+
+		it('Clear Form restores the remembered possession and medium instead of blanking them', async () => {
+			localStorage.setItem(ACQ_KEY, 'borrowed');
+			localStorage.setItem(MED_KEY, 'Audiobook');
+
+			render(AddBookModal, { props: { open: true } });
+			expect(possessionSelect().value).toBe('borrowed');
+			expect(mediumSelect().value).toBe('Audiobook');
+
+			await fireEvent.input(screen.getByLabelText(/Title/), { target: { value: 'Scratch Title' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Clear Form' }));
+
+			// The text fields are wiped; the remembered possession and medium
+			// are restored, exactly what a fresh dialog open shows.
+			expect(screen.getByLabelText(/Title/)).toHaveValue('');
+			expect(possessionSelect().value).toBe('borrowed');
+			expect(mediumSelect().value).toBe('Audiobook');
+		});
 	});
 
 	it('submits acquisition_status in payload', async () => {

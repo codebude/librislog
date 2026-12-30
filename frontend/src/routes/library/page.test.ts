@@ -218,6 +218,61 @@ describe('LibraryPage', () => {
 		expect(params.acquisition_status).toBeUndefined();
 	});
 
+	it('renders the possession and medium filter options in the expected order with the expected labels', async () => {
+		mockPage.setUrl('http://localhost:5173/library');
+
+		const { container } = render(LibraryPage);
+
+		await waitFor(() => {
+			expect(mockBooksList).toHaveBeenCalled();
+		});
+
+		const options = (name: string) =>
+			Array.from(
+				(container.querySelector(`select[name="${name}"]`) as HTMLSelectElement).querySelectorAll('option')
+			);
+
+		// Written out rather than derived from the value arrays: comparing the
+		// DOM against the same array the component maps over only proves the
+		// page and the array agree, not that either has the right order. The
+		// leading ''/All option belongs to the filter, the rest is the shared
+		// table. Texts are pinned next to values because selectOption and the
+		// backend both go by value, so a swapped label key has to be caught
+		// here (same reasoning as the data-hygiene medium select test).
+		expect(options('acquisition_filter').map((option) => option.value)).toEqual([
+			'',
+			'owned',
+			'borrowed',
+			'digital_access',
+			'to_acquire',
+			'not_owned_anymore'
+		]);
+		expect(options('acquisition_filter').map((option) => option.text)).toEqual([
+			'All',
+			'Owned',
+			'Borrowed',
+			'Digital access',
+			'Needs to be acquired',
+			'Not owned anymore'
+		]);
+		expect(options('medium_filter').map((option) => option.value)).toEqual([
+			'',
+			'Print',
+			'eBook',
+			'Audiobook',
+			'Comic / Graphic Novel',
+			'Magazine / Newspaper'
+		]);
+		expect(options('medium_filter').map((option) => option.text)).toEqual([
+			'All',
+			'Print',
+			'eBook',
+			'Audiobook',
+			'Comic / Graphic Novel',
+			'Magazine / Newspaper'
+		]);
+	});
+
 	it('does not leave load-more blocked when a filter change supersedes an in-flight load-more', async () => {
 		// Deferred list responses let the test drive the exact completion order:
 		// an in-flight load-more from version 1 finishes after fetchBooks for

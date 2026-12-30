@@ -4,6 +4,7 @@
 	import { api } from '#lib/api.js';
 	import { localizeError } from '#lib/errors.js';
 	import { _ } from '#lib/i18n/index.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 	import { toasts } from '#lib/toasts.js';
 	import { formatDate, fromDateInputValue, toDateInputValue, today as tzToday } from '#lib/date.js';
 	import { getTimezone } from '#lib/stores/timezone.js';
@@ -410,20 +411,6 @@
 		{ value: 'read', label: 'status.read' },
 		{ value: 'did_not_finish', label: 'status.did_not_finish' }
 	];
-	const ACQUISITION_OPTIONS: { value: AcquisitionStatus; label: string }[] = [
-		{ value: 'owned', label: 'acquisition.owned' },
-		{ value: 'borrowed', label: 'acquisition.borrowed' },
-		{ value: 'digital_access', label: 'acquisition.digital_access' },
-		{ value: 'to_acquire', label: 'acquisition.to_acquire' },
-		{ value: 'not_owned_anymore', label: 'acquisition.not_owned_anymore' }
-	];
-	const MEDIUM_OPTIONS: { value: Medium; label: string }[] = [
-		{ value: 'Print', label: 'medium.print' },
-		{ value: 'eBook', label: 'medium.ebook' },
-		{ value: 'Audiobook', label: 'medium.audiobook' },
-		{ value: 'Comic / Graphic Novel', label: 'medium.comic_graphic_novel' },
-		{ value: 'Magazine / Newspaper', label: 'medium.magazine_newspaper' }
-	];
 
 	const coverSearchUrl = $derived.by(() => {
 		const query = `${title} ${authors.join(' ')}`.trim();
@@ -621,7 +608,7 @@
 				<span class="label label-text">{$_('book.acquisitionStatus')}</span>
 				<select class="select select-bordered select-sm" name="acquisition_status" bind:value={acquisition_status}>
 					{#each ACQUISITION_OPTIONS as opt}
-						<option value={opt.value}>{$_(opt.label)}</option>
+						<option value={opt.value}>{$_(opt.labelKey)}</option>
 					{/each}
 				</select>
 			</label>
@@ -630,7 +617,7 @@
 				<select class="select select-bordered select-sm" name="medium" bind:value={medium}>
 					<option value="">{$_('book.selectMedium')}</option>
 					{#each MEDIUM_OPTIONS as opt}
-						<option value={opt.value}>{$_(opt.label)}</option>
+						<option value={opt.value}>{$_(opt.labelKey)}</option>
 					{/each}
 				</select>
 			</label>

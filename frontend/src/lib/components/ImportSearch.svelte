@@ -3,6 +3,7 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { api } from '#lib/api.js';
 	import { localizeError } from '#lib/errors.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
 	import { ScanBarcode, TriangleAlert } from '@lucide/svelte';
@@ -24,6 +25,13 @@
 		scannedIsbn = null,
 		onScannedHandled,
 		showMetadataControls = true,
+		// The '' default is ImportSearch's standalone contract: mounted on
+		// its own, its possession select starts empty and the checks below
+		// force a choice before Import or Add-to-Basket (pinned by
+		// ImportSearch.test.ts). In the app the only production mounter is
+		// AddBookModal, which always supplies a real value and owns the
+		// non-empty invariant, so this prop's '' union stays for standalone
+		// use and must not be narrowed.
 		acquisitionStatus = $bindable<AcquisitionStatus | ''>(''),
 		medium = $bindable<Medium | ''>(''),
 		focusOnMount = false
@@ -69,13 +77,6 @@
 	let expandedGroups = $state<Record<string, boolean>>({});
 	let selectedVariantByGroup = $state<Record<string, number>>({});
 	let groups = $derived(groupCandidates(results));
-	const MEDIUM_OPTIONS: { value: Medium; label: string }[] = [
-		{ value: 'Print', label: 'medium.print' },
-		{ value: 'eBook', label: 'medium.ebook' },
-		{ value: 'Audiobook', label: 'medium.audiobook' },
-		{ value: 'Comic / Graphic Novel', label: 'medium.comic_graphic_novel' },
-		{ value: 'Magazine / Newspaper', label: 'medium.magazine_newspaper' }
-	];
 
 	onMount(async () => {
 		if (focusOnMount) searchInput?.focus();
@@ -432,7 +433,7 @@
 			<select class="select select-bordered select-sm" name="medium" bind:value={medium}>
 				<option value="">{$_('book.selectMedium')}</option>
 				{#each MEDIUM_OPTIONS as opt}
-					<option value={opt.value}>{$_(opt.label)}</option>
+					<option value={opt.value}>{$_(opt.labelKey)}</option>
 				{/each}
 			</select>
 		</label>
@@ -441,11 +442,9 @@
 			<span>{$_('book.acquisitionStatus')} <span class="text-error">*</span></span>
 			<select class="select select-bordered select-sm" name="acquisition_status" bind:value={acquisitionStatus}>
 				<option value="" disabled>{$_('book.selectAcquisitionStatus')}</option>
-				<option value="owned">{$_('acquisition.owned')}</option>
-				<option value="borrowed">{$_('acquisition.borrowed')}</option>
-				<option value="digital_access">{$_('acquisition.digital_access')}</option>
-				<option value="to_acquire">{$_('acquisition.to_acquire')}</option>
-				<option value="not_owned_anymore">{$_('acquisition.not_owned_anymore')}</option>
+				{#each ACQUISITION_OPTIONS as opt}
+					<option value={opt.value}>{$_(opt.labelKey)}</option>
+				{/each}
 			</select>
 		</label>
 	{/if}

@@ -4,6 +4,7 @@
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
 	import { localizeError } from '#lib/errors.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import BookDetailDialog from '#lib/components/BookDetailDialog.svelte';
 	import BookDrawer from '#lib/components/BookDrawer.svelte';
@@ -338,11 +339,9 @@
 						aria-label={$_('tagEditor.mediumFilter')}
 					>
 						<option value="">{$_('tagEditor.allMedia')}</option>
-						<option value="Print">{$_('medium.print')}</option>
-						<option value="eBook">{$_('medium.ebook')}</option>
-						<option value="Audiobook">{$_('medium.audiobook')}</option>
-						<option value="Comic / Graphic Novel">{$_('medium.comic_graphic_novel')}</option>
-						<option value="Magazine / Newspaper">{$_('medium.magazine_newspaper')}</option>
+						{#each MEDIUM_OPTIONS as opt}
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
+						{/each}
 					</select>
 
 					<select
@@ -352,11 +351,9 @@
 						aria-label={$_('tagEditor.acquisitionFilter')}
 					>
 						<option value="">{$_('tagEditor.allAcquisition')}</option>
-						<option value="owned">{$_('acquisition.owned')}</option>
-						<option value="borrowed">{$_('acquisition.borrowed')}</option>
-						<option value="digital_access">{$_('acquisition.digital_access')}</option>
-						<option value="to_acquire">{$_('acquisition.to_acquire')}</option>
-						<option value="not_owned_anymore">{$_('acquisition.not_owned_anymore')}</option>
+						{#each ACQUISITION_OPTIONS as opt}
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
+						{/each}
 					</select>
 
 					<select

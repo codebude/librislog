@@ -1,5 +1,6 @@
 	<script lang="ts">
 	import type { Book, BookReview, ReadingProgressEntry, ReadingSession, ReadingStatus } from '#lib/types.js';
+	import { MEDIUM_OPTIONS } from '#lib/constants.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { locale } from '#lib/i18n/index.js';
 	import {
@@ -30,13 +31,9 @@
 	import type { ChartData, ChartOptions } from 'chart.js';
 
 	const tz = getTimezone();
-	const MEDIUM_LABEL_KEYS: Record<string, string> = {
-		Print: 'medium.print',
-		eBook: 'medium.ebook',
-		Audiobook: 'medium.audiobook',
-		'Comic / Graphic Novel': 'medium.comic_graphic_novel',
-		'Magazine / Newspaper': 'medium.magazine_newspaper'
-	};
+	const MEDIUM_LABEL_KEYS: Record<string, string> = Object.fromEntries(
+		MEDIUM_OPTIONS.map((opt) => [opt.value, opt.labelKey])
+	);
 
 	let {
 		book = $bindable(null),
@@ -793,6 +790,10 @@
 				</div>
 				<div>
 					<div class="text-xs text-base-content/60">{$_('book.acquisitionStatus')}</div>
+					<!-- Possession values are i18n key suffixes, so this badge builds its
+					     key by hand; the medium badge below has to go through MEDIUM_OPTIONS
+					     because medium values are display strings. Do not copy that lookup
+					     here or bring back a switch over the enum. -->
 					<div>{$_(`acquisition.${book.acquisition_status}`)}</div>
 				</div>
 				{#if book.medium}

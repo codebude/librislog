@@ -2,8 +2,17 @@
 	import type { AcquisitionStatus, BasketItem, Book, Medium, ReadingStatus } from '#lib/types.js';
 	import { api } from '#lib/api.js';
 	import { localizeError } from '#lib/errors.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
+	import {
+		isAcquisitionStatus,
+		isMedium,
+		loadAddBookAcquisitionStatus,
+		loadAddBookMedium,
+		saveAddBookAcquisitionStatus,
+		saveAddBookMedium
+	} from '#lib/stores/addBookDefaults.js';
 	import ImportSearch from './ImportSearch.svelte';
 	import BasketPanel from './BasketPanel.svelte';
 	import BarcodeScanner from './BarcodeScanner.svelte';
@@ -52,10 +61,30 @@
 	let blurb = $state('');
 	let rating = $state<number | null>(null);
 	let status = $state<ReadingStatus>('want_to_read');
-	let acquisitionStatus = $state<AcquisitionStatus | ''>('');
-	let medium = $state<Medium | ''>('');
+	// Invariant: acquisitionStatus is always a real AcquisitionStatus; only
+	// the loader and the possession selects (empty option disabled) write
+	// it.
+	let acquisitionStatus = $state<AcquisitionStatus>(loadAddBookAcquisitionStatus());
+	let medium = $state<Medium | ''>(loadAddBookMedium());
 	let cover_url = $state<string | null>(null);
 	$effect(() => { status = defaultStatus; });
+
+	// Persist in the selects' own change handlers, not an $effect: a
+	// preference must record a user choice, never a component mount (the
+	// layout and the library page mount this dialog on every page load).
+	// The value is read from the event target so what is stored is exactly
+	// what the user just picked, and an abandoned dialog still informs the
+	// next one.
+	function choosePossession(event: Event) {
+		const value = (event.currentTarget as HTMLSelectElement).value;
+		if (isAcquisitionStatus(value)) saveAddBookAcquisitionStatus(value);
+	}
+	function chooseMedium(event: Event) {
+		// The empty option is a deliberate choice, stored as '' so the next
+		// dialog starts with no medium.
+		const value = (event.currentTarget as HTMLSelectElement).value;
+		saveAddBookMedium(isMedium(value) ? value : '');
+	}
 
 	// Close on Escape right away — the backdrop only receives key events
 	// after it has been clicked, so listen at the window level instead.
@@ -83,8 +112,10 @@
 		blurb = '';
 		rating = null;
 		status = defaultStatus;
-		acquisitionStatus = '';
-		medium = '';
+		// Reset restores the remembered pair rather than blanking it, so the
+		// form returns to exactly the state a fresh dialog open shows.
+		acquisitionStatus = loadAddBookAcquisitionStatus();
+		medium = loadAddBookMedium();
 		cover_url = null;
 		activeTab = 'manual';
 		basket = [];
@@ -164,7 +195,6 @@
 		if (!title.trim()) return;
 		if (authors.length === 0) return;
 		if (!page_count) return;
-		if (!acquisitionStatus) return;
 		submitting = true;
 		try {
 			const book = await api.books.create({
@@ -200,20 +230,6 @@
 		{ value: 'currently_reading', label: 'status.currently_reading' },
 		{ value: 'read', label: 'status.read' },
 		{ value: 'did_not_finish', label: 'status.did_not_finish' }
-	];
-	const ACQUISITION_OPTIONS: { value: AcquisitionStatus; label: string }[] = [
-		{ value: 'owned', label: 'acquisition.owned' },
-		{ value: 'borrowed', label: 'acquisition.borrowed' },
-		{ value: 'digital_access', label: 'acquisition.digital_access' },
-		{ value: 'to_acquire', label: 'acquisition.to_acquire' },
-		{ value: 'not_owned_anymore', label: 'acquisition.not_owned_anymore' }
-	];
-	const MEDIUM_OPTIONS: { value: Medium; label: string }[] = [
-		{ value: 'Print', label: 'medium.print' },
-		{ value: 'eBook', label: 'medium.ebook' },
-		{ value: 'Audiobook', label: 'medium.audiobook' },
-		{ value: 'Comic / Graphic Novel', label: 'medium.comic_graphic_novel' },
-		{ value: 'Magazine / Newspaper', label: 'medium.magazine_newspaper' }
 	];
 </script>
 
@@ -333,19 +349,19 @@
 				</label>
 				<label class="flex flex-col gap-1">
 					<span class="label label-text">{$_('book.medium')}</span>
-					<select class="select select-bordered" name="medium" bind:value={medium}>
+					<select class="select select-bordered" name="medium" bind:value={medium} onchange={chooseMedium}>
 						<option value="">{$_('book.selectMedium')}</option>
 						{#each MEDIUM_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
 				<label class="flex flex-col gap-1">
 					<span class="label label-text">{$_('book.acquisitionStatus')} <span class="text-error">*</span></span>
-					<select class="select select-bordered" name="acquisition_status" bind:value={acquisitionStatus} required>
+					<select class="select select-bordered" name="acquisition_status" bind:value={acquisitionStatus} onchange={choosePossession} required>
 						<option value="" disabled>{$_('book.selectAcquisitionStatus')}</option>
 						{#each ACQUISITION_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
@@ -379,19 +395,19 @@
 			<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
 				<label class="flex flex-col gap-1 text-sm">
 					<span>{$_('book.medium')}</span>
-					<select class="select select-bordered select-sm" name="import-medium" bind:value={medium}>
+					<select class="select select-bordered select-sm" name="import-medium" bind:value={medium} onchange={chooseMedium}>
 						<option value="">{$_('book.selectMedium')}</option>
 						{#each MEDIUM_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
 				<label class="flex flex-col gap-1 text-sm">
 					<span>{$_('book.acquisitionStatus')} <span class="text-error">*</span></span>
-					<select class="select select-bordered select-sm" name="import-acquisition-status" bind:value={acquisitionStatus}>
+					<select class="select select-bordered select-sm" name="import-acquisition-status" bind:value={acquisitionStatus} onchange={choosePossession}>
 						<option value="" disabled>{$_('book.selectAcquisitionStatus')}</option>
 						{#each ACQUISITION_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
