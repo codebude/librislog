@@ -127,7 +127,7 @@ export interface TagCloudEntry {
 
 export type ImportSearchMode = 'auto' | 'google_only';
 
-export type SortField = 'title' | 'date_added' | 'date_started' | 'date_finished' | 'rating';
+export type SortField = 'title' | 'date_added' | 'date_started' | 'date_finished' | 'rating' | 'series';
 export type SortOrder = 'asc' | 'desc';
 
 export interface StatusTransitionRequest {

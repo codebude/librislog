@@ -687,6 +687,7 @@
 				<option value="date_started">{$_('book.dateStarted')}</option>
 				<option value="date_finished">{$_('book.dateFinished')}</option>
 				<option value="rating">{$_('common.rating')}</option>
+				<option value="series">{$_('book.series')}</option>
 			</select>
 			<select class="select select-bordered select-xs pr-8 min-w-fit" name="sort-order" bind:value={order} disabled={smartSort && activeStatus !== 'all'}>
 				<option value="desc">{$_('common.desc')}</option>

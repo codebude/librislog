@@ -266,8 +266,10 @@ Downloaded covers are cached locally in the `COVERS_DIR` directory to avoid repe
 
 ## Sort
 
-- Sort by title, date added, date started, date finished, or rating
+- Sort by title, date added, date started, date finished, rating, or series
 - Sort order: ascending or descending
+- **Series** groups the library by the series name on each book. Inside a group the books are ordered by volume number, lowest first, and that volume order stays ascending even when you sort the series names descending. Volume numbers are compared as numbers rather than as text, so volume 978 comes after volume 2. A book with no series sorts after every book that has one, in both directions, and inside a group a book with no volume number sorts last. Series names are compared as plain text, so an accented or misspelled variant forms its own group.
+- Series and volume number are not editable in the interface yet, so this sort order reads the values that the API already holds until the book form gains the two fields.
 
 ## View Modes
 

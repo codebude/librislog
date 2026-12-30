@@ -197,6 +197,44 @@ describe('LibraryPage', () => {
 		expect(sortOrder.disabled).toBe(false);
 	});
 
+	it('offers every sort field in the sort select, in order, with a label', async () => {
+		mockPage.setUrl('http://localhost:5173/library?status=all');
+
+		const { container } = render(LibraryPage);
+
+		await waitFor(() => {
+			expect(mockBooksList).toHaveBeenCalled();
+		});
+
+		const options = Array.from(
+			(
+				container.querySelector('select[name="sort-field"]') as HTMLSelectElement
+			).querySelectorAll('option')
+		);
+		// Written out rather than derived from SortField: the option values are
+		// the wire values the endpoint receives, and the union type is erased at
+		// runtime, so this list is the only runtime copy of them. A silently
+		// dropped option has to fail here.
+		expect(options.map((o) => o.value)).toEqual([
+			'date_added',
+			'title',
+			'date_started',
+			'date_finished',
+			'rating',
+			'series'
+		]);
+		// The labels are pinned next to the values because each option takes its
+		// text from a different translation key, so a swapped key has to be caught.
+		expect(options.map((o) => o.textContent?.trim())).toEqual([
+			'Date added',
+			'Title',
+			'Date started',
+			'Date finished',
+			'Rating',
+			'Series'
+		]);
+	});
+
 	it('shows the possession filter on the Read tab', async () => {
 		mockPage.setUrl('http://localhost:5173/library?status=read');
 
