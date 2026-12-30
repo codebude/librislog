@@ -1110,7 +1110,18 @@
     "deletedTags": "deleted unused tag(s): {tags}",
     "noChanges": "No changes needed.",
     "updateFailed": "Tag update failed.",
-    "updateFailedPartial": "Tag update failed after {completed} of {total} batches. Already applied changes are kept; retry to finish."
+    "updateFailedPartial": "Tag update failed after {completed} of {total} batches. Already applied changes are kept; retry to finish.",
+    "bulkSeriesFieldLabel": "Field to set",
+    "bulkSeriesFieldPlaceholder": "Select a field...",
+    "bulkSeriesValueLabel": "Series name",
+    "bulkSeriesApply": "Set series",
+    "bulkSeriesMissingValue": "Enter a series name to set.",
+    "bulkSeriesMissingField": "Choose which field to set.",
+    "bulkSeriesConfirmTitle": "Set the series on {count, plural, one {# book} other {# books}}?",
+    "bulkSeriesConfirmBody": "This replaces the series of all {count, plural, one {# selected book} other {# selected books}} with \"{value}\".",
+    "bulkSeriesConfirmWarning": "This cannot be undone.",
+    "bulkSeriesSuccess": "Series set on {updated, plural, one {# book} other {# books}}. {skipped} already had that series.",
+    "bulkSeriesFailed": "Series update failed. Series already applied are kept; retry to finish."
   },
   "avatar": {
     "title": "Profile Picture",

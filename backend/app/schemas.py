@@ -851,6 +851,11 @@ class HygieneAttribute(str, Enum):
     medium = "medium"
 
 
+class BulkMetadataField(str, Enum):
+    """Book metadata fields that can be set in bulk."""
+    series = "series"
+
+
 class HygieneMissingBook(SQLModel):
     """A single book in the data-hygiene listing with its missing fields annotated."""
     id: int
@@ -884,6 +889,20 @@ class HygieneBatchUpdateRequest(SQLModel):
 
 class HygieneBatchUpdateResponse(SQLModel):
     """Result of a batch update operation."""
+    updated: int
+    skipped: int
+    skipped_ids: list[int]
+
+
+class BulkMetadataUpdateRequest(SQLModel):
+    """Set one bulk-editable metadata field on multiple books."""
+    book_ids: list[int]
+    field: BulkMetadataField
+    value: str | int | None
+
+
+class BulkMetadataUpdateResponse(SQLModel):
+    """Result of a bulk metadata update, including unchanged books."""
     updated: int
     skipped: int
     skipped_ids: list[int]

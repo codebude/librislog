@@ -1110,7 +1110,18 @@
     "deletedTags": "已删除未使用的标签：{tags}",
     "noChanges": "无需更改。",
     "updateFailed": "标签更新失败。",
-    "updateFailedPartial": "Tag update failed after {completed} of {total} batches. Already applied changes are kept; retry to finish."
+    "updateFailedPartial": "Tag update failed after {completed} of {total} batches. Already applied changes are kept; retry to finish.",
+    "bulkSeriesFieldLabel": "要设置的字段",
+    "bulkSeriesFieldPlaceholder": "选择一个字段...",
+    "bulkSeriesValueLabel": "系列名称",
+    "bulkSeriesApply": "设置系列",
+    "bulkSeriesMissingValue": "请输入要设置的系列名称。",
+    "bulkSeriesMissingField": "请先选择要设置的字段。",
+    "bulkSeriesConfirmTitle": "要为 {count} 本书设置系列？",
+    "bulkSeriesConfirmBody": "这会将所选 {count} 本图书的系列替换为 \"{value}\"。",
+    "bulkSeriesConfirmWarning": "此操作无法撤销。",
+    "bulkSeriesSuccess": "已为 {updated} 本书设置系列。{skipped} 本已是该系列。",
+    "bulkSeriesFailed": "系列更新失败。已应用的系列会保留；请重试以完成。"
   },
   "avatar": {
     "title": "个人头像",

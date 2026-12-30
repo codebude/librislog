@@ -1110,7 +1110,18 @@
     "deletedTags": "etiqueta(s) sin uso eliminada(s): {tags}",
     "noChanges": "No se necesitaron cambios.",
     "updateFailed": "Falló la actualización de etiquetas.",
-    "updateFailedPartial": "Tag update failed after {completed} of {total} batches. Already applied changes are kept; retry to finish."
+    "updateFailedPartial": "Tag update failed after {completed} of {total} batches. Already applied changes are kept; retry to finish.",
+    "bulkSeriesFieldLabel": "Campo para establecer",
+    "bulkSeriesFieldPlaceholder": "Selecciona un campo...",
+    "bulkSeriesValueLabel": "Nombre de la serie",
+    "bulkSeriesApply": "Establecer serie",
+    "bulkSeriesMissingValue": "Introduce el nombre de la serie a establecer.",
+    "bulkSeriesMissingField": "Elige primero el campo a establecer.",
+    "bulkSeriesConfirmTitle": "¿Establecer la serie para {count, plural, one {# libro} other {# libros}}?",
+    "bulkSeriesConfirmBody": "Esto sustituye la serie de {count, plural, one {# libro seleccionado} other {# libros seleccionados}} por \"{value}\".",
+    "bulkSeriesConfirmWarning": "Esto no se puede deshacer.",
+    "bulkSeriesSuccess": "Serie establecida en {updated} {updated, plural, one {libro} other {libros}}. {skipped} ya tenían esa serie.",
+    "bulkSeriesFailed": "Error en la actualización de las series. Las series ya aplicadas se conservan; reinténtalo para terminar."
   },
   "avatar": {
     "title": "Foto de perfil",

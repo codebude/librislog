@@ -15,6 +15,9 @@ from app.database import get_session
 from app.models import Book, BookAuthor, Medium, User
 from app.routers._integrity import raise_integrity_conflict
 from app.schemas import (
+    BulkMetadataField,
+    BulkMetadataUpdateRequest,
+    BulkMetadataUpdateResponse,
     HygieneAttribute,
     HygieneBatchUpdateRequest,
     HygieneBatchUpdateResponse,
@@ -312,6 +315,23 @@ async def _validate_cover_url(value: str | int | None, current_user: User) -> st
     return None
 
 
+async def _validate_series(value: str | int | None, current_user: User) -> str | int | None:
+    """Validate a bulk series set without treating an empty input as a clear."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail="series must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise HTTPException(status_code=422, detail="series must not be empty")
+    if len(stripped) > 255:
+        raise HTTPException(
+            status_code=422,
+            detail="series must be at most 255 characters",
+        )
+    return stripped
+
+
 _BATCH_VALIDATORS: dict[HygieneAttribute, _BatchValidator] = {
     HygieneAttribute.author: _validate_author,
     HygieneAttribute.isbn: _accept_value_as_is,
@@ -323,6 +343,11 @@ _BATCH_VALIDATORS: dict[HygieneAttribute, _BatchValidator] = {
     HygieneAttribute.page_count: _validate_page_count,
     HygieneAttribute.cover_url: _validate_cover_url,
     HygieneAttribute.medium: _validate_medium,
+}
+
+
+_BULK_METADATA_VALIDATORS: dict[BulkMetadataField, _BatchValidator] = {
+    BulkMetadataField.series: _validate_series,
 }
 
 
@@ -448,6 +473,80 @@ async def batch_update(
                 raise HTTPException(status_code=500, detail="Batch update failed due to a database error")
 
     return HygieneBatchUpdateResponse(
+        updated=updated,
+        skipped=len(skipped_ids),
+        skipped_ids=skipped_ids,
+    )
+
+
+@router.post("/bulk-metadata", response_model=BulkMetadataUpdateResponse)
+async def bulk_metadata_update(
+    req: BulkMetadataUpdateRequest,
+    current_user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+) -> BulkMetadataUpdateResponse:
+    """Set one bulk-editable metadata field on multiple owned books."""
+    if not req.book_ids:
+        raise HTTPException(status_code=422, detail="book_ids must not be empty")
+
+    if len(req.book_ids) > _MAX_BATCH_SIZE:
+        raise HTTPException(
+            status_code=422,
+            detail=f"At most {_MAX_BATCH_SIZE} books can be updated at once",
+        )
+
+    validator = _BULK_METADATA_VALIDATORS.get(req.field)
+    if validator is None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"No validator is registered for field: {req.field.value}",
+        )
+    req.value = await validator(req.value, current_user)
+
+    books = session.exec(
+        select(Book).where(
+            col(Book.id).in_(req.book_ids),
+            Book.user_id == current_user.id,
+        )
+    ).all()
+
+    found_ids = {b.id for b in books}
+    missing_ids = set(req.book_ids) - found_ids
+    if missing_ids:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Books not found or not owned: {sorted(missing_ids)}",
+        )
+
+    skipped_ids: list[int] = []
+    to_update_ids: list[int] = []
+    for book in books:
+        current_val = getattr(book, req.field.value)
+        if current_val == req.value:
+            skipped_ids.append(book.id)  # ty: ignore[invalid-argument-type]
+        else:
+            to_update_ids.append(book.id)  # ty: ignore[invalid-argument-type]
+
+    updated = 0
+    if to_update_ids:
+        try:
+            stmt = (
+                sqlmodel_update(Book)
+                .where(col(Book.id).in_(to_update_ids))
+                .values({req.field.value: req.value})
+            )
+            updated = len(to_update_ids)
+            session.exec(stmt)
+            session.commit()
+        except Exception:
+            session.rollback()
+            logger.exception("Bulk metadata update failed for %d books", len(to_update_ids))
+            raise HTTPException(
+                status_code=500,
+                detail="Batch update failed due to a database error",
+            )
+
+    return BulkMetadataUpdateResponse(
         updated=updated,
         skipped=len(skipped_ids),
         skipped_ids=skipped_ids,

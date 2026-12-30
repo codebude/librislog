@@ -592,6 +592,28 @@ export type HygieneAttribute =
 	| 'cover_url'
 	| 'medium';
 
+// Bulk-settable metadata fields (plan 93 D14, D22). This is deliberately a
+// second, narrower union next to HygieneAttribute and not a member of it: the
+// data hygiene page enumerates HygieneAttribute as "is this missing" filters,
+// which a series is not. Keep it aligned with BulkMetadataField in
+// backend/app/schemas.py.
+export type BulkMetadataField = 'series';
+
+export interface BulkMetadataUpdateRequest {
+	book_ids: number[];
+	field: BulkMetadataField;
+	// `null` clears the field on the server. The bulk UI never sends it, so the
+	// type keeps it out of reach: a bulk clear is irreversible across a whole
+	// selection (plan 93 8.2).
+	value: string;
+}
+
+export interface BulkMetadataUpdateResponse {
+	updated: number;
+	skipped: number;
+	skipped_ids: number[];
+}
+
 export interface HygieneMissingBook {
 	id: number;
 	title: string;

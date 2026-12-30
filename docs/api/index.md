@@ -120,6 +120,46 @@ deletes its review.
 | GET | `/api/statistics` | Full statistics |
 | GET | `/api/statistics/pages-per-day` | Daily page breakdown |
 
+### Data Hygiene
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/hygiene/bulk-metadata` | Set a bulk-editable metadata field on owned books |
+
+`POST /api/hygiene/bulk-metadata` currently supports only the `series` field. A bulk set overwrites the selected books' existing series values. At most 500 book ids can be sent in one request.
+
+```json
+{
+  "book_ids": [12, 14, 18],
+  "field": "series",
+  "value": "The Stormlight Archive"
+}
+```
+
+`value` must be a string whose stripped form holds 1 to 255 characters: surrounding spaces are ignored and the limit counts the name itself. An explicit JSON `null` clears the series instead. Empty strings, whitespace-only strings, numbers, and names longer than 255 characters after stripping are rejected.
+
+The response reports real write and skip counts. A book whose stored value already equals the requested value is skipped rather than rewritten, and its id appears in `skipped_ids`.
+
+```json
+{
+  "updated": 2,
+  "skipped": 1,
+  "skipped_ids": [14]
+}
+```
+
+The endpoint returns these endpoint-specific error bodies:
+
+- Empty id list: `422` with `{"detail": "book_ids must not be empty"}`.
+- More than 500 ids: `422` with `{"detail": "At most 500 books can be updated at once"}`.
+- Blank series value: `422` with `{"detail": "series must not be empty"}`.
+- Non-string, non-null series value: `422` with `{"detail": "series must be a string"}`.
+- Series value longer than 255 characters after stripping: `422` with `{"detail": "series must be at most 255 characters"}`.
+- Any id that is missing or belongs to another user: `404` with `{"detail": "Books not found or not owned: [123]"}`. No books are changed.
+- Database failure during the write: `500` with `{"detail": "Batch update failed due to a database error"}`.
+
+An unsupported `field` value receives the standard FastAPI `422` validation response.
+
 ### Data Import/Export
 
 | Method | Endpoint | Description |
