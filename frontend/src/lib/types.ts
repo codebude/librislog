@@ -1,11 +1,21 @@
 export type ReadingStatus = 'want_to_read' | 'currently_reading' | 'read' | 'did_not_finish';
-export type AcquisitionStatus =
-	| 'owned'
-	| 'borrowed'
-	| 'digital_access'
-	| 'to_acquire'
-	| 'not_owned_anymore';
-export type Medium = 'Print' | 'eBook' | 'Audiobook' | 'Comic / Graphic Novel' | 'Magazine / Newspaper';
+export const ACQUISITION_STATUS_VALUES = [
+	'owned',
+	'borrowed',
+	'digital_access',
+	'to_acquire',
+	'not_owned_anymore'
+] as const;
+export type AcquisitionStatus = (typeof ACQUISITION_STATUS_VALUES)[number];
+// Values are the display strings the API and the selects use verbatim.
+export const MEDIUM_VALUES = [
+	'Print',
+	'eBook',
+	'Audiobook',
+	'Comic / Graphic Novel',
+	'Magazine / Newspaper'
+] as const;
+export type Medium = (typeof MEDIUM_VALUES)[number];
 
 export interface Book {
 	id: number;

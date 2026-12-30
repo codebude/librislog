@@ -72,7 +72,7 @@ test.describe('Library Browsing', () => {
 		await expect(body).toContainText(/no books|empty/i);
 	});
 
-	test('3.5 manual creation requires possession and persists the selected value', async ({ page }) => {
+	test('3.5 manual creation preselects Owned and persists the selected possession', async ({ page }) => {
 		await deleteAllBooks(page);
 		const library = new LibraryPage(page);
 		await library.goto();
@@ -86,7 +86,9 @@ test.describe('Library Browsing', () => {
 		await page.getByRole('button', { name: '+ Add Book' }).click();
 		const modal = page.locator('.modal-box');
 		const availability = modal.getByRole('combobox', { name: /Possession/ });
-		await expect(availability).toHaveValue('');
+		// A fresh browser context has no remembered pair, so the dialog
+		// preselects Owned instead of starting blank.
+		await expect(availability).toHaveValue('owned');
 
 		await modal.getByLabel('Title *').fill('Not Owned Anymore E2E Book');
 		// The author field is a chip input: type and press Enter to add the author.
@@ -423,5 +425,84 @@ test.describe('Library Browsing', () => {
 		await page.waitForTimeout(1000);
 		await expect(page.getByText('Tag Editor Not Owned Book')).toBeVisible();
 		await expect(page.getByText('Tag Editor Owned Book')).not.toBeVisible();
+	});
+
+	test('3.12 add-book dialog preselects Owned and no medium in a fresh context', async ({ page }) => {
+		// Playwright gives every test its own browser context, so no
+		// remembered pair from another test can leak into this one.
+		const library = new LibraryPage(page);
+		await library.goto();
+
+		await page.getByRole('button', { name: '+ Add Book' }).click();
+		const modal = page.locator('.modal-box');
+		await expect(modal.getByRole('combobox', { name: /Possession/ })).toHaveValue('owned');
+		await expect(modal.getByRole('combobox', { name: /Medium/ })).toHaveValue('');
+	});
+
+	test('3.13 add-book dialog remembers the last possession and medium across a reload', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+
+		try {
+			await page.getByRole('button', { name: '+ Add Book' }).click();
+			const modal = page.locator('.modal-box');
+			const possession = modal.getByRole('combobox', { name: /Possession/ });
+			const medium = modal.getByRole('combobox', { name: /Medium/ });
+			await possession.selectOption('borrowed');
+			await medium.selectOption('Audiobook');
+
+			await modal.getByLabel('Title *').fill('Remembered Pair E2E Book');
+			// The author field is a chip input: type and press Enter to add the author.
+			const authorInput = modal.getByRole('textbox', { name: /Author/ });
+			await authorInput.fill('E2E Author');
+			await authorInput.press('Enter');
+			await modal.getByLabel(/Pages/).fill('200');
+			await modal.getByRole('button', { name: 'Add Book' }).click();
+			await expect(modal).toHaveCount(0);
+
+			// The choice is stored in the browser, so a reload that wipes the
+			// component state still reopens the dialog with the same pair.
+			await page.reload();
+			await page.waitForLoadState('networkidle');
+			await page.getByRole('button', { name: '+ Add Book' }).click();
+			await expect(modal).toBeVisible();
+			await expect(modal.getByRole('combobox', { name: /Possession/ })).toHaveValue('borrowed');
+			await expect(modal.getByRole('combobox', { name: /Medium/ })).toHaveValue('Audiobook');
+
+			// The book went in with the same possession and medium.
+			const response = await page.request.get('/api/books?q=Remembered%20Pair%20E2E%20Book');
+			const book = (await response.json()).books[0];
+			expect(book.acquisition_status).toBe('borrowed');
+			expect(book.medium).toBe('Audiobook');
+		} finally {
+			// Leave no row behind, like the sibling creation cases.
+			await deleteAllBooks(page);
+		}
+	});
+
+	test('3.14 nothing is stored until the user picks a possession in the add-book dialog', async ({ page }) => {
+		// Persistence records choices, not page views: the library page
+		// mounts the add-book dialog on load, and merely loading must not
+		// write either preference key.
+		const library = new LibraryPage(page);
+		await library.goto();
+
+		const storedKeys = () =>
+			page.evaluate(() => ({
+				acquisition: localStorage.getItem('librislog_addbook_acquisition_status'),
+				medium: localStorage.getItem('librislog_addbook_medium')
+			}));
+
+		expect(await storedKeys()).toEqual({ acquisition: null, medium: null });
+
+		await page.getByRole('button', { name: '+ Add Book' }).click();
+		const modal = page.locator('.modal-box');
+		await expect(modal.getByRole('combobox', { name: /Possession/ })).toHaveValue('owned');
+		// Opening the dialog is still not a choice.
+		expect(await storedKeys()).toEqual({ acquisition: null, medium: null });
+
+		await modal.getByRole('combobox', { name: /Possession/ }).selectOption('borrowed');
+		// Exactly one key appeared, the one the user just chose.
+		await expect.poll(storedKeys).toEqual({ acquisition: 'borrowed', medium: null });
 	});
 });

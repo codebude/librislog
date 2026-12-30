@@ -24,6 +24,13 @@
 		scannedIsbn = null,
 		onScannedHandled,
 		showMetadataControls = true,
+		// The '' default is ImportSearch's standalone contract: mounted on
+		// its own, its possession select starts empty and the checks below
+		// force a choice before Import or Add-to-Basket (pinned by
+		// ImportSearch.test.ts). In the app the only production mounter is
+		// AddBookModal, which always supplies a real value and owns the
+		// non-empty invariant, so this prop's '' union stays for standalone
+		// use and must not be narrowed.
 		acquisitionStatus = $bindable<AcquisitionStatus | ''>(''),
 		medium = $bindable<Medium | ''>(''),
 		focusOnMount = false
