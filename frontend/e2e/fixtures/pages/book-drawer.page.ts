@@ -32,6 +32,29 @@ export class BookDrawerPage {
 		return this.page.getByRole('img', { name: 'Cover preview' });
 	}
 
+	/** The Series cell of the drawer's metadata grid (plan 93 8.3). */
+	seriesInput(): Locator {
+		return this.input('series');
+	}
+
+	/** The Volume cell of the drawer's metadata grid (plan 93 8.3). */
+	volumeInput(): Locator {
+		return this.input('volume_number');
+	}
+
+	/**
+	 * The `name` attributes of the inputs inside the drawer's metadata grid, in
+	 * DOM order. The grid is the container that already holds publication year
+	 * and page count, so Series and Volume appear in this list only while they
+	 * are ordinary cells of that grid rather than a section of their own.
+	 */
+	async metadataGridNames(): Promise<string[]> {
+		return this.input('published_year').evaluate((el) => {
+			const grid = el.closest('.grid');
+			return Array.from(grid?.querySelectorAll<HTMLInputElement>('input[name]') ?? []).map((input) => input.name);
+		});
+	}
+
 	async fillTitle(title: string) {
 		const input = this.page.locator('input[name="title"], input[placeholder*="Title"]').first();
 		await input.fill(title);
