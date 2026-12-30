@@ -74,6 +74,8 @@ const mockBook = {
 	isbn: '9781234567890',
 	publisher: 'Publisher',
 	published_year: 2024,
+	series: null,
+	volume_number: null,
 	page_count: 300,
 	language: 'en',
 	tags: 'fiction',
@@ -596,6 +598,130 @@ describe('BookDrawer', () => {
 				(document.querySelector(`input[name="${name}"]`) as HTMLInputElement | null)?.value;
 			expect(value('publisher')).toBe('');
 			expect(value('language')).toBe('EN');
+		});
+	});
+
+	describe('series and volume number', () => {
+		const value = (name: string) =>
+			(document.querySelector(`input[name="${name}"]`) as HTMLInputElement | null)?.value;
+
+		it('sends the filled series and volume pair in the update payload', async () => {
+			mockBooksUpdate.mockResolvedValue(mockBook);
+			render(BookDrawer, { props: { book: mockBook, open: true, onSave: vi.fn() } });
+
+			await fireEvent.input(screen.getByLabelText(/^Series$/), { target: { value: 'Discworld' } });
+			await fireEvent.input(screen.getByLabelText(/^Volume$/), { target: { value: '8' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+			await waitFor(() =>
+				expect(mockBooksUpdate).toHaveBeenCalledWith(
+					1,
+					expect.objectContaining({ series: 'Discworld', volume_number: 8 })
+				)
+			);
+		});
+
+		it('preloads the stored series and volume when the drawer opens', () => {
+			render(BookDrawer, {
+				props: { book: { ...mockBook, series: 'Discworld', volume_number: 8 }, open: true }
+			});
+			expect(value('series')).toBe('Discworld');
+			expect(value('volume_number')).toBe('8');
+		});
+
+		it('sends null for both when the user clears the series and volume inputs', async () => {
+			mockBooksUpdate.mockResolvedValue(mockBook);
+			render(BookDrawer, {
+				props: { book: { ...mockBook, series: 'Discworld', volume_number: 8 }, open: true, onSave: vi.fn() }
+			});
+			expect(value('series')).toBe('Discworld');
+			expect(value('volume_number')).toBe('8');
+
+			await fireEvent.input(screen.getByLabelText(/^Series$/), { target: { value: '' } });
+			await fireEvent.input(screen.getByLabelText(/^Volume$/), { target: { value: '' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+			await waitFor(() =>
+				expect(mockBooksUpdate).toHaveBeenCalledWith(
+					1,
+					expect.objectContaining({ series: null, volume_number: null })
+				)
+			);
+		});
+
+		it('sends null when the user clears the volume input', async () => {
+			mockBooksUpdate.mockResolvedValue(mockBook);
+			render(BookDrawer, {
+				props: { book: { ...mockBook, series: 'Discworld', volume_number: 8 }, open: true, onSave: vi.fn() }
+			});
+
+			// Clear only the volume; the series keeps its value.
+			await fireEvent.input(screen.getByLabelText(/^Volume$/), { target: { value: '' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+			await waitFor(() => expect(mockBooksUpdate).toHaveBeenCalled());
+			const payload = mockBooksUpdate.mock.calls[0][1] as Record<string, unknown>;
+			expect(payload.volume_number).toBeNull();
+			expect(payload.series).toBe('Discworld');
+		});
+
+		it('sends volume_number 0 when the user types 0 into the volume input', async () => {
+			mockBooksUpdate.mockResolvedValue(mockBook);
+			render(BookDrawer, {
+				props: { book: { ...mockBook, series: 'Discworld', volume_number: 8 }, open: true, onSave: vi.fn() }
+			});
+
+			await fireEvent.input(screen.getByLabelText(/^Volume$/), { target: { value: '0' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+			await waitFor(() => expect(mockBooksUpdate).toHaveBeenCalled());
+			const payload = mockBooksUpdate.mock.calls[0][1] as Record<string, unknown>;
+			expect(payload.volume_number).toBe(0);
+		});
+
+		it('keeps a stored volume_number of 0 when saving after editing only the publisher', async () => {
+			mockBooksUpdate.mockResolvedValue(mockBook);
+			render(BookDrawer, {
+				props: { book: { ...mockBook, volume_number: 0 }, open: true, onSave: vi.fn() }
+			});
+			expect(value('volume_number')).toBe('0');
+
+			const publisherInput = document.querySelector('input[name="publisher"]') as HTMLInputElement;
+			await fireEvent.input(publisherInput, { target: { value: 'New Publisher' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+			await waitFor(() => expect(mockBooksUpdate).toHaveBeenCalled());
+			const payload = mockBooksUpdate.mock.calls[0][1] as Record<string, unknown>;
+			expect(payload.volume_number).toBe(0);
+		});
+
+		it('caps the series input at the server limit of 255 characters', () => {
+			render(BookDrawer, { props: { book: mockBook, open: true } });
+			const seriesInput = screen.getByLabelText(/^Series$/) as HTMLInputElement;
+			expect(seriesInput.maxLength).toBe(255);
+		});
+
+		it('places series and volume in the existing metadata grid without adding a second grid', () => {
+			render(BookDrawer, { props: { book: mockBook, open: true } });
+			const grid = (document.querySelector('input[name="publisher"]') as HTMLElement)
+				.closest('div.grid')!;
+			for (const name of ['series', 'volume_number', 'published_year', 'page_count', 'language']) {
+				expect(grid.querySelector(`input[name="${name}"]`)).not.toBeNull();
+			}
+			// The slim-dialog rule: the form stays one metadata grid, not two.
+			expect(document.querySelectorAll('form div.grid')).toHaveLength(1);
+			// The grid holds exactly the six expected cells, in this order.
+			const cellInputs = Array.from(grid.children).map(
+				(cell) => (cell.querySelector('input[name]') as HTMLInputElement | null)?.name ?? null
+			);
+			expect(cellInputs).toEqual([
+				'publisher',
+				'published_year',
+				'series',
+				'volume_number',
+				'page_count',
+				'language'
+			]);
 		});
 	});
 });

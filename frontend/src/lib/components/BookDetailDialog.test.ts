@@ -90,6 +90,8 @@ const mockBook = {
 	isbn: '9781234567890',
 	publisher: 'Test Publisher',
 	published_year: 2024,
+	series: null,
+	volume_number: null,
 	page_count: 300,
 	language: 'en',
 	tags: 'fiction,classic',

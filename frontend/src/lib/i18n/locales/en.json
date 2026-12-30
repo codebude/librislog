@@ -176,6 +176,7 @@
     "publisher": "Publisher",
     "series": "Series",
     "year": "Year",
+    "volume": "Volume",
     "pages": "Pages",
     "pagesCount": "{count, plural, one {# page} other {# pages}}",
     "language": "Language",

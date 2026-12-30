@@ -176,6 +176,7 @@
     "publisher": "出版社",
     "series": "系列",
     "year": "年份",
+    "volume": "卷号",
     "pages": "页数",
     "pagesCount": "{count} 页",
     "language": "语言",

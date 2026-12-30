@@ -176,6 +176,7 @@
     "publisher": "Éditeur",
     "series": "Série",
     "year": "Année",
+    "volume": "Tome",
     "pages": "Pages",
     "pagesCount": "{count, plural, one {# page} many {# pages} other {# pages}}",
     "language": "Langue",

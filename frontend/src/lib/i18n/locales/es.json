@@ -176,6 +176,7 @@
     "publisher": "Editorial",
     "series": "Serie",
     "year": "Año",
+    "volume": "Volumen",
     "pages": "Páginas",
     "pagesCount": "{count, plural, one {# página} other {# páginas}}",
     "language": "Idioma",

@@ -14,6 +14,8 @@ function mockBook(overrides?: Partial<Book>): Book {
 		cover_url: 'http://localhost/cover.jpg',
 		publisher: null,
 		published_year: 2024,
+		series: null,
+		volume_number: null,
 		page_count: 300,
 		language: 'en',
 		tags: 'fiction,classic',

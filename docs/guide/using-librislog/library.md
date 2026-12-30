@@ -128,6 +128,12 @@ If the barcode scan button is hidden or the scanner shows a black box, your brow
 
 Click the "Edit" button in the detail view to modify any book property. Changes are saved immediately.
 
+The **Series** and **Volume** fields sit in the edit drawer beside publisher, publication year,
+page count, and language. Type the series name as you want it grouped and sorted, and the volume
+number as a plain whole number. Series names are compared as plain text, so keep the spelling
+consistent across the volumes of one series. The series name takes at most 255 characters, the
+same limit the server enforces. Clearing either field and saving removes the stored value.
+
 ### Filling In Missing Metadata
 
 Imported books sometimes arrive without a publisher, a publication year, a page count, a
@@ -269,7 +275,7 @@ Downloaded covers are cached locally in the `COVERS_DIR` directory to avoid repe
 - Sort by title, date added, date started, date finished, rating, or series
 - Sort order: ascending or descending
 - **Series** groups the library by the series name on each book. Inside a group the books are ordered by volume number, lowest first, and that volume order stays ascending even when you sort the series names descending. Volume numbers are compared as numbers rather than as text, so volume 978 comes after volume 2. A book with no series sorts after every book that has one, in both directions, and inside a group a book with no volume number sorts last. Series names are compared as plain text, so an accented or misspelled variant forms its own group.
-- Series and volume number are not editable in the interface yet, so this sort order reads the values that the API already holds until the book form gains the two fields.
+- Set the two values in the [book edit drawer](#editing-books): **Series** and **Volume** sit in the form beside publisher, publication year, page count, and language.
 
 ## View Modes
 

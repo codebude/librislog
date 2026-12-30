@@ -176,6 +176,7 @@
     "publisher": "Verlag",
     "series": "Serie",
     "year": "Jahr",
+    "volume": "Band",
     "pages": "Seiten",
     "pagesCount": "{count, plural, one {# Seite} other {# Seiten}}",
     "language": "Sprache",

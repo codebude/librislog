@@ -27,6 +27,8 @@ export interface Book {
 	cover_url: string | null;
 	publisher: string | null;
 	published_year: number | null;
+	series: string | null;
+	volume_number: number | null;
 	page_count: number | null;
 	language: string | null;
 	tags: string | null;
