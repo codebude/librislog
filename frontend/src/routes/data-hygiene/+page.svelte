@@ -4,6 +4,7 @@
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
 	import { localizeError } from '#lib/errors.js';
+	import { MEDIUM_OPTIONS } from '#lib/constants.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import BookDetailDialog from '#lib/components/BookDetailDialog.svelte';
 	import BookDrawer from '#lib/components/BookDrawer.svelte';
@@ -23,14 +24,6 @@
 		{ key: 'page_count', labelKey: 'dataHygiene.attributes.page_count' },
 		{ key: 'cover_url', labelKey: 'dataHygiene.attributes.cover_url' },
 		{ key: 'medium', labelKey: 'dataHygiene.attributes.medium' },
-	];
-
-	const MEDIUM_OPTIONS: { value: string; labelKey: string }[] = [
-		{ value: 'Print', labelKey: 'medium.print' },
-		{ value: 'eBook', labelKey: 'medium.ebook' },
-		{ value: 'Audiobook', labelKey: 'medium.audiobook' },
-		{ value: 'Comic / Graphic Novel', labelKey: 'medium.comic_graphic_novel' },
-		{ value: 'Magazine / Newspaper', labelKey: 'medium.magazine_newspaper' },
 	];
 
 	let selectedAttributes = $state<HygieneAttribute[]>([]);

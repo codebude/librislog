@@ -1,6 +1,7 @@
 	<script lang="ts">
 	import type { AcquisitionStatus, Book, Medium, ReadingStatus, LibraryStats, SortField, SortOrder } from '#lib/types.js';
 	import { api } from '#lib/api.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
@@ -585,22 +586,18 @@
 		<span>{$_('book.acquisitionStatus')}</span>
 		<select class="select select-bordered select-sm pr-8 min-w-fit" name="acquisition_filter" bind:value={acquisitionFilter}>
 			<option value="">{$_('common.all')}</option>
-			<option value="owned">{$_('acquisition.owned')}</option>
-			<option value="borrowed">{$_('acquisition.borrowed')}</option>
-			<option value="digital_access">{$_('acquisition.digital_access')}</option>
-			<option value="to_acquire">{$_('acquisition.to_acquire')}</option>
-			<option value="not_owned_anymore">{$_('acquisition.not_owned_anymore')}</option>
+			{#each ACQUISITION_OPTIONS as opt}
+				<option value={opt.value}>{$_(opt.labelKey)}</option>
+			{/each}
 		</select>
 	</label>
 	<label class="flex items-center gap-2 text-sm">
 		<span>{$_('book.medium')}</span>
 		<select class="select select-bordered select-sm pr-8 min-w-fit" name="medium_filter" bind:value={mediumFilter}>
 			<option value="">{$_('common.all')}</option>
-			<option value="Print">{$_('medium.print')}</option>
-			<option value="eBook">{$_('medium.ebook')}</option>
-			<option value="Audiobook">{$_('medium.audiobook')}</option>
-			<option value="Comic / Graphic Novel">{$_('medium.comic_graphic_novel')}</option>
-			<option value="Magazine / Newspaper">{$_('medium.magazine_newspaper')}</option>
+			{#each MEDIUM_OPTIONS as opt}
+				<option value={opt.value}>{$_(opt.labelKey)}</option>
+			{/each}
 		</select>
 	</label>
 

@@ -413,7 +413,7 @@ test.describe('Library Browsing', () => {
 		expect(page).toBeTruthy();
 	});
 
-	test('3.9 tag editor possession filter offers and applies not owned anymore', async ({ page }) => {
+	test('3.9 tag editor medium and possession filters offer the enums in order and apply them', async ({ page }) => {
 		await createWantToReadBook(page, 'Tag Editor Not Owned Book', 'not_owned_anymore');
 		await createWantToReadBook(page, 'Tag Editor Owned Book', 'owned');
 
@@ -421,6 +421,28 @@ test.describe('Library Browsing', () => {
 		await page.waitForTimeout(1000);
 		const possessionFilter = page.getByLabel('Acquisition status');
 		await expect(possessionFilter.locator('option[value="not_owned_anymore"]')).toHaveCount(1);
+
+		// The medium filter is the only place this route renders the medium
+		// enum, and no other test at any layer touched it. Values are asserted
+		// because filtering goes by value, texts because a swapped label key
+		// still yields a selectable pair. The lists are deliberately spelled
+		// out here rather than imported from src/lib: the browser suite is the
+		// independent witness for what the shared table renders.
+		const mediumFilter = page.getByLabel('Medium', { exact: true });
+		expect(
+			await mediumFilter.locator('option').evaluateAll((options) =>
+				options.map((option) => (option as HTMLOptionElement).value)
+			)
+		).toEqual(['', 'Print', 'eBook', 'Audiobook', 'Comic / Graphic Novel', 'Magazine / Newspaper']);
+		await expect(mediumFilter.locator('option')).toHaveText([
+			'All media',
+			'Print',
+			'eBook',
+			'Audiobook',
+			'Comic / Graphic Novel',
+			'Magazine / Newspaper'
+		]);
+
 		await possessionFilter.selectOption('not_owned_anymore');
 		await page.waitForTimeout(1000);
 		await expect(page.getByText('Tag Editor Not Owned Book')).toBeVisible();

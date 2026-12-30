@@ -2,6 +2,7 @@
 	import type { AcquisitionStatus, BasketItem, Book, Medium, ReadingStatus } from '#lib/types.js';
 	import { api } from '#lib/api.js';
 	import { localizeError } from '#lib/errors.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
 	import {
@@ -230,20 +231,6 @@
 		{ value: 'read', label: 'status.read' },
 		{ value: 'did_not_finish', label: 'status.did_not_finish' }
 	];
-	const ACQUISITION_OPTIONS: { value: AcquisitionStatus; label: string }[] = [
-		{ value: 'owned', label: 'acquisition.owned' },
-		{ value: 'borrowed', label: 'acquisition.borrowed' },
-		{ value: 'digital_access', label: 'acquisition.digital_access' },
-		{ value: 'to_acquire', label: 'acquisition.to_acquire' },
-		{ value: 'not_owned_anymore', label: 'acquisition.not_owned_anymore' }
-	];
-	const MEDIUM_OPTIONS: { value: Medium; label: string }[] = [
-		{ value: 'Print', label: 'medium.print' },
-		{ value: 'eBook', label: 'medium.ebook' },
-		{ value: 'Audiobook', label: 'medium.audiobook' },
-		{ value: 'Comic / Graphic Novel', label: 'medium.comic_graphic_novel' },
-		{ value: 'Magazine / Newspaper', label: 'medium.magazine_newspaper' }
-	];
 </script>
 
 {#if open}
@@ -365,7 +352,7 @@
 					<select class="select select-bordered" name="medium" bind:value={medium} onchange={chooseMedium}>
 						<option value="">{$_('book.selectMedium')}</option>
 						{#each MEDIUM_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
@@ -374,7 +361,7 @@
 					<select class="select select-bordered" name="acquisition_status" bind:value={acquisitionStatus} onchange={choosePossession} required>
 						<option value="" disabled>{$_('book.selectAcquisitionStatus')}</option>
 						{#each ACQUISITION_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
@@ -411,7 +398,7 @@
 					<select class="select select-bordered select-sm" name="import-medium" bind:value={medium} onchange={chooseMedium}>
 						<option value="">{$_('book.selectMedium')}</option>
 						{#each MEDIUM_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
@@ -420,7 +407,7 @@
 					<select class="select select-bordered select-sm" name="import-acquisition-status" bind:value={acquisitionStatus} onchange={choosePossession}>
 						<option value="" disabled>{$_('book.selectAcquisitionStatus')}</option>
 						{#each ACQUISITION_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
