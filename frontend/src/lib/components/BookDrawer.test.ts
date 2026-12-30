@@ -175,6 +175,53 @@ describe('BookDrawer', () => {
 		});
 	});
 
+	it('toasts the shared conflict sentence when the update hits a duplicate ISBN', async () => {
+		// Real backend detail from app/routers/_integrity.py; identical to the
+		// English catalogue string, so this is honest coverage, not a red proof.
+		mockBooksUpdate.mockRejectedValue(new Error('This ISBN is already used by another book.'));
+
+		render(BookDrawer, { props: { book: mockBook, open: true } });
+		await fireEvent.input(screen.getByLabelText(/Title/), { target: { value: 'Conflict' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		await waitFor(() => {
+			expect(mockToastsAdd).toHaveBeenCalledWith(
+				'This ISBN is already used by another book.',
+				'error'
+			);
+		});
+	});
+
+	it('toasts the date-in-future sentence when the backend rejects the date', async () => {
+		// Real backend detail; the English catalogue string is identical, so the
+		// German half of this mapping lives with the shared errors test.
+		mockBooksUpdate.mockRejectedValue(new Error('Date cannot be in the future.'));
+
+		render(BookDrawer, { props: { book: mockBook, open: true } });
+		await fireEvent.input(screen.getByLabelText(/Title/), { target: { value: 'Dated' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		await waitFor(() => {
+			expect(mockToastsAdd).toHaveBeenCalledWith('Date cannot be in the future.', 'error');
+		});
+	});
+
+	it('falls back to the save-failed message for an array-shaped detail', async () => {
+		// Pydantic validation errors carry an array `detail`; api.ts assigns it
+		// verbatim, so Error.message is not a string.
+		const err = new Error('HTTP 422');
+		err.message = [{ loc: ['body', 'date_finished'], msg: 'invalid date' }] as unknown as string;
+		mockBooksUpdate.mockRejectedValue(err);
+
+		render(BookDrawer, { props: { book: mockBook, open: true } });
+		await fireEvent.input(screen.getByLabelText(/Title/), { target: { value: 'Broken' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		await waitFor(() => {
+			expect(mockToastsAdd).toHaveBeenCalledWith('Save failed', 'error');
+		});
+	});
+
 	it('closes drawer when cancel clicked', async () => {
 		render(BookDrawer, { props: { book: mockBook, open: true } });
 		const cancelBtn = screen.getByRole('button', { name: 'Cancel' });

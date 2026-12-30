@@ -1413,4 +1413,61 @@ describe('ImportSearch', () => {
 			expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled();
 		});
 	});
+
+	describe('import conflict and failure toasts', () => {
+		// Mocks carry real backend detail strings (api.ts copies `detail` into
+		// Error.message verbatim); the old mocks used the literal
+		// 'error.isbnAlreadyExists', a shape the API can never produce.
+		// The German half of this lives in ImportSearchErrorLocale.test.ts.
+		beforeEach(() => {
+			vi.mocked(api.books.list).mockResolvedValue({ books: [], total: 0 });
+		});
+
+		afterEach(() => {
+			cleanup();
+		});
+
+		async function clickAddUntilToast(err: Error, expected: unknown) {
+			mockSearchStream.mockImplementation(makeStreamFinishing([candidate(1, 'Dune')]));
+			mockImportBook.mockRejectedValue(err);
+			render(ImportSearch, { props: { basket: [], acquisitionStatus: 'owned' } });
+			await typeQueryAndSearch();
+			await waitFor(() => {
+				expect(screen.getByRole('button', { name: 'Add' })).toBeInTheDocument();
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+			await waitFor(() => {
+				expect(mockToastsAdd).toHaveBeenCalledWith(expected, 'error');
+			});
+		}
+
+		it('toasts the plain conflict sentence through the shared catalogue entry', async () => {
+			// The plain backend sentence (app/routers/_integrity.py) is
+			// byte-identical to the English catalogue string; this is honest
+			// coverage, not the red proof. The rich shape below is.
+			await clickAddUntilToast(
+				new Error('This ISBN is already used by another book.'),
+				'This ISBN is already used by another book.'
+			);
+		});
+
+		it('maps the rich import conflict sentence to the shared catalogue entry', async () => {
+			await clickAddUntilToast(
+				new Error('A book with ISBN 9780441013593 already exists (id=42).'),
+				'This ISBN is already used by another book.'
+			);
+		});
+
+		it('keeps the raw message for unrelated errors', async () => {
+			await clickAddUntilToast(new Error('HTTP 500'), 'HTTP 500');
+		});
+
+		it('falls back to the import-failed message for an array-shaped detail', async () => {
+			// Pydantic validation errors carry an array `detail`; api.ts assigns
+			// it verbatim, so Error.message is not a string.
+			const err = new Error('HTTP 422');
+			err.message = [{ loc: ['body', 'isbn'], msg: 'value is not a valid string' }] as unknown as string;
+			await clickAddUntilToast(err, 'Import failed');
+		});
+	});
 });

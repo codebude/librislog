@@ -2,6 +2,7 @@
 	import type { AcquisitionStatus, BasketItem, Book, BookImportCandidate, BookImportCandidateGroup, Medium, ReadingStatus, SearchStage } from '#lib/types.js';
 	import { onDestroy, onMount } from 'svelte';
 	import { api } from '#lib/api.js';
+	import { localizeError } from '#lib/errors.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
 	import { ScanBarcode, TriangleAlert } from '@lucide/svelte';
@@ -299,13 +300,7 @@
 			markAsImported(book);
 			onImport?.(book);
 		} catch (e: unknown) {
-			const message =
-				e instanceof Error && e.message === 'error.isbnAlreadyExists'
-					? $_('error.isbnAlreadyExists')
-					: e instanceof Error
-						? e.message
-						: $_('import.importFailed');
-			toasts.add(message, 'error');
+			toasts.add(localizeError(e, $_, $_('import.importFailed')), 'error');
 		} finally {
 			importing = null;
 		}

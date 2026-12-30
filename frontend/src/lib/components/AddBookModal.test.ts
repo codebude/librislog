@@ -235,7 +235,9 @@ describe('AddBookModal', () => {
 	});
 
 	it('shows specific error toast for duplicate ISBN', async () => {
-		mockBooksCreate.mockRejectedValue(new Error('error.isbnAlreadyExists'));
+		// The real backend detail (app/routers/_integrity.py); api.ts copies it
+		// into Error.message verbatim, so the mock must carry that shape.
+		mockBooksCreate.mockRejectedValue(new Error('This ISBN is already used by another book.'));
 
 		render(AddBookModal, { props: { open: true } });
 
@@ -549,10 +551,34 @@ describe('AddBookModal', () => {
 			});
 		});
 
+		it('maps the rich import conflict sentence to the shared catalogue entry', async () => {
+		// The import pre-check (app/routers/import_.py) embeds the ISBN and the
+		// internal row id; both are dropped in favour of the shared sentence.
+		// This drives the basket import path, where that sentence originates.
+		mockImportBook.mockRejectedValue(
+			new Error('A book with ISBN 9780441013593 already exists (id=42).')
+		);
+
+		const onAdded = vi.fn();
+		render(AddBookModal, { props: { open: true, onAdded } });
+
+		await searchAndAddToBasket('Dune', 1, 1);
+		const basketTab = screen.getByRole('tab', { name: /Basket/ });
+		await fireEvent.click(basketTab);
+		await fireEvent.click(screen.getByRole('button', { name: 'Import Basket' }));
+
+		await waitFor(() => {
+			expect(mockToastsAdd).toHaveBeenCalledWith(
+				'This ISBN is already used by another book.',
+				'error'
+			);
+		});
+	});
+
 		it('keeps failed items in the basket on partial failure', async () => {
 			mockImportBook
 				.mockResolvedValueOnce({ id: 1, title: 'Dune' })
-				.mockRejectedValueOnce(new Error('error.isbnAlreadyExists'));
+				.mockRejectedValueOnce(new Error('This ISBN is already used by another book.'));
 
 			const onAdded = vi.fn();
 			render(AddBookModal, { props: { open: true, onAdded } });
