@@ -112,6 +112,90 @@ def test_create_book_rejects_series_over_255_characters(client: TestClient) -> N
     assert any(item["loc"] == ["body", "series"] for item in response.json()["detail"])
 
 
+def test_create_and_update_strip_series_whitespace(client: TestClient) -> None:
+    created = _create_book(client, series=" Dune ")
+    created_readback = client.get(f"/api/books/{created['id']}")
+    updated = client.patch(f"/api/books/{created['id']}", json={"series": " The Dune Saga "})
+    updated_readback = client.get(f"/api/books/{created['id']}")
+
+    assert (
+        created["series"],
+        created_readback.json()["series"],
+        updated.status_code,
+        updated.json()["series"],
+        updated_readback.json()["series"],
+    ) == ("Dune", "Dune", 200, "The Dune Saga", "The Dune Saga")
+
+
+def test_blank_series_becomes_null_on_create_and_update(client: TestClient) -> None:
+    created = _create_book(client, series=" \t\r\n ")
+    created_readback = client.get(f"/api/books/{created['id']}")
+    updated = client.patch(f"/api/books/{created['id']}", json={"series": "   "})
+    updated_readback = client.get(f"/api/books/{created['id']}")
+
+    assert (
+        created["series"],
+        created_readback.json()["series"],
+        updated.status_code,
+        updated.json()["series"],
+        updated_readback.json()["series"],
+    ) == (None, None, 200, None, None)
+
+
+def test_series_length_cap_applies_after_stripping(client: TestClient) -> None:
+    book = _create_book(client)
+    padded = "   " + "x" * 255
+    created = client.post(
+        "/api/books",
+        json={"title": "Boundary", "author": "Author", "page_count": 100, "series": padded},
+    )
+    updated = client.patch(f"/api/books/{book['id']}", json={"series": padded})
+
+    assert (
+        created.status_code,
+        created.json().get("series"),
+        updated.status_code,
+        updated.json().get("series"),
+    ) == (201, "x" * 255, 200, "x" * 255)
+
+
+def test_create_book_rejects_negative_volume_number(client: TestClient) -> None:
+    response = client.post(
+        "/api/books",
+        json={"title": "Invalid", "author": "Author", "page_count": 100, "volume_number": -1},
+    )
+    assert response.status_code == 422
+    assert any(item["loc"] == ["body", "volume_number"] for item in response.json()["detail"])
+
+
+def test_update_book_rejects_negative_volume_number(client: TestClient) -> None:
+    created = _create_book(client, volume_number=3)
+    response = client.patch(f"/api/books/{created['id']}", json={"volume_number": -1})
+    assert response.status_code == 422
+    assert any(item["loc"] == ["body", "volume_number"] for item in response.json()["detail"])
+    # The rejected write must not have touched the stored value.
+    assert client.get(f"/api/books/{created['id']}").json()["volume_number"] == 3
+
+
+@pytest.mark.parametrize("volume_number", [0, 5])
+def test_create_book_accepts_zero_and_positive_volume_number(
+    client: TestClient, volume_number: int
+) -> None:
+    """Zero is a legal volume, so the new lower bound must not reject it."""
+    created = _create_book(client, volume_number=volume_number)
+    assert created["volume_number"] == volume_number
+
+
+@pytest.mark.parametrize("volume_number", [0, 5])
+def test_update_book_accepts_zero_and_positive_volume_number(
+    client: TestClient, volume_number: int
+) -> None:
+    created = _create_book(client, volume_number=7)
+    response = client.patch(f"/api/books/{created['id']}", json={"volume_number": volume_number})
+    assert response.status_code == 200
+    assert response.json()["volume_number"] == volume_number
+
+
 def test_create_book_rejects_invalid_medium(client: TestClient) -> None:
     response = client.post(
         "/api/books",

@@ -589,7 +589,7 @@
 
 				<label class="flex flex-col gap-1">
 					<span class="label label-text">{$_('book.volume')}</span>
-					<input type="number" class="input input-bordered input-sm" name="volume_number" bind:value={volume_number} />
+					<input type="number" class="input input-bordered input-sm" name="volume_number" bind:value={volume_number} min="0" />
 				</label>
 
 				<label class="flex flex-col gap-1">

@@ -701,6 +701,41 @@ describe('BookDrawer', () => {
 			expect(seriesInput.maxLength).toBe(255);
 		});
 
+		it('gives the volume input a minimum of zero', () => {
+			render(BookDrawer, { props: { book: mockBook, open: true } });
+			const volumeInput = screen.getByLabelText(/^Volume$/) as HTMLInputElement;
+			expect(volumeInput.min).toBe('0');
+		});
+
+		it('refuses to save a negative volume number and leaves the typed value visible', async () => {
+			mockBooksUpdate.mockResolvedValue(mockBook);
+			render(BookDrawer, {
+				props: { book: { ...mockBook, series: 'Discworld', volume_number: 8 }, open: true, onSave: vi.fn() }
+			});
+			const volumeInput = screen.getByLabelText(/^Volume$/) as HTMLInputElement;
+
+			await fireEvent.input(volumeInput, { target: { value: '-1' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+			// jsdom enforces the range: the form never submits, so no update call.
+			await waitFor(() => expect(volumeInput.validity.rangeUnderflow).toBe(true));
+			expect(mockBooksUpdate).not.toHaveBeenCalled();
+			// No clamping: the rejected value is still on screen for the user to fix.
+			expect(value('volume_number')).toBe('-1');
+		});
+
+		it('still saves a volume number of zero', async () => {
+			mockBooksUpdate.mockResolvedValue(mockBook);
+			render(BookDrawer, { props: { book: mockBook, open: true, onSave: vi.fn() } });
+
+			await fireEvent.input(screen.getByLabelText(/^Volume$/), { target: { value: '0' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+			await waitFor(() => expect(mockBooksUpdate).toHaveBeenCalled());
+			const payload = mockBooksUpdate.mock.calls[0][1] as Record<string, unknown>;
+			expect(payload.volume_number).toBe(0);
+		});
+
 		it('places series and volume in the existing metadata grid without adding a second grid', () => {
 			render(BookDrawer, { props: { book: mockBook, open: true } });
 			const grid = (document.querySelector('input[name="publisher"]') as HTMLElement)

@@ -63,7 +63,7 @@ When creating a book you must provide at least one author — either `authors` a
 
 Books have an optional nullable `medium` field. Accepted values are `Print`, `eBook`, `Audiobook`, `Comic / Graphic Novel`, and `Magazine / Newspaper`. Omit it or send `null` when the medium is not known. Books can be filtered with `GET /api/books?medium=Audiobook` or searched with `q=medium:audiobook`.
 
-Books also have optional nullable `series` and `volume_number` fields. `series` is free text limited to 255 characters, and `volume_number` is an integer with no range restriction. Omit either field or send `null` when the value is not known. Books can be searched with `q=series:Dune` or sorted with `GET /api/books?sort=series&order=asc`.
+Books also have optional nullable `series` and `volume_number` fields. `series` is free text: surrounding whitespace is removed when the value is stored, so a `series` that is empty or whitespace-only is stored as `null` exactly like an explicit clear, and the 255 character limit counts the stripped name, which means a 255 character name inside padding is stored while a longer name is rejected with a `422` validation error. `volume_number` is a whole number of zero or higher, and a negative value is rejected with a `422` validation error rather than stored or clamped. Omit either field or send `null` when the value is not known. Books can be searched with `q=series:Dune` or sorted with `GET /api/books?sort=series&order=asc`.
 
 For updates, `author`/`authors` are optional; if you send an empty `authors` list the book's authors are cleared.
 

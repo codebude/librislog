@@ -148,7 +148,7 @@ class BookCreate(SQLModel):
     title: str
     subtitle: Optional[str] = None
     series: Optional[str] = Field(default=None, max_length=255)
-    volume_number: Optional[int] = Field(default=None)
+    volume_number: Optional[int] = Field(default=None, ge=0)
     author: Optional[str] = pydantic.Field(default=None, deprecated=True)
     authors: Optional[list[str]] = None
     isbn: Optional[str] = None
@@ -167,6 +167,13 @@ class BookCreate(SQLModel):
     date_started: Optional[datetime] = None
     date_finished: Optional[datetime] = None
 
+
+    @field_validator("series", mode="before")
+    @classmethod
+    def normalize_series(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        return value.strip() or None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -189,7 +196,7 @@ class BookUpdate(SQLModel):
     title: Optional[str] = None
     subtitle: Optional[str] = None
     series: Optional[str] = Field(default=None, max_length=255)
-    volume_number: Optional[int] = Field(default=None)
+    volume_number: Optional[int] = Field(default=None, ge=0)
     author: Optional[str] = pydantic.Field(default=None, deprecated=True)
     authors: Optional[list[str]] = None
     isbn: Optional[str] = None
@@ -208,6 +215,13 @@ class BookUpdate(SQLModel):
     date_started: Optional[datetime] = None
     date_finished: Optional[datetime] = None
 
+
+    @field_validator("series", mode="before")
+    @classmethod
+    def normalize_series(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        return value.strip() or None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -230,7 +244,7 @@ class BookImportCandidate(SQLModel):
     title: str
     subtitle: Optional[str] = None
     series: Optional[str] = Field(default=None, max_length=255)
-    volume_number: Optional[int] = Field(default=None)
+    volume_number: Optional[int] = Field(default=None, ge=0)
     author: Optional[str] = pydantic.Field(default=None, deprecated=True)
     authors: Optional[list[str]] = None
     isbn: Optional[str] = None

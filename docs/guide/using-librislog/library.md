@@ -130,7 +130,9 @@ Click the "Edit" button in the detail view to modify any book property. Changes 
 
 The **Series** and **Volume** fields sit in the edit drawer beside publisher, publication year,
 page count, and language. Type the series name as you want it grouped and sorted, and the volume
-number as a plain whole number. Series names are compared as plain text, so keep the spelling
+number as a whole number of zero or higher. A volume number can be `0`, but a negative one is
+refused: the form will not save it and the API rejects the request, so a negative is never stored
+and never rewritten to zero. Series names are compared as plain text, so keep the spelling
 consistent across the volumes of one series. The series name takes at most 255 characters, the
 same limit the server enforces. Clearing either field and saving removes the stored value.
 
