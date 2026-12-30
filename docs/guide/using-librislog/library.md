@@ -99,6 +99,15 @@ Consequences you may notice:
 
 Because an ISBN can only be owned once per user, a group with a shared ISBN always represents a single book, so importing one variant is enough.
 
+### How the already-imported marker works
+
+Search results are also checked against your own library, and the marker follows the same ISBN-first rule as the grouping:
+
+- **Same ISBN**: if a result's ISBN (ISBN-10 and ISBN-13 forms count as equal) matches a book in your library, it is badged **"Already imported"** and its Add and Add to Basket buttons are disabled. This is the one case the app treats as a settled duplicate: an account is meant to hold an ISBN only once, and the marker compares ISBN-10 and ISBN-13 forms as equal, so it flags cross-form pairs even a plain-text duplicate check would let through.
+- **Same title + same authors, different or missing ISBN**: the result is badged **"Possibly already imported"** as an advisory warning, and both buttons stay enabled. This is what lets series volumes that share a series title and author, each with its own ISBN, be imported one by one. The advisory warning travels with the book into the basket, so it is still on the row where you press Import Basket.
+
+Two results with different ISBNs are treated as different books: they are grouped separately, marked separately, and can each be imported and sit in the basket next to the other. The check is made per grouped book, so when one of a group's editions matches your library, every edition in that group carries the same marker. Title-and-author matching is exact (title and author names trimmed and lowercased, both title and at least one author required), with no fuzzy matching: under this rule the same title by a different author is not flagged, though a result whose ISBN matches a library book is badged regardless of author.
+
 ### ISBN Barcode Scan
 
 Use the camera to scan ISBN barcodes. The app uses the device's camera with real-time barcode detection to quickly look up books.
