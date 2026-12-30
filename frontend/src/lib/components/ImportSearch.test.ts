@@ -1470,4 +1470,246 @@ describe('ImportSearch', () => {
 			await clickAddUntilToast(err, 'Import failed');
 		});
 	});
+
+	describe('duplicate lookups refresh at search start', () => {
+		function makeBook(isbn: string | null): Book {
+			return {
+				id: 1,
+				title: 'Dune',
+				subtitle: null,
+				author: 'Frank Herbert',
+				authors: ['Frank Herbert'],
+				isbn,
+				cover_url: null,
+				publisher: null,
+				published_year: null,
+				page_count: null,
+				language: null,
+				tags: null,
+				notes: null,
+				blurb: null,
+				rating: null,
+				reading_status: 'want_to_read' as const,
+				acquisition_status: 'owned' as const,
+				medium: null,
+				date_added: '2024-01-01T00:00:00Z',
+				date_started: null,
+				date_finished: null
+			};
+		}
+
+		function bookTome(): BookImportCandidate {
+			return candidate(1, 'Dune', {
+				isbn: '9780441019999',
+				authors: ['Frank Herbert']
+			});
+		}
+
+		beforeEach(() => {
+			vi.mocked(api.books.list).mockResolvedValue({ books: [], total: 0 });
+		});
+
+		afterEach(() => {
+			cleanup();
+		});
+
+		it('badges a book that appeared in the library since the dialog opened', async () => {
+			// A book added by another client or tab while the dialog stays open:
+			// the next search must see it without a remount. Red before the fix,
+			// because lookups were only built in onMount.
+			let libraryBooks: Book[] = [];
+			vi.mocked(api.books.list).mockImplementation(async () => ({
+				books: libraryBooks,
+				total: libraryBooks.length
+			}));
+			mockSearchStream.mockImplementation(makeStreamFinishing([bookTome()]));
+
+			render(ImportSearch, { props: { basket: [], acquisitionStatus: 'owned' } });
+			await typeQueryAndSearch();
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+
+			libraryBooks = [makeBook('9780441019999')];
+			await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+
+			await waitFor(() => {
+				expect(screen.getByText('Already imported')).toBeInTheDocument();
+			});
+			expect(screen.getByRole('button', { name: 'Imported' })).toBeDisabled();
+		});
+
+		it('keeps the previously loaded badges when a refresh fails', async () => {
+			let fail = false;
+			vi.mocked(api.books.list).mockImplementation(async () => {
+				if (fail) throw new Error('offline');
+				return { books: [makeBook('9780441019999')], total: 1 };
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([bookTome()]));
+
+			render(ImportSearch, { props: { basket: [], acquisitionStatus: 'owned' } });
+			await typeQueryAndSearch();
+			await waitFor(() => {
+				expect(screen.getByText('Already imported')).toBeInTheDocument();
+			});
+
+			fail = true;
+			await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(screen.getByText('Already imported')).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Imported' })).toBeDisabled();
+			// A lookup has succeeded before, so the failure stays silent.
+			expect(
+				screen.queryByText('The already-imported check could not be loaded.')
+			).not.toBeInTheDocument();
+		});
+
+		it('discards an out-of-order refresh completion instead of overwriting the newer set', async () => {
+			let resolveStale: ((value: { books: Book[]; total: number }) => void) | undefined;
+			let calls = 0;
+			vi.mocked(api.books.list).mockImplementation(() => {
+				calls += 1;
+				if (calls === 1) return Promise.resolve({ books: [], total: 0 }); // mount
+				if (calls === 2)
+					return new Promise((resolve) => {
+						resolveStale = resolve;
+					}); // first search refresh, slow
+				return Promise.resolve({ books: [makeBook('9780441019999')], total: 1 }); // second, fast
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([bookTome()]));
+
+			render(ImportSearch, { props: { basket: [], acquisitionStatus: 'owned' } });
+			await typeQueryAndSearch();
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+			await waitFor(() => {
+				expect(screen.getByText('Already imported')).toBeInTheDocument();
+			});
+
+			// The stale first refresh lands last with an empty set; it must not
+			// clear the badges the newer refresh produced.
+			resolveStale?.({ books: [], total: 0 });
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(screen.getByText('Already imported')).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Imported' })).toBeDisabled();
+			expect(calls).toBe(3);
+		});
+
+		it('shows the notice only when no lookup has ever succeeded', async () => {
+			// Nothing ever loaded: the list reads as a clean library, so say so.
+			vi.mocked(api.books.list).mockRejectedValue(new Error('offline'));
+			mockSearchStream.mockImplementation(makeStreamFinishing([bookTome()]));
+
+			render(ImportSearch, { props: { basket: [], acquisitionStatus: 'owned' } });
+			await typeQueryAndSearch();
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(
+				await screen.findByText('The already-imported check could not be loaded.')
+			).toBeInTheDocument();
+			cleanup();
+
+			// A good load followed by a failure stays silent and keeps the badges.
+			let fail = false;
+			vi.mocked(api.books.list).mockImplementation(async () => {
+				if (fail) throw new Error('offline');
+				return { books: [makeBook('9780441019999')], total: 1 };
+			});
+			render(ImportSearch, { props: { basket: [], acquisitionStatus: 'owned' } });
+			await typeQueryAndSearch();
+			await waitFor(() => {
+				expect(screen.getByText('Already imported')).toBeInTheDocument();
+			});
+			fail = true;
+			await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(
+				screen.queryByText('The already-imported check could not be loaded.')
+			).not.toBeInTheDocument();
+		});
+
+		it('keeps the notice after an import when no lookup ever loaded', async () => {
+			// An import adds one book and says nothing about the rest of the
+			// library: only a successful list load may clear the notice, or a
+			// component that never read the library would present itself as
+			// healthy right after importing. Red before the fix, which set the
+			// loaded flag from markAsImported.
+			vi.mocked(api.books.list).mockRejectedValue(new Error('offline'));
+			mockSearchStream.mockImplementation(makeStreamFinishing([bookTome()]));
+			mockImportBook.mockResolvedValue(makeBook('9780441019999'));
+
+			render(ImportSearch, { props: { basket: [], acquisitionStatus: 'owned' } });
+			await typeQueryAndSearch();
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(
+				await screen.findByText('The already-imported check could not be loaded.')
+			).toBeInTheDocument();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+			await waitFor(() => {
+				expect(mockImportBook).toHaveBeenCalledTimes(1);
+			});
+
+			// The imported book gets its badge from the incremental merge...
+			expect(screen.getByText('Already imported')).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Imported' })).toBeDisabled();
+			// ...but the notice stays: the library was still never read.
+			expect(screen.getByText('The already-imported check could not be loaded.')).toBeInTheDocument();
+
+			// And it survives another search whose refresh also fails.
+			await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(screen.getByText('The already-imported check could not be loaded.')).toBeInTheDocument();
+			expect(screen.getByText('Already imported')).toBeInTheDocument();
+		});
+
+		it('does not let a slow failed refresh set the notice after a newer load succeeded', async () => {
+			// Generation guard on the failure path: an earlier search's refresh
+			// must not raise the notice after a later refresh has loaded.
+			let rejectStale: ((reason: Error) => void) | undefined;
+			let calls = 0;
+			vi.mocked(api.books.list).mockImplementation(() => {
+				calls += 1;
+				if (calls === 1) return Promise.resolve({ books: [], total: 0 }); // mount
+				if (calls === 2)
+					return new Promise((_resolve, reject) => {
+						rejectStale = reject;
+					}); // first search refresh, slow failure
+				return Promise.resolve({ books: [makeBook('9780441019999')], total: 1 }); // second, fast, good
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([bookTome()]));
+
+			render(ImportSearch, { props: { basket: [], acquisitionStatus: 'owned' } });
+			await typeQueryAndSearch();
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+			await waitFor(() => {
+				expect(screen.getByText('Already imported')).toBeInTheDocument();
+			});
+
+			// The stale first refresh fails last; its failure is superseded and
+			// must not set the notice nor clear the newer badges.
+			rejectStale?.(new Error('offline'));
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(
+				screen.queryByText('The already-imported check could not be loaded.')
+			).not.toBeInTheDocument();
+			expect(screen.getByText('Already imported')).toBeInTheDocument();
+			expect(calls).toBe(3);
+		});
+	});
 });

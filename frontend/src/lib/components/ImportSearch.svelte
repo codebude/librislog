@@ -56,6 +56,15 @@
 	let lastHandledScannedIsbn = $state<string | null>(null);
 	let importedIsbns = $state<Set<string>>(new Set());
 	let importedTitleAuthors = $state<Set<string>>(new Set());
+	// Guard for overlapping refreshes: api.books.list has no abort signal, so a
+	// completion applies its sets only while its generation is still current.
+	let importedLookupsGeneration = 0;
+	// Set only by a successful api.books.list load: an import adds one book and
+	// says nothing about the rest of the library.
+	let lookupsEverLoaded = false;
+	// Notice shown only while nothing has ever loaded in this instance, the one
+	// failure state that could read as a clean library.
+	let lookupsUnavailable = $state(false);
 	let searchAbortController: AbortController | null = null;
 	let expandedGroups = $state<Record<string, boolean>>({});
 	let selectedVariantByGroup = $state<Record<string, number>>({});
@@ -155,11 +164,18 @@
 	}
 
 	async function refreshImportedLookups() {
+		const generation = ++importedLookupsGeneration;
 		try {
 			const response = await api.books.list();
+			if (generation !== importedLookupsGeneration) return; // superseded
 			updateImportedLookups(response.books);
+			lookupsEverLoaded = true;
+			lookupsUnavailable = false;
 		} catch {
-			// Best-effort only; search and import still works without markers.
+			if (generation !== importedLookupsGeneration) return; // superseded
+			// Keep the last known sets so badges never flicker off; the next
+			// search retries. Only a component that never loaded anything warns.
+			lookupsUnavailable = !lookupsEverLoaded;
 		}
 	}
 
@@ -256,6 +272,10 @@
 		results = [];
 		stages = [];
 		resetGroupState();
+		// Pick up books added by another client, tab or device since the dialog
+		// opened. Fired unawaited beside the search stream: results are never
+		// delayed by the lookup, and overlapping runs self-order by generation.
+		void refreshImportedLookups();
 		try {
 			await runSearch('auto', false, controller.signal);
 		} finally {
@@ -434,6 +454,15 @@
 		<p class="text-base-content/50 text-sm text-center py-4">{$_('import.noResultsYet')}</p>
 	{:else if results.length === 0 && !searching && stages.length > 0}
 		<p class="text-base-content/50 text-sm text-center py-2">{$_('import.noBooksFound')}</p>
+	{/if}
+
+	{#if lookupsUnavailable}
+		<!-- Only shown while no duplicate lookup has ever loaded in this
+		instance: otherwise the results below read as a clean library. -->
+		<p class="text-warning text-xs text-center py-2 flex items-center justify-center gap-1.5">
+			<TriangleAlert class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+			{$_('import.checkUnavailable')}
+		</p>
 	{/if}
 
 	<ul class="flex flex-col gap-2 max-h-80 overflow-y-auto">

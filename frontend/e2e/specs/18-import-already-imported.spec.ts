@@ -418,4 +418,37 @@ test.describe('Import already-imported marker (issue #154)', () => {
 			await deleteAllBooks(page);
 		}
 	});
+
+	test('18.7 a book added by another client badges the open dialog on the next search', async ({
+		page
+	}) => {
+		// The dialog stays mounted the whole test: no close, no reload. That is
+		// what separates this from the re-search in 18.2, which closes the
+		// dialog and so remounts the component, and remounting refreshes the
+		// duplicate lookups anyway. Here the book enters through the page's own
+		// API request, a stand-in for a second client, tab or device.
+		await openSearchTab(page);
+		await runSearch(page);
+
+		const tome4 = groupRow(page, 1994);
+		await tome4.scrollIntoViewIfNeeded();
+		await expect(tome4.getByText('Possibly already imported', { exact: true })).toBeVisible();
+		await expect(tome4.getByRole('button', { name: 'Add', exact: true })).toBeEnabled();
+
+		// Another client adds tome 4 while the dialog is open.
+		await seedBook(page, TOME4_ISBN);
+
+		// Same mounted dialog, same mocked stream, search again.
+		await runSearch(page);
+		await expect(page.locator('.modal-box')).toHaveCount(1);
+
+		await expect(tome4.getByText('Already imported', { exact: true })).toBeVisible();
+		await expect(tome4.getByText('Possibly already imported', { exact: true })).toHaveCount(0);
+		await expect(tome4.getByRole('button', { name: 'Imported', exact: true })).toBeDisabled();
+		await expect(tome4.getByRole('button', { name: 'Add to Basket', exact: true })).toBeDisabled();
+
+		await captureShot(page, '18-live-refresh-1280');
+
+		await deleteAllBooks(page);
+	});
 });

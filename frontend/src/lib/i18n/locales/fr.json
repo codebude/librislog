@@ -311,6 +311,7 @@
     "noBooksFound": "Aucun livre trouvé",
     "alreadyImported": "Déjà importé",
     "possiblyAlreadyImported": "Peut-être déjà importé",
+    "checkUnavailable": "La vérification des livres déjà importés n'a pas pu être chargée.",
     "imported": "Importé",
     "googleToo": "Rechercher aussi sur Google Books",
     "googleSearching": "Recherche sur Google Books...",
