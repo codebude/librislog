@@ -63,6 +63,8 @@ When creating a book you must provide at least one author — either `authors` a
 
 Books have an optional nullable `medium` field. Accepted values are `Print`, `eBook`, `Audiobook`, `Comic / Graphic Novel`, and `Magazine / Newspaper`. Omit it or send `null` when the medium is not known. Books can be filtered with `GET /api/books?medium=Audiobook` or searched with `q=medium:audiobook`.
 
+Books also have optional nullable `series` and `volume_number` fields. `series` is free text limited to 255 characters, and `volume_number` is an integer with no range restriction. Omit either field or send `null` when the value is not known. Books can be searched with `q=series:Dune` or sorted with `GET /api/books?sort=series&order=asc`.
+
 For updates, `author`/`authors` are optional; if you send an empty `authors` list the book's authors are cleared.
 
 The legacy `author` string is **parsed on commas, tag-style** (e.g. `"Isaac Asimov, Frank Herbert"` becomes two authors). This only applies to the API create/update path. It differs from **file import** (CSV/JSON/XLSX), where a single author string is split on `;`, ` & `, or ` and ` — never on commas — so a name like `"Asimov, Isaac"` stays one author. See [Import & Export](../guide/using-librislog/import-export.md) for the import behaviour.

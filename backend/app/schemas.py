@@ -147,6 +147,8 @@ class BookCreate(SQLModel):
 
     title: str
     subtitle: Optional[str] = None
+    series: Optional[str] = Field(default=None, max_length=255)
+    volume_number: Optional[int] = Field(default=None)
     author: Optional[str] = pydantic.Field(default=None, deprecated=True)
     authors: Optional[list[str]] = None
     isbn: Optional[str] = None
@@ -186,6 +188,8 @@ class BookUpdate(SQLModel):
     """Request body to partially update a book."""
     title: Optional[str] = None
     subtitle: Optional[str] = None
+    series: Optional[str] = Field(default=None, max_length=255)
+    volume_number: Optional[int] = Field(default=None)
     author: Optional[str] = pydantic.Field(default=None, deprecated=True)
     authors: Optional[list[str]] = None
     isbn: Optional[str] = None
@@ -225,6 +229,8 @@ class BookImportCandidate(SQLModel):
     """A book result from an external API, not yet persisted locally."""
     title: str
     subtitle: Optional[str] = None
+    series: Optional[str] = Field(default=None, max_length=255)
+    volume_number: Optional[int] = Field(default=None)
     author: Optional[str] = pydantic.Field(default=None, deprecated=True)
     authors: Optional[list[str]] = None
     isbn: Optional[str] = None
@@ -273,6 +279,8 @@ class BookRead(SQLModel):
     id: int
     title: str
     subtitle: Optional[str]
+    series: Optional[str]
+    volume_number: Optional[int]
     author: Optional[str] = pydantic.Field(deprecated=True)
     authors: list[str] = []
     isbn: Optional[str]

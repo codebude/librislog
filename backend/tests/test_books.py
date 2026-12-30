@@ -60,6 +60,58 @@ def test_update_book_medium_can_be_set_and_cleared(client: TestClient) -> None:
     assert cleared.json()["medium"] is None
 
 
+def test_series_and_volume_number_crud_round_trip(client: TestClient) -> None:
+    created = _create_book(client, title="Dune", series="Dune", volume_number=1)
+    assert created["series"] == "Dune"
+    assert created["volume_number"] == 1
+
+    fetched = client.get(f"/api/books/{created['id']}")
+    assert fetched.status_code == 200
+    assert fetched.json()["series"] == "Dune"
+    assert fetched.json()["volume_number"] == 1
+
+    updated = client.patch(
+        f"/api/books/{created['id']}",
+        json={"series": "The Dune Saga", "volume_number": 2},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["series"] == "The Dune Saga"
+    assert updated.json()["volume_number"] == 2
+
+    cleared = client.patch(
+        f"/api/books/{created['id']}",
+        json={"series": None, "volume_number": None},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["series"] is None
+    assert cleared.json()["volume_number"] is None
+
+    reread = client.get(f"/api/books/{created['id']}")
+    assert reread.status_code == 200
+    assert reread.json()["series"] is None
+    assert reread.json()["volume_number"] is None
+
+
+def test_create_book_series_and_volume_number_default_to_null(client: TestClient) -> None:
+    created = _create_book(client)
+    assert created["series"] is None
+    assert created["volume_number"] is None
+
+    fetched = client.get(f"/api/books/{created['id']}")
+    assert fetched.status_code == 200
+    assert fetched.json()["series"] is None
+    assert fetched.json()["volume_number"] is None
+
+
+def test_create_book_rejects_series_over_255_characters(client: TestClient) -> None:
+    response = client.post(
+        "/api/books",
+        json={"title": "Invalid", "author": "Author", "page_count": 100, "series": "x" * 256},
+    )
+    assert response.status_code == 422
+    assert any(item["loc"] == ["body", "series"] for item in response.json()["detail"])
+
+
 def test_create_book_rejects_invalid_medium(client: TestClient) -> None:
     response = client.post(
         "/api/books",
@@ -73,6 +125,8 @@ def test_create_book_with_all_fields(client: TestClient) -> None:
         "title": "Dune",
         "author": "Frank Herbert",
         "isbn": "9780441013593",
+        "series": "Dune",
+        "volume_number": 1,
         "publisher": "Ace Books",
         "published_year": 1965,
         "page_count": 412,
@@ -90,6 +144,8 @@ def test_create_book_with_all_fields(client: TestClient) -> None:
     data = resp.json()
     assert data["author"] == "Frank Herbert"
     assert data["isbn"] == "9780441013593"
+    assert data["series"] == "Dune"
+    assert data["volume_number"] == 1
     assert data["language"] == "EN"
     assert data["rating"] == 5
     assert data["reading_status"] == "read"

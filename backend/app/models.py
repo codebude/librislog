@@ -194,11 +194,14 @@ class Book(SQLModel, table=True):
 
     __table_args__ = (
         sa.UniqueConstraint("user_id", "isbn", name="uq_book_user_id_isbn"),
+        sa.Index("ix_book_series", "user_id", "series"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     title: str = Field(index=True)
     subtitle: Optional[str] = None
+    series: Optional[str] = Field(default=None, max_length=255)
+    volume_number: Optional[int] = Field(default=None)
     isbn: Optional[str] = Field(default=None)
     cover_url: Optional[str] = None
     publisher: Optional[str] = None
