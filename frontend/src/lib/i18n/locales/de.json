@@ -310,6 +310,7 @@
     "noResultsYet": "Noch keine Ergebnisse",
     "noBooksFound": "Keine Bücher gefunden",
     "alreadyImported": "Bereits importiert",
+    "possiblyAlreadyImported": "Vermutlich importiert",
     "imported": "Importiert",
     "googleToo": "Auch Google Books durchsuchen",
     "googleSearching": "Durchsuche Google Books...",

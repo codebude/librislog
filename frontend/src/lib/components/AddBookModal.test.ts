@@ -6,7 +6,7 @@ import type { BookImportCandidate, SearchStage } from '#lib/types.js';
 
 // Mock api
 const mockBooksCreate = vi.fn();
-const mockBooksList = vi.fn(async () => ({ books: [], total: 0 }));
+const mockBooksList = vi.fn(async (): Promise<{ books: unknown[]; total: number }> => ({ books: [], total: 0 }));
 const mockSearchStream = vi.fn();
 const mockImportBook = vi.fn();
 
@@ -441,6 +441,71 @@ describe('AddBookModal', () => {
 
 			expect(screen.getByText('Dune')).toBeInTheDocument();
 			expect(screen.getByRole('button', { name: 'Import Basket' })).toBeInTheDocument();
+		});
+
+		it('carries the advisory warning onto the basket row before Import Basket', async () => {
+			// The Basket tab is where a soft-flagged book is actually committed, and
+			// the search list is unmounted by then, so the warning must travel with
+			// the BasketItem itself. Regression guard for issue #154 follow-up.
+			mockBooksList.mockResolvedValue({
+				books: [
+					{
+						id: 1,
+						title: 'Dune',
+						subtitle: null,
+						author: 'Frank Herbert',
+						authors: ['Frank Herbert'],
+						isbn: '9780441013593',
+						cover_url: null,
+						publisher: null,
+						published_year: null,
+						page_count: null,
+						language: null,
+						tags: null,
+						notes: null,
+						blurb: null,
+						rating: null,
+						reading_status: 'want_to_read',
+						acquisition_status: 'owned',
+						medium: null,
+						date_added: '2024-01-01T00:00:00Z',
+						date_started: null,
+						date_finished: null
+					}
+				],
+				total: 1
+			});
+			const tome = candidate(1, 'Dune', {
+				isbn: '9780441019999',
+				authors: ['Frank Herbert']
+			});
+			mockSearchStream.mockImplementation(async function* () {
+				yield { stage: 'complete', results: [tome] } as SearchStage;
+			});
+
+			render(AddBookModal, { props: { open: true } });
+			await fireEvent.click(screen.getByRole('tab', { name: 'Search & Import' }));
+			const input = screen.getByPlaceholderText(/Search by title or author/);
+			await fireEvent.input(input, { target: { value: 'Dune' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+			await waitFor(() => {
+				expect(screen.getByText('Possibly already imported')).toBeInTheDocument();
+			});
+
+			const acquisitionSelect = screen.getByRole('combobox', { name: /Possession/i });
+			await fireEvent.change(acquisitionSelect, { target: { value: 'owned' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Add to Basket' }));
+			await waitFor(() => {
+				expect(screen.getByRole('tab', { name: /Basket/ }).textContent).toContain('1');
+			});
+
+			await fireEvent.click(screen.getByRole('tab', { name: /Basket/ }));
+
+			// The warning is on the row, and Import Basket has not been pressed yet.
+			expect(screen.getByText('Dune')).toBeInTheDocument();
+			expect(screen.getByText('Possibly already imported')).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Import Basket' })).toBeInTheDocument();
+			expect(mockImportBook).not.toHaveBeenCalled();
 		});
 
 		it('removes an item from the basket', async () => {

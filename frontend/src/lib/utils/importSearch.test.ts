@@ -16,7 +16,7 @@ function makeCandidate(
 ): BookImportCandidate {
 	return {
 		title,
-		subtitle: null,
+		subtitle: options.subtitle ?? null,
 		author: options.author ?? null,
 		authors: options.authors ?? null,
 		isbn: options.isbn ?? null,
@@ -85,6 +85,14 @@ describe('candidateKey', () => {
 		expect(candidateKey(a)).toBe(candidateKey(b));
 	});
 
+	it('keeps same-title candidates with different ISBNs on different keys', () => {
+		// Issue #154 floor: grouping has been ISBN-first since the component's
+		// first commit; series volumes with their own ISBNs are separate books.
+		const tome2 = makeCandidate('Dune', { isbn: '9780441013593', authors: ['Frank Herbert'] });
+		const tome4 = makeCandidate('Dune', { isbn: '9780441013609', authors: ['Frank Herbert'] });
+		expect(candidateKey(tome2)).not.toBe(candidateKey(tome4));
+	});
+
 	it('never merges a 979-prefix ISBN-13 with an ISBN-10-derived key', () => {
 		const isbn979 = '9791234567896';
 		const isbn10 = '0441013597';
@@ -118,6 +126,22 @@ describe('basketCandidateKey', () => {
 
 		expect(basketCandidateKey(a)).toBe(basketCandidateKey(b));
 	});
+
+	it('keeps same-title candidates with different ISBNs on different basket keys', () => {
+		// Both may sit in the basket at once; only equal keys dedup.
+		const a = makeCandidate('Dune', { isbn: '9780441013593', authors: ['Frank Herbert'] });
+		const b = makeCandidate('Dune', { isbn: '9780441013609', authors: ['Frank Herbert'] });
+
+		expect(basketCandidateKey(a)).not.toBe(basketCandidateKey(b));
+	});
+
+	it('dedups an ISBN-less candidate against the library book candidate by the title key', () => {
+		const a = makeCandidate('Dune', { authors: ['Frank Herbert'], source: 'open_library' });
+		const b = makeCandidate('dune', { authors: ['Frank Herbert'], source: 'hardcover' });
+
+		expect(basketCandidateKey(a)).toBe(basketCandidateKey(b));
+		expect(basketCandidateKey(a)).toBe('ta:dune|frank herbert');
+	});
 });
 
 describe('groupCandidates', () => {
@@ -137,6 +161,42 @@ describe('groupCandidates', () => {
 		const groups = groupCandidates([a, b]);
 
 		expect(groups).toHaveLength(2);
+	});
+
+	it('groups an ISBN-10 and its ISBN-13 form into one group', () => {
+		const a = makeCandidate('Dune', { isbn: '0441013597', source: 'open_library' });
+		const b = makeCandidate('Dune', { isbn: '9780441013593', source: 'hardcover' });
+		const groups = groupCandidates([a, b]);
+
+		expect(groups).toHaveLength(1);
+		expect(groups[0].variants).toHaveLength(2);
+	});
+
+	it('groups no-ISBN candidates by normalized title plus sorted authors', () => {
+		const a = makeCandidate('DUNE', { authors: ['Frank Herbert'] });
+		const b = makeCandidate('dune', { authors: ['Frank Herbert'], source: 'hardcover' });
+		const groups = groupCandidates([a, b]);
+
+		expect(groups).toHaveLength(1);
+		expect(groups[0].key).toBe('ta:dune|frank herbert');
+	});
+
+	it('groups same-ISBN candidates regardless of subtitle', () => {
+		// Anti-drift pin for issue #154: the subtitle is not part of any key.
+		const a = makeCandidate('Dune', { isbn: '9780441013593', subtitle: null });
+		const b = makeCandidate('Dune', { isbn: '9780441013593', subtitle: 'The Tenant of Dominance' });
+
+		expect(candidateKey(a)).toBe(candidateKey(b));
+		expect(basketCandidateKey(a)).toBe(basketCandidateKey(b));
+		expect(groupCandidates([a, b])).toHaveLength(1);
+	});
+
+	it('groups no-ISBN candidates regardless of subtitle', () => {
+		const a = makeCandidate('Dune', { authors: ['Frank Herbert'], subtitle: null });
+		const b = makeCandidate('Dune', { authors: ['Frank Herbert'], subtitle: 'The Vanished Ships' });
+
+		expect(candidateKey(a)).toBe(candidateKey(b));
+		expect(groupCandidates([a, b])).toHaveLength(1);
 	});
 
 	it('uses first available cover as group cover', () => {

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte';
 import ImportSearch from './ImportSearch.svelte';
 import { api } from '#lib/api.js';
-import type { BasketItem, BookImportCandidate, SearchStage } from '#lib/types.js';
+import type { BasketItem, Book, BookImportCandidate, SearchStage } from '#lib/types.js';
 
 const mockSearchStream = vi.fn();
 const mockImportBook = vi.fn();
@@ -894,6 +894,523 @@ describe('ImportSearch', () => {
 			await waitFor(() => {
 				expect(onImport).toHaveBeenCalledTimes(1);
 			});
+		});
+	});
+
+	describe('already imported marker, issue #154 verdict tiers', () => {
+		// Only a canonical ISBN match hard-blocks. An exact-string ISBN match is
+		// what the backend refuses with a 409; the UI also hard-blocks canonical
+		// cross-form (ISBN-10 vs ISBN-13) matches, stricter than that plain-text
+		// check. A title-and-author match alone is an advisory warning with
+		// enabled buttons, restoring the rule .plan/14 specified.
+		const LIBRARY_ISBN = '9780441013593';
+
+		function libraryBook(isbn: string | null): Book {
+			return {
+				id: 1,
+				title: 'Dune',
+				subtitle: null,
+				author: 'Frank Herbert',
+				authors: ['Frank Herbert'],
+				isbn,
+				cover_url: null,
+				publisher: null,
+				published_year: null,
+				page_count: null,
+				language: null,
+				tags: null,
+				notes: null,
+				blurb: null,
+				rating: null,
+				reading_status: 'want_to_read' as const,
+				acquisition_status: 'owned' as const,
+				medium: null,
+				date_added: '2024-01-01T00:00:00Z',
+				date_started: null,
+				date_finished: null
+			};
+		}
+
+		beforeEach(() => {
+			vi.mocked(api.books.list).mockResolvedValue({
+				books: [libraryBook(LIBRARY_ISBN)],
+				total: 1
+			});
+		});
+
+		function renderEnabled() {
+			// Preset possession so enabled/disabled states reflect the verdict only;
+			// happy-dom cannot drive bind:value on the select (see basket tests).
+			return render(ImportSearch, { props: { basket: [], acquisitionStatus: 'owned' } });
+		}
+
+		it('soft badges a candidate with a new ISBN whose title and authors match the library', async () => {
+			// The reporter's tome 4: its own ISBN, same series title and author.
+			const tome4 = candidate(1, 'Dune', {
+				isbn: '9780441019999',
+				authors: ['Frank Herbert']
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([tome4]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(screen.getByText('Possibly already imported')).toBeInTheDocument();
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled();
+			expect(screen.getByRole('button', { name: 'Add to Basket' })).toBeEnabled();
+		});
+
+		it('soft badges an ISBN-less candidate whose title and authors match the library', async () => {
+			const noIsbn = candidate(1, 'Dune', { isbn: null, authors: ['Frank Herbert'] });
+			mockSearchStream.mockImplementation(makeStreamFinishing([noIsbn]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(screen.getByText('Possibly already imported')).toBeInTheDocument();
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled();
+			expect(screen.getByRole('button', { name: 'Add to Basket' })).toBeEnabled();
+		});
+
+		it('soft badges a candidate with a new ISBN while the library book has no ISBN', async () => {
+			// Mixed case: the library row was catalogued without an ISBN. Plan 14
+			// Edge Case 3 decided the UI must not block it; only a warning may show.
+			vi.mocked(api.books.list).mockResolvedValue({
+				books: [libraryBook(null)],
+				total: 1
+			});
+			const tome = candidate(1, 'Dune', { isbn: '9780441019999', authors: ['Frank Herbert'] });
+			mockSearchStream.mockImplementation(makeStreamFinishing([tome]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(screen.getByText('Possibly already imported')).toBeInTheDocument();
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled();
+		});
+
+		it('hard blocks a candidate whose canonical ISBN is in the library', async () => {
+			const match = candidate(1, 'Dune', { isbn: LIBRARY_ISBN, authors: ['Frank Herbert'] });
+			mockSearchStream.mockImplementation(makeStreamFinishing([match]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(screen.getByText('Already imported')).toBeInTheDocument();
+			expect(screen.queryByText('Possibly already imported')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Imported' })).toBeDisabled();
+			expect(screen.getByRole('button', { name: 'Add to Basket' })).toBeDisabled();
+		});
+
+		it('hard blocks an ISBN-10 candidate against an ISBN-13 library entry', async () => {
+			const match = candidate(1, 'Dune', { isbn: '0441013597', authors: ['Frank Herbert'] });
+			mockSearchStream.mockImplementation(makeStreamFinishing([match]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(screen.getByText('Already imported')).toBeInTheDocument();
+			expect(screen.queryByText('Possibly already imported')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Imported' })).toBeDisabled();
+		});
+
+		it('does not badge the same title by a different author', async () => {
+			const other = candidate(1, 'Dune', {
+				isbn: '9780441019999',
+				authors: ['Patrick Leary']
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([other]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+			expect(screen.queryByText('Possibly already imported')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled();
+			expect(screen.getByRole('button', { name: 'Add to Basket' })).toBeEnabled();
+		});
+
+		it('gives identical title and authors with different subtitles the identical verdict', async () => {
+			// Anti-drift pin for issue #154: subtitle is not part of any duplicate
+			// rule. Two same-title same-author candidates with unrelated subtitles
+			// must land on the same tier, and that tier must be the advisory one.
+			const tome2 = {
+				...candidate(1, 'Dune', { isbn: '9780441019991', authors: ['Frank Herbert'] }),
+				subtitle: 'The Tenant'
+			};
+			const tome4 = {
+				...candidate(2, 'Dune', { isbn: '9780441019992', authors: ['Frank Herbert'] }),
+				subtitle: 'The Vanished'
+			};
+			mockSearchStream.mockImplementation(makeStreamFinishing([tome2, tome4]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getAllByText('Dune')).toHaveLength(2);
+			});
+			expect(screen.getAllByText('Possibly already imported')).toHaveLength(2);
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+		});
+
+		it('flips the imported ISBN group to hard while a third-ISBN twin stays advisory', async () => {
+			// markAsImported must feed the new verdict: importing the tome with the
+			// new ISBN hard-blocks its own group at once, and only its own group.
+			vi.mocked(api.books.list).mockResolvedValue({
+				books: [libraryBook('9780441013590')],
+				total: 1
+			});
+			const tome2 = candidate(1, 'Dune', { isbn: '9780441019999', authors: ['Frank Herbert'] });
+			const tome2hc = candidate(2, 'Dune', {
+				isbn: '9780441019999',
+				authors: ['Frank Herbert'],
+				source: 'hardcover'
+			});
+			const tome3 = candidate(3, 'Dune', { isbn: '9780441019998', authors: ['Frank Herbert'] });
+			mockImportBook.mockResolvedValue({
+				...libraryBook('9780441019999'),
+				id: 2
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([tome2, tome2hc, tome3]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getAllByText('Dune')).toHaveLength(2);
+			});
+			expect(screen.getAllByText('Possibly already imported')).toHaveLength(2);
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+
+			await fireEvent.click(screen.getAllByRole('button', { name: 'Add' })[0]);
+			await waitFor(() => {
+				expect(mockImportBook).toHaveBeenCalledTimes(1);
+			});
+
+			await waitFor(() => {
+				expect(screen.getByText('Already imported')).toBeInTheDocument();
+			});
+			expect(screen.getByRole('button', { name: 'Imported' })).toBeDisabled();
+			expect(screen.getAllByText('Possibly already imported')).toHaveLength(1);
+			expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled();
+		});
+
+		it('keeps the In basket state working for an advisory ISBN-less candidate', async () => {
+			// basketCandidateKey is untouched, so an ISBN-less candidate shares the
+			// ta: key with the library book's candidate and dedups in the basket.
+			const noIsbn = candidate(1, 'Dune', { isbn: null, authors: ['Frank Herbert'] });
+			mockSearchStream.mockImplementation(makeStreamFinishing([noIsbn]));
+			const existingItem: BasketItem = {
+				id: 'x',
+				candidate: noIsbn,
+				readingStatus: 'want_to_read',
+				acquisitionStatus: 'owned',
+				medium: null
+			};
+
+			render(ImportSearch, {
+				props: { basket: [existingItem], acquisitionStatus: 'owned' }
+			});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Dune')).toBeInTheDocument();
+			});
+			const basketButton = screen.getByRole('button', { name: 'In basket' });
+			expect(basketButton).toBeDisabled();
+			expect(screen.getByText('Possibly already imported')).toBeInTheDocument();
+			// The warning does not disable Import: the advisory tier is clickable.
+			expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled();
+		});
+
+		it('keeps two same-title different-ISBN candidates independently marked in the basket', async () => {
+			const a = candidate(1, 'Dune', { isbn: '9780441019991', authors: ['Frank Herbert'] });
+			const b = candidate(2, 'Dune', { isbn: '9780441019992', authors: ['Frank Herbert'] });
+			mockSearchStream.mockImplementation(makeStreamFinishing([a, b]));
+			const basket: BasketItem[] = [
+				{ id: 'x1', candidate: a, readingStatus: 'want_to_read', acquisitionStatus: 'owned', medium: null },
+				{ id: 'x2', candidate: b, readingStatus: 'want_to_read', acquisitionStatus: 'owned', medium: null }
+			];
+
+			render(ImportSearch, { props: { basket, acquisitionStatus: 'owned' } });
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getAllByText('Dune')).toHaveLength(2);
+			});
+			expect(screen.getAllByRole('button', { name: 'In basket' })).toHaveLength(2);
+		});
+
+		it('badges the expanded variant rows of an advisory group', async () => {
+			// The expanded edition rows carry their own tier badges; they had no
+			// coverage at all before this test.
+			const ol = candidate(1, 'Dune', {
+				isbn: '9780441019999',
+				authors: ['Frank Herbert'],
+				source: 'open_library'
+			});
+			const hc = candidate(2, 'Dune', {
+				isbn: '9780441019999',
+				authors: ['Frank Herbert'],
+				source: 'hardcover'
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([ol, hc]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('2 results')).toBeInTheDocument();
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Show editions' }));
+			await waitFor(() => {
+				expect(screen.getByRole('button', { name: /^Hardcover/ })).toBeInTheDocument();
+			});
+
+			expect(screen.getByRole('button', { name: /^Open Library/ })).toHaveTextContent('Possibly already imported');
+			expect(screen.getByRole('button', { name: /^Hardcover/ })).toHaveTextContent('Possibly already imported');
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+		});
+
+		it('badges both editions of an ISBN group when only one variant matches the library', async () => {
+			// Issue #154 probe (ISBN 9782221285695): two providers describe one
+			// book with the same ISBN, but only the volume title matches the
+			// library while the series-title variant matches nothing. An edition
+			// group is one book, so the shared group verdict must badge every
+			// edition row, not just the variant whose own key hits.
+			const matching = candidate(1, 'Dune', {
+				isbn: '9780441019999',
+				authors: ['Frank Herbert'],
+				source: 'open_library'
+			});
+			const foreign = candidate(2, 'Les Mystères d\'Eversand', {
+				isbn: '9780441019999',
+				authors: ['Dixen, Victor'],
+				source: 'hardcover'
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([matching, foreign]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('2 results')).toBeInTheDocument();
+			});
+			// Group badge only, before expanding.
+			expect(screen.getAllByText('Possibly already imported')).toHaveLength(1);
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled();
+			expect(screen.getByRole('button', { name: 'Add to Basket' })).toBeEnabled();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Show editions' }));
+			await waitFor(() => {
+				expect(screen.getByRole('button', { name: /^Hardcover/ })).toBeInTheDocument();
+			});
+			expect(screen.getByRole('button', { name: /^Open Library/ })).toHaveTextContent('Possibly already imported');
+			expect(screen.getByRole('button', { name: /^Hardcover/ })).toHaveTextContent('Possibly already imported');
+			// One group badge plus both edition rows, and never a hard badge.
+			expect(screen.getAllByText('Possibly already imported')).toHaveLength(3);
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+		});
+
+		it('badges both editions regardless of which variant position matches the library', async () => {
+			// Mirror of the pair above with the non-matching variant first in the
+			// stream array, so the assertions cannot depend on order.
+			const foreign = candidate(1, 'Les Mystères d\'Eversand', {
+				isbn: '9780441019999',
+				authors: ['Dixen, Victor'],
+				source: 'open_library'
+			});
+			const matching = candidate(2, 'Dune', {
+				isbn: '9780441019999',
+				authors: ['Frank Herbert'],
+				source: 'hardcover'
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([foreign, matching]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('2 results')).toBeInTheDocument();
+			});
+			expect(screen.getAllByText('Possibly already imported')).toHaveLength(1);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Show editions' }));
+			await waitFor(() => {
+				expect(screen.getByRole('button', { name: /^Hardcover/ })).toBeInTheDocument();
+			});
+			expect(screen.getByRole('button', { name: /^Open Library/ })).toHaveTextContent('Possibly already imported');
+			expect(screen.getByRole('button', { name: /^Hardcover/ })).toHaveTextContent('Possibly already imported');
+			expect(screen.getAllByText('Possibly already imported')).toHaveLength(3);
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+		});
+
+		it('hard-badges every variant of a group whose ISBN is in the library, whatever the titles say', async () => {
+			// Group-level tier order (hard half): once the shared canonical ISBN is
+			// in the library, imported wins over every softer verdict, on the group
+			// and on each variant row.
+			const matching = candidate(1, 'Dune', {
+				isbn: LIBRARY_ISBN,
+				authors: ['Frank Herbert'],
+				source: 'open_library'
+			});
+			const foreign = candidate(2, 'Der Wüstenplanet', {
+				isbn: LIBRARY_ISBN,
+				authors: ['Frank Herbert'],
+				source: 'hardcover'
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([matching, foreign]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('2 results')).toBeInTheDocument();
+			});
+			expect(screen.getByText('Already imported')).toBeInTheDocument();
+			expect(screen.queryByText('Possibly already imported')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Imported' })).toBeDisabled();
+			expect(screen.getByRole('button', { name: 'Add to Basket' })).toBeDisabled();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Show editions' }));
+			await waitFor(() => {
+				expect(screen.getByRole('button', { name: /^Hardcover/ })).toBeInTheDocument();
+			});
+			expect(screen.getByRole('button', { name: /^Open Library/ })).toHaveTextContent('Already imported');
+			expect(screen.getByRole('button', { name: /^Hardcover/ })).toHaveTextContent('Already imported');
+		});
+
+		it('stamps the group verdict on the basket item when the selected variant matches nothing', async () => {
+			// Regression pin for the group-to-basket stamp in addSelectedToBasket:
+			// the item carries the group's verdict, not the selected variant's own.
+			// Reverting the stamp to the selected candidate's own verdict fails
+			// this test, which no other basket test can: they all use
+			// single-variant groups where the two verdicts coincide.
+			const foreign = candidate(1, 'Les Mystères d\'Eversand', {
+				isbn: '9780441019999',
+				authors: ['Dixen, Victor'],
+				source: 'open_library'
+			});
+			const matching = candidate(2, 'Dune', {
+				isbn: '9780441019999',
+				authors: ['Frank Herbert'],
+				source: 'hardcover'
+			});
+			const added: BasketItem[] = [];
+			mockSearchStream.mockImplementation(makeStreamFinishing([foreign, matching]));
+
+			render(ImportSearch, {
+				props: {
+					basket: [],
+					acquisitionStatus: 'owned',
+					onAddToBasket: (item: BasketItem) => added.push(item)
+				}
+			});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('2 results')).toBeInTheDocument();
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Show editions' }));
+			await waitFor(() => {
+				expect(screen.getByRole('button', { name: /^Open Library/ })).toBeInTheDocument();
+			});
+			// Select the variant whose own title and authors match nothing.
+			await fireEvent.click(screen.getByRole('button', { name: /^Open Library/ }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Add to Basket' }));
+
+			expect(added).toHaveLength(1);
+			expect(added[0].candidate.title).toBe('Les Mystères d\'Eversand');
+			expect(added[0].possiblyAlreadyImported).toBe(true);
+		});
+
+		it('stamps possiblyAlreadyImported false for a group that matches nothing', async () => {
+			const unrelated = candidate(1, 'Foundation', {
+				isbn: '9780441019998',
+				authors: ['Isaac Asimov']
+			});
+			const added: BasketItem[] = [];
+			mockSearchStream.mockImplementation(makeStreamFinishing([unrelated]));
+
+			render(ImportSearch, {
+				props: {
+					basket: [],
+					acquisitionStatus: 'owned',
+					onAddToBasket: (item: BasketItem) => added.push(item)
+				}
+			});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Foundation')).toBeInTheDocument();
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Add to Basket' }));
+
+			expect(added).toHaveLength(1);
+			expect(added[0].possiblyAlreadyImported).toBe(false);
+		});
+
+		it('flips only the imported ISBN group to hard when the library started empty', async () => {
+			// Empty-library markAsImported: the title-author half of the sets must
+			// feed only the advisory tier; the hard tier is reserved for the exact
+			// ISBN, so the third-ISBN twin moves from clear to soft, never hard.
+			vi.mocked(api.books.list).mockResolvedValue({ books: [], total: 0 });
+			const tome2 = candidate(1, 'Dune', { isbn: '9780441019999', authors: ['Frank Herbert'] });
+			const tome2hc = candidate(2, 'Dune', {
+				isbn: '9780441019999',
+				authors: ['Frank Herbert'],
+				source: 'hardcover'
+			});
+			const tome3 = candidate(3, 'Dune', { isbn: '9780441019998', authors: ['Frank Herbert'] });
+			mockImportBook.mockResolvedValue({
+				...libraryBook('9780441019999'),
+				id: 1
+			});
+			mockSearchStream.mockImplementation(makeStreamFinishing([tome2, tome2hc, tome3]));
+
+			renderEnabled();
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getAllByText('Dune')).toHaveLength(2);
+			});
+			expect(screen.queryByText('Already imported')).not.toBeInTheDocument();
+			expect(screen.queryByText('Possibly already imported')).not.toBeInTheDocument();
+
+			await fireEvent.click(screen.getAllByRole('button', { name: 'Add' })[0]);
+			await waitFor(() => {
+				expect(mockImportBook).toHaveBeenCalledTimes(1);
+			});
+
+			await waitFor(() => {
+				expect(screen.getByText('Already imported')).toBeInTheDocument();
+			});
+			expect(screen.getByRole('button', { name: 'Imported' })).toBeDisabled();
+			expect(screen.getAllByText('Possibly already imported')).toHaveLength(1);
+			expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled();
 		});
 	});
 });

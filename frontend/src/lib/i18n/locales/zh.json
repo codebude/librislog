@@ -310,6 +310,7 @@
     "noResultsYet": "暂无结果",
     "noBooksFound": "未找到图书",
     "alreadyImported": "已导入",
+    "possiblyAlreadyImported": "可能已导入",
     "imported": "已导入",
     "googleToo": "同时搜索 Google Books",
     "googleSearching": "正在搜索 Google Books...",
