@@ -577,6 +577,11 @@ def test_import_book_creates_entry(client: TestClient) -> None:
     payload = {
         "candidate": {
             "title": "Dune",
+            # The subtitle is the one field Open Library only reports when the search
+            # asked for it, so this is the round trip that proves an imported
+            # candidate's subtitle is stored on the book rather than dropped at the
+            # candidate.
+            "subtitle": "A Novel",
             "author": "Frank Herbert",
             "isbn": "9780441013593",
             "cover_url": "https://covers.openlibrary.org/b/id/11481354-M.jpg",
@@ -593,6 +598,7 @@ def test_import_book_creates_entry(client: TestClient) -> None:
     assert resp.status_code == 201
     data = resp.json()
     assert data["title"] == "Dune"
+    assert data["subtitle"] == "A Novel"
     assert data["isbn"] == "9780441013593"
     assert data["language"] == "EN"
     assert data["reading_status"] == "want_to_read"

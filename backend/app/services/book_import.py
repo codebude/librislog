@@ -554,13 +554,13 @@ async def _search_open_library(
     if search_type == "isbn":
         params: dict = {
             "q": f"isbn:{query}",
-            "fields": "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,subject,cover_i,language",
+            "fields": "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,subject,cover_i,language,subtitle",
             "limit": 5,
         }
     else:
         params = {
             "q": query,
-            "fields": "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,subject,cover_i,language",
+            "fields": "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,subject,cover_i,language,subtitle",
             "limit": 10,
         }
 
