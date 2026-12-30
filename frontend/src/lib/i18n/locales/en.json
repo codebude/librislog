@@ -310,6 +310,8 @@
     "noResultsYet": "No results yet",
     "noBooksFound": "No books found",
     "alreadyImported": "Already imported",
+    "possiblyAlreadyImported": "Possibly already imported",
+    "checkUnavailable": "The already-imported check could not be loaded.",
     "imported": "Imported",
     "googleToo": "Search Google Books too",
     "googleSearching": "Searching Google Books...",

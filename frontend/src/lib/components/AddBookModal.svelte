@@ -1,6 +1,7 @@
 	<script lang="ts">
 	import type { AcquisitionStatus, BasketItem, Book, Medium, ReadingStatus } from '#lib/types.js';
 	import { api } from '#lib/api.js';
+	import { localizeError } from '#lib/errors.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
 	import ImportSearch from './ImportSearch.svelte';
@@ -131,13 +132,7 @@
 				} catch (e: unknown) {
 					remaining.push(item);
 					failed++;
-					const message =
-						e instanceof Error && e.message === 'error.isbnAlreadyExists'
-							? $_('error.isbnAlreadyExists')
-							: e instanceof Error
-								? e.message
-								: $_('import.importFailed');
-					toasts.add(message, 'error');
+					toasts.add(localizeError(e, $_, $_('import.importFailed')), 'error');
 				}
 			}
 
@@ -194,13 +189,7 @@
 			open = false;
 			reset();
 		} catch (e: unknown) {
-			const message =
-				e instanceof Error && e.message === 'error.isbnAlreadyExists'
-					? $_('error.isbnAlreadyExists')
-					: e instanceof Error
-						? e.message
-						: $_('addModal.failedAdd');
-			toasts.add(message, 'error');
+			toasts.add(localizeError(e, $_, $_('addModal.failedAdd')), 'error');
 		} finally {
 			submitting = false;
 		}

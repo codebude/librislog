@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { BasketItem } from '#lib/types.js';
 	import { _ } from '#lib/i18n/index.js';
-	import { X, ShoppingBasket } from '@lucide/svelte';
+	import { X, ShoppingBasket, TriangleAlert } from '@lucide/svelte';
 	import { formatAuthors } from '#lib/utils/authors.js';
 
 	let {
@@ -76,6 +76,9 @@
 							<span class="badge badge-ghost badge-xs">{acquisitionLabel(item.acquisitionStatus)}</span>
 							{#if item.medium}
 								<span class="badge badge-ghost badge-xs">{mediumLabel(item.medium)}</span>
+							{/if}
+							{#if item.possiblyAlreadyImported}
+								<span class="badge badge-warning badge-outline badge-xs h-auto gap-1"><TriangleAlert class="w-3 h-3 shrink-0" />{$_('import.possiblyAlreadyImported')}</span>
 							{/if}
 						</div>
 					</div>

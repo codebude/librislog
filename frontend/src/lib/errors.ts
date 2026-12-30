@@ -1,3 +1,8 @@
+// Maintenance contract: the two tables below match the backend's error
+// sentences as plain text. When the backend rewords a message or adds a new
+// one that the UI should translate, add or fix the entry here and pin the
+// exact sentence in frontend/src/lib/errors.test.ts. A miss fails open: the
+// user sees the raw server text instead of a translation, nothing breaks.
 const BACKEND_ERROR_MAP: Record<string, string> = {
 	'Email already registered': 'error.emailAlreadyRegistered',
 	'User not found': 'error.userNotFound',
@@ -21,12 +26,27 @@ const BACKEND_ERROR_MAP: Record<string, string> = {
 
 const BACKEND_ERROR_REGEX: [RegExp, string, string[]][] = [
 	[/^At most (\d+) books can be updated at once$/, 'error.tooManyBooksSelected', ['max']],
+	[
+		// The import pre-check (app/routers/import_.py) embeds the candidate ISBN
+		// and the internal row id; both are dropped in favour of the shared
+		// conflict sentence. Matched on the sentence shape, not the HTTP status,
+		// because the backend answers 409 for non-ISBN conflicts elsewhere. The
+		// ISBN slot is `.+` (not `\S+`) because the endpoint interpolates the
+		// submitted string unvalidated, which can contain whitespace.
+		/^A book with ISBN .+ already exists \(id=\d+\)\.$/,
+		'error.isbnAlreadyExists',
+		[]
+	]
 ];
 
 type TranslationValue = string | number | boolean | Date | null | undefined;
 
 export function localizeBackendError(err: unknown): { id: string; values?: Record<string, TranslationValue> } {
-	if (err instanceof Error) {
+	// api.ts assigns the backend `detail` verbatim, and FastAPI returns
+	// array-shaped details for Pydantic validation errors, so Error.message is
+	// not necessarily a string here. Anything non-string is unknowable and
+	// falls through to the caller's fallback.
+	if (err instanceof Error && typeof err.message === 'string') {
 		if (err.message.startsWith('error.')) {
 			return { id: err.message };
 		}
@@ -37,6 +57,9 @@ export function localizeBackendError(err: unknown): { id: string; values?: Recor
 		for (const [pattern, key, names] of BACKEND_ERROR_REGEX) {
 			const match = err.message.match(pattern);
 			if (match) {
+				if (names.length === 0) {
+					return { id: key };
+				}
 				const values: Record<string, TranslationValue> = {};
 				for (let i = 0; i < names.length; i++) {
 					values[names[i]] = match[i + 1];

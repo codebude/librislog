@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import type { AcquisitionStatus, Book, BookMetadataPatch, Medium, ReadingStatus } from '#lib/types.js';
 	import { api } from '#lib/api.js';
+	import { localizeError } from '#lib/errors.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
 	import { formatDate, fromDateInputValue, toDateInputValue, today as tzToday } from '#lib/date.js';
@@ -394,20 +395,8 @@
 			onSave?.(updated);
 			open = false;
 		} catch (e: unknown) {
-			const message =
-				e instanceof Error && e.message === 'error.isbnAlreadyExists'
-					? $_('error.isbnAlreadyExists')
-					: e instanceof Error && e.message === 'error.dateInFuture'
-						? $_('error.dateInFuture')
-					: e instanceof Error && e.message === 'error.dateStartedAfterFinished'
-						? $_('error.dateStartedAfterFinished')
-					: e instanceof Error && e.message === 'error.dateFinishedRequiredForRead'
-						? $_('error.dateFinishedRequiredForRead')
-					: e instanceof Error
-						? e.message
-						: $_('common.actionFailed', { values: { action: $_('common.save') } });
 			toasts.add(
-				message,
+				localizeError(e, $_, $_('common.actionFailed', { values: { action: $_('common.save') } })),
 				'error'
 			);
 		} finally {

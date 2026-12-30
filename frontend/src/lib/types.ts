@@ -88,6 +88,11 @@ export interface BasketItem {
 	readingStatus: ReadingStatus;
 	acquisitionStatus: AcquisitionStatus;
 	medium: Medium | null;
+	/**
+	 * Advisory duplicate flag stamped when the item was added to the basket
+	 * (issue #154). Optional so items created without it show no badge.
+	 */
+	possiblyAlreadyImported?: boolean;
 }
 
 export interface CoverCandidate {
