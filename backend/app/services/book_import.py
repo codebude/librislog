@@ -57,6 +57,12 @@ INVENTAIRE_COVER_BASE_URL: str = "https://inventaire.io/img/entities"
 # client so a blocked LoC cannot hold up the whole search.
 _LOC_TIMEOUT_SECONDS: float = 5.0
 
+# BnF holds the only measured overrun in this repository: one Dublin Core
+# response came back in 10.83 seconds against the shared 10 second client budget,
+# while the other Dublin Core searches in that probe set answered in 1.4 to
+# 6.6 seconds. 15 seconds keeps a slow BnF answer instead of dropping it at the cutoff.
+_BNF_TIMEOUT_SECONDS: float = 15.0
+
 _USER_AGENT: str = "LibrisLog/1.0 (book import; +https://github.com/codebude/librislog)"
 
 GOOGLE_BOOKS_SEARCH_URL: str = "https://www.googleapis.com/books/v1/volumes"
@@ -1174,7 +1180,12 @@ async def _search_bnf(
     logger.debug("BnF request — url=%s params=%s", BNF_SRU_URL, params)
 
     try:
-        resp = await client.get(BNF_SRU_URL, params=params, headers={"User-Agent": _USER_AGENT})
+        resp = await client.get(
+            BNF_SRU_URL,
+            params=params,
+            headers={"User-Agent": _USER_AGENT},
+            timeout=_BNF_TIMEOUT_SECONDS,
+        )
         logger.debug("BnF response — status=%d body_size=%d bytes",
                      resp.status_code, len(resp.content))
         resp.raise_for_status()

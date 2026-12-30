@@ -2901,3 +2901,332 @@ def test_dnb_is_skipped_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     spec = next(s for s in bi._build_sources("") if s.stage == "dnb")
     assert spec.enabled() is False
     assert spec.display_name == "Deutsche Nationalbibliothek"
+
+
+# ── Open Library subtitle field ────────────────────────────────────────────────
+
+#: Every field Open Library is asked for. It only returns what the ``fields``
+#: parameter names, so a missing name here is a permanently empty column, and a
+#: dropped one is a silent regression in the candidates.
+OPEN_LIBRARY_REQUESTED_FIELDS: set[str] = {
+    "title",
+    "author_name",
+    "isbn",
+    "publisher",
+    "first_publish_year",
+    "number_of_pages_median",
+    "subject",
+    "cover_i",
+    "language",
+    "subtitle",
+}
+
+
+def _open_library_transport(seen: dict) -> httpx.MockTransport:
+    """Record the outgoing ``fields`` parameter and answer with no docs."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["fields"] = request.url.params.get("fields", "")
+        seen["limit"] = request.url.params.get("limit", "")
+        return httpx.Response(200, json={"docs": []})
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.parametrize(
+    ("query", "search_type", "expected_limit"),
+    [
+        ("9781234567897", "isbn", "5"),
+        ("Dune", "title", "10"),
+    ],
+)
+@pytest.mark.anyio
+async def test_search_open_library_requests_the_subtitle_field(
+    query: str, search_type: str, expected_limit: str
+) -> None:
+    """An unrequested field is always empty, whatever the docs would have carried."""
+    seen: dict = {}
+
+    async with httpx.AsyncClient(transport=_open_library_transport(seen)) as client:
+        await bi._search_open_library(query, search_type, client)
+
+    assert set(seen["fields"].split(",")) == OPEN_LIBRARY_REQUESTED_FIELDS
+    # The two branches differ only in query and limit, both unchanged here.
+    assert seen["limit"] == expected_limit
+
+
+@pytest.mark.parametrize(
+    ("doc", "expected"),
+    [
+        ({"title": "Dune", "subtitle": "The Saga of Dune"}, "The Saga of Dune"),
+        # No subtitle in the doc, and an empty one, both stay unset rather than
+        # becoming an empty string the import form would show.
+        ({"title": "Dune"}, None),
+        ({"title": "Dune", "subtitle": ""}, None),
+        # A whitespace-only subtitle is different: a non-empty string is truthy, so the
+        # mapper's `or None` keeps it and it would be stored as a blank subtitle. This
+        # row records what the code does today rather than what it ideally would, so
+        # trimming here stays a decision someone takes on purpose.
+        ({"title": "Dune", "subtitle": "   "}, "   "),
+    ],
+)
+def test_map_open_library_carries_the_subtitle(doc: dict, expected: str | None) -> None:
+    assert bi.map_open_library(doc).subtitle == expected
+
+
+# ── Per-source request timeouts ────────────────────────────────────────────────
+
+#: The timeout of the client these tests inject into the source search functions.
+#: The cases below that expect this value therefore prove one thing only: a source
+#: adds no ``timeout=`` of its own on top of the client it was handed. They cannot
+#: see the budget the production code asks httpx for, because that budget is not
+#: what they inject. That budget is pinned by
+#: ``test_the_production_clients_ask_httpx_for_ten_seconds`` and by
+#: ``test_the_import_router_clients_ask_httpx_for_ten_seconds``.
+INJECTED_CLIENT_TIMEOUT_SECONDS: float = 10.0
+
+# Retuning an import search budget: the production value is written at four sites that
+# must move together, backend/app/services/book_import.py:325 and :478 plus
+# backend/app/routers/import_.py:52 and :82, and the two pin tests named above. There
+# is no config setting for it. The constant just above is a test control value, not the
+# production budget.
+
+#: Registry stage (plus ``google_books``, the fallback that is not in
+#: ``_build_sources``) mapped to the search function behind it. The two differ in
+#: name for the Library of Congress, whose stage is ``library_of_congress`` while its
+#: function is ``_search_loc``, so the mapping is spelled out rather than derived.
+SOURCE_SEARCH_FUNCTIONS: dict[str, str] = {
+    "open_library": "_search_open_library",
+    "bnf": "_search_bnf",
+    "inventaire": "_search_inventaire",
+    "library_of_congress": "_search_loc",
+    "dnb": "_search_dnb",
+}
+
+#: One row per import source: the stage as ``_build_sources`` names it, the search
+#: type to send, and the effective timeout that source's request must carry. The two
+#: credentialed sources (Google Books, Hardcover) are reached with a dummy credential
+#: because neither searches without one.
+TIMEOUT_CASES: tuple[tuple[str, str, float], ...] = (
+    ("open_library", "title", INJECTED_CLIENT_TIMEOUT_SECONDS),
+    ("bnf", "title", 15.0),
+    ("inventaire", "isbn", INJECTED_CLIENT_TIMEOUT_SECONDS),
+    ("library_of_congress", "title", 5.0),
+    ("dnb", "title", INJECTED_CLIENT_TIMEOUT_SECONDS),
+    ("hardcover", "title", INJECTED_CLIENT_TIMEOUT_SECONDS),
+    ("google_books", "title", INJECTED_CLIENT_TIMEOUT_SECONDS),
+)
+
+
+def _timeout_recorder() -> tuple[list[dict], httpx.MockTransport]:
+    """Capture the effective timeout of each request, answering with empty results.
+
+    httpx writes the timeout it will really use into ``request.extensions``, so what
+    is recorded here distinguishes a per-request override from the injected client
+    default. Every answer is empty, which keeps the reach of the cases narrow on
+    purpose: a Google Books result list with volumes would go on to probe cover image
+    sizes, and that second family of requests is not what is being checked here.
+    """
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append({"url": str(request.url), "timeout": dict(request.extensions.get("timeout") or {})})
+        host = request.url.host or ""
+        if "openlibrary" in host or "googleapis" in host:
+            # One body serves both JSON sources.
+            return httpx.Response(200, json={"docs": [], "items": [], "totalItems": 0})
+        if "inventaire" in host:
+            return httpx.Response(200, json={})
+        if "hardcover" in host:
+            # A GraphQL search with no hits: one request, no book_mappings follow-up.
+            return httpx.Response(
+                200, json={"data": {"search": {"results": {"found": 0, "hits": []}}}}
+            )
+        return httpx.Response(200, text="<searchRetrieveResponse/>")
+
+    return seen, httpx.MockTransport(handler)
+
+
+@pytest.mark.parametrize("search_type", ["title", "isbn"])
+@pytest.mark.anyio
+async def test_search_bnf_uses_its_own_timeout(search_type: str) -> None:
+    """BnF needs more than the injected budget, or French results are dropped."""
+    seen, transport = _timeout_recorder()
+
+    async with httpx.AsyncClient(
+        transport=transport, timeout=INJECTED_CLIENT_TIMEOUT_SECONDS
+    ) as client:
+        await bi._search_bnf(
+            "9782070612508" if search_type == "isbn" else "L'heure du Sud",
+            search_type,
+            client,
+        )
+
+    assert len(seen) == 1, "exactly one BnF request should be issued"
+    assert seen[0]["url"].startswith(bi.BNF_SRU_URL)
+    # The mutation this catches is the ``timeout=_BNF_TIMEOUT_SECONDS`` kwarg being
+    # deleted from the BnF request: the effective timeout then falls back to the
+    # client's, and this assertion sees it. Checking the constant as well would detect
+    # nothing extra, since a deleted kwarg leaves the constant untouched at 15.0.
+    assert seen[0]["timeout"] == {key: 15.0 for key in ("connect", "read", "write", "pool")}
+
+
+@pytest.mark.parametrize(("stage", "search_type", "expected_seconds"), list(TIMEOUT_CASES))
+@pytest.mark.anyio
+async def test_only_bnf_and_loc_override_the_injected_client_timeout(
+    stage: str, search_type: str, expected_seconds: float
+) -> None:
+    """The two sources with a stated reason to differ are the only two that do.
+
+    What a case proves is that the source issues its search request with no
+    ``timeout=`` of its own, so it carries the injected client's default. Only the
+    search request of each source is covered: the answers here are empty, so a
+    follow-up request family such as the Google Books cover probe never fires.
+    """
+    seen, transport = _timeout_recorder()
+    query = "9782070612508" if search_type == "isbn" else "Dune"
+
+    async with httpx.AsyncClient(
+        transport=transport, timeout=INJECTED_CLIENT_TIMEOUT_SECONDS
+    ) as client:
+        if stage == "google_books":
+            await bi._search_google_books(query, search_type, "dummy-key", client)
+        elif stage == "hardcover":
+            await bi._search_hardcover(query, search_type, "dummy-token", client)
+        else:
+            await getattr(bi, SOURCE_SEARCH_FUNCTIONS[stage])(query, search_type, client)
+
+    assert len(seen) == 1, f"{stage} should issue exactly one request"
+    assert seen[0]["timeout"] == {
+        key: expected_seconds for key in ("connect", "read", "write", "pool")
+    }
+
+
+def test_the_timeout_cases_cover_every_import_source() -> None:
+    """A new import source must join ``TIMEOUT_CASES`` rather than escape this guard."""
+    covered = {stage for stage, _, _ in TIMEOUT_CASES}
+    registered = {spec.stage for spec in bi._build_sources("dummy-token")}
+    assert covered == registered | {"google_books"}
+
+
+#: The kwargs every production shared-client site passes today, exactly ``timeout``
+#: and ``headers``: backend/app/services/book_import.py:325 and :478, and
+#: backend/app/routers/import_.py:52 and :82. The assertion below enforces that shape
+#: because a client built with extra machinery (``event_hooks``, ``transport``,
+#: ``mounts``, ``limits``, ``proxy``) is no longer the plain shared client whose budget
+#: this test is about, and a budget routed through one of those knobs, an event hook
+#: rewriting the read leg for instance, is invisible to an assertion on the timeout
+#: kwarg alone.
+SHARED_CLIENT_KWARG_NAMES: set[str] = {"timeout", "headers"}
+
+#: The four legs an httpx timeout resolves to, compared individually.
+TIMEOUT_LEG_NAMES: tuple[str, ...] = ("connect", "read", "write", "pool")
+
+
+def _client_construction_recorder() -> tuple[list[dict], type[httpx.AsyncClient]]:
+    """Record the position args and kwargs of every client built while installed."""
+    constructions: list[dict] = []
+
+    class _RecordingClient(httpx.AsyncClient):
+        def __init__(self, *args, **kwargs) -> None:
+            constructions.append({"args": args, "kwargs": dict(kwargs)})
+            super().__init__(*args, **kwargs)
+
+    return constructions, _RecordingClient
+
+
+def _assert_one_plain_ten_second_client(constructions: list[dict], label: str) -> None:
+    """Assert the clients recorded since the last mark are one plain 10 second build.
+
+    ``label`` names the call those constructions are attributed to, so a client built
+    somewhere else cannot stand in for the one this step was about. The timeout is read
+    through ``httpx.Timeout(...).as_dict()`` on purpose: the semantically identical
+    ``httpx.Timeout(10.0)`` then passes, while a timeout whose legs differ does not. Per
+    leg budgets are a different policy from one shared budget, so changing to one has to
+    fail here and be decided on rather than slip through.
+    """
+    assert len(constructions) == 1, (
+        f"{label} should build exactly one client, saw {len(constructions)}"
+    )
+    (construction,) = constructions
+    assert construction["args"] == ()
+    assert set(construction["kwargs"]) == SHARED_CLIENT_KWARG_NAMES
+    legs = httpx.Timeout(construction["kwargs"]["timeout"]).as_dict()
+    assert legs == {name: 10.0 for name in TIMEOUT_LEG_NAMES}
+
+
+@pytest.mark.anyio
+async def test_the_production_clients_ask_httpx_for_ten_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pin the shared budget ``search`` and ``search_with_progress`` hand httpx.
+
+    Expecting the value from a constant the code also reads would be a tautology: the
+    mutation of turning every shared ``timeout=10.0`` into ``timeout=99.0`` would stay
+    green. Each call is therefore driven on its own and its own construction asserted,
+    and the construction is checked as a shape (args, kwargs names, every timeout leg)
+    rather than as one float.
+    """
+    constructions, recorder = _client_construction_recorder()
+    monkeypatch.setattr(httpx, "AsyncClient", recorder)
+    for name in (
+        "_search_open_library",
+        "_search_bnf",
+        "_search_inventaire",
+        "_search_loc",
+        "_search_dnb",
+        "_search_hardcover",
+        "_search_google_books",
+    ):
+        monkeypatch.setattr(bi, name, AsyncMock(return_value=[]))
+
+    await bi.search("Dune", "title", api_key="")
+    _assert_one_plain_ten_second_client(constructions[0:1], "search()")
+    after_search = len(constructions)
+
+    async for _ in bi.search_with_progress("Dune", "title", api_key=""):
+        pass
+    _assert_one_plain_ten_second_client(constructions[after_search:], "search_with_progress()")
+
+    # Attribution above says each call got its own client; this says nothing else built
+    # one behind their backs.
+    assert len(constructions) == 2, "only the two driven calls should build a client"
+
+
+@pytest.mark.anyio
+async def test_the_import_router_clients_ask_httpx_for_ten_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The two import endpoints build a client of their own, so pin those too.
+
+    The endpoint functions are called directly with a stand-in user, which keeps the
+    auth dependency and the database out of the way: neither endpoint's client is built
+    through HTTP or session scaffolding, only around the search call. The stream
+    endpoint builds its client inside its generator, so its construction is only
+    recorded once the response body is consumed.
+    """
+    from app.routers import import_ as import_router
+
+    constructions, recorder = _client_construction_recorder()
+    monkeypatch.setattr(httpx, "AsyncClient", recorder)
+    monkeypatch.setattr(bi, "search", AsyncMock(return_value=[]))
+
+    async def _no_progress_events(*_args, **_kwargs):
+        return
+        yield  # pragma: no cover - makes this an (empty) async generator
+
+    monkeypatch.setattr(bi, "search_with_progress", _no_progress_events)
+
+    user = MagicMock()
+    await import_router.search_books("Dune", "title", user)
+    _assert_one_plain_ten_second_client(constructions[0:1], "search_books()")
+    after_search = len(constructions)
+
+    response = await import_router.search_books_stream("Dune", "title", "auto", user)
+    async for _ in response.body_iterator:
+        pass
+    _assert_one_plain_ten_second_client(
+        constructions[after_search:], "search_books_stream() event generator"
+    )
+
+    assert len(constructions) == 2, "only the two endpoints should build a client"
