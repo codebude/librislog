@@ -130,7 +130,12 @@
 			if (s.stage === 'hardcover') return $_('import.sourceHardcoverSkipped');
 			return $_('import.sourceSkipped', { values: { source } });
 		}
-		if ('reason' in s) return $_('import.sourceBackendError', { values: { source } });
+		if ('reason' in s) {
+			if (s.reason === 'rate_limited') return $_('import.sourceRateLimited', { values: { source } });
+			if (s.reason === 'unreachable') return $_('import.sourceUnreachable', { values: { source } });
+			if (s.reason === 'unexpected_response') return $_('import.sourceUnexpectedResponse', { values: { source } });
+			return $_('import.sourceBackendError', { values: { source } });
+		}
 		return $_('import.resultCount', { values: { source, count: s.count } });
 	}
 

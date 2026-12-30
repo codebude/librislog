@@ -64,6 +64,22 @@ def test_source_backend_error_without_status() -> None:
     assert exc.status_code is None
 
 
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [
+        (429, "rate_limited"),
+        (None, "unreachable"),
+        (500, "unexpected_response"),
+        (400, "unexpected_response"),
+    ],
+)
+def test_source_backend_error_has_a_machine_readable_reason(
+    status_code: int | None, expected: str
+) -> None:
+    exc = bi.SourceBackendError("bnf", status_code)
+    assert exc.reason == expected
+
+
 # ── _truncate_api_key ──────────────────────────────────────────────────────────
 
 def test_truncate_api_key_empty() -> None:
@@ -199,6 +215,39 @@ async def test_search_with_progress_general_exception(monkeypatch: pytest.Monkey
     async for e in bi.search_with_progress("query", "title"):
         events.append(e)
     assert any(e.get("stage") == "open_library" and e.get("status") == "error" for e in events)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [
+        (429, "rate_limited"),
+        (None, "unreachable"),
+        (503, "unexpected_response"),
+    ],
+)
+@pytest.mark.anyio
+async def test_search_with_progress_carries_the_source_failure_reason(
+    monkeypatch: pytest.MonkeyPatch, status_code: int | None, expected: str
+) -> None:
+    monkeypatch.setattr(
+        bi,
+        "_search_open_library",
+        AsyncMock(side_effect=bi.SourceBackendError("open_library", status_code)),
+    )
+    monkeypatch.setattr(bi, "_search_bnf", AsyncMock(return_value=[]))
+    monkeypatch.setattr(bi, "_search_inventaire", AsyncMock(return_value=[]))
+    monkeypatch.setattr(bi, "_search_loc", AsyncMock(return_value=[]))
+    monkeypatch.setattr(bi, "_search_dnb", AsyncMock(return_value=[]))
+
+    events = []
+    async for event in bi.search_with_progress("query", "title"):
+        events.append(event)
+
+    assert {
+        "stage": "open_library",
+        "status": "error",
+        "reason": expected,
+    } in events
 
 
 # ── search ─────────────────────────────────────────────────────────────────────
@@ -395,29 +444,25 @@ def test_map_open_library_minimal() -> None:
 
 @pytest.mark.anyio
 async def test_search_google_books_retry_then_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    responses = []
-    for i in range(2):
-        resp = MagicMock()
-        resp.status_code = 429
-        resp.content = b""
-        resp.is_success = False
-        responses.append(resp)
+    resp = MagicMock()
+    resp.status_code = 429
+    resp.content = b""
+    resp.is_success = False
     success_resp = MagicMock()
     success_resp.status_code = 200
     success_resp.content = b'{"items": []}'
     success_resp.is_success = True
     success_resp.json.return_value = {"items": []}
-    responses.append(success_resp)
 
     fake_client = AsyncMock()
-    fake_client.get.side_effect = responses
+    fake_client.get.side_effect = [resp, success_resp]
 
     # Patch asyncio.sleep to avoid actual delays
     monkeypatch.setattr(bi.asyncio, "sleep", AsyncMock())
 
     results = await bi._search_google_books("query", "title", "key", fake_client)
     assert results == []
-    assert fake_client.get.call_count == 3
+    assert fake_client.get.call_count == 2
 
 
 @pytest.mark.anyio
@@ -2002,6 +2047,269 @@ def test_sanitize_cql_term_removes_quotes_and_backslashes(raw: str) -> None:
     assert "\\" not in cleaned
 
 
+def _source_response(
+    status_code: int, retry_after: str | None = None
+) -> httpx.Response:
+    text = "<searchRetrieveResponse/>" if status_code == 200 else "unavailable"
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    return httpx.Response(
+        status_code,
+        text=text,
+        headers=headers,
+        request=httpx.Request("GET", "https://example.test"),
+    )
+
+
+def _source_success(source: str) -> httpx.Response:
+    if source == "google_books":
+        return httpx.Response(
+            200,
+            json={"items": []},
+            request=httpx.Request("GET", "https://example.test"),
+        )
+    return _source_response(200)
+
+
+async def _run_source_search(
+    source: str, client: AsyncMock
+) -> list[BookImportCandidate]:
+    if source == "google_books":
+        return await bi._search_google_books("Dune", "title", "key", client)
+    if source == "bnf":
+        return await bi._search_bnf("Dune", "title", client)
+    return await bi._search_dnb("Faust", "title", client)
+
+
+def _patch_retry_delays(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    sleep = AsyncMock()
+    monkeypatch.setattr(bi.asyncio, "sleep", sleep)
+    monkeypatch.setattr(bi.random, "uniform", lambda _start, _end: 0.0)
+    return sleep
+
+
+_RETRY_SOURCES = ("google_books", "bnf", "dnb")
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.parametrize(("retry_after", "expected"), [("7", 7), ("0", 0)])
+@pytest.mark.anyio
+async def test_retry_after_delta_seconds_replace_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    retry_after: str,
+    expected: int,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429, retry_after=retry_after),
+        _source_success(source),
+    ]
+
+    assert await _run_source_search(source, fake_client) == []
+
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(expected)
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_rate_limited_response_is_retried_once(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [_source_response(429) for _ in range(4)]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await _run_source_search(source, fake_client)
+
+    assert excinfo.value.reason == "rate_limited"
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_service_unavailable_keeps_existing_retry_budget(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [_source_response(503) for _ in range(4)]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await _run_source_search(source, fake_client)
+
+    assert excinfo.value.status_code == 503
+    assert fake_client.get.call_count == bi._MAX_RETRIES + 1
+    assert [call.args[0] for call in sleep.await_args_list] == [
+        bi._RETRY_BASE_DELAY * (2 ** attempt)
+        for attempt in range(bi._MAX_RETRIES)
+    ]
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_late_rate_limit_uses_current_response_budget(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(status) for status in (503, 429, 503, 503)
+    ]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await _run_source_search(source, fake_client)
+
+    assert fake_client.get.call_count == 2
+    assert excinfo.value.status_code == 429
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_early_rate_limit_keeps_global_retry_cap(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(status) for status in (429, 503, 503, 503)
+    ]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await _run_source_search(source, fake_client)
+
+    assert fake_client.get.call_count == 4
+    assert excinfo.value.status_code == 503
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_retry_after_is_capped(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429, retry_after="600"),
+        _source_success(source),
+    ]
+
+    assert await _run_source_search(source, fake_client) == []
+
+    sleep.assert_awaited_once_with(20.0)
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.parametrize(
+    "retry_after",
+    ["", "not-a-number", "Wed, 30 Dec 2026 23:59:59 GMT", "-1", "1.5"],
+)
+@pytest.mark.anyio
+async def test_invalid_retry_after_uses_computed_backoff(
+    monkeypatch: pytest.MonkeyPatch, source: str, retry_after: str
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429, retry_after=retry_after),
+        _source_success(source),
+    ]
+
+    assert await _run_source_search(source, fake_client) == []
+
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_retry_after_adds_no_jitter(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    jitter = MagicMock(return_value=0.25)
+    monkeypatch.setattr(bi.random, "uniform", jitter)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429, retry_after="7"),
+        _source_success(source),
+    ]
+
+    assert await _run_source_search(source, fake_client) == []
+
+    sleep.assert_awaited_once_with(7)
+    jitter.assert_not_called()
+
+
+@pytest.mark.parametrize("status_code", sorted(bi._RETRYABLE_STATUSES))
+@pytest.mark.anyio
+async def test_search_bnf_retries_retryable_status(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [_source_response(status_code), _source_response(200)]
+
+    results = await bi._search_bnf("Dune", "title", fake_client)
+
+    assert results == []
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.anyio
+async def test_search_bnf_retries_a_rate_limit_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429) for _ in range(bi._RATE_LIMIT_ATTEMPT_LIMIT)
+    ]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await bi._search_bnf("Dune", "title", fake_client)
+
+    assert excinfo.value.reason == "rate_limited"
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.anyio
+async def test_search_bnf_does_not_retry_a_non_retryable_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.return_value = _source_response(400)
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await bi._search_bnf("Dune", "title", fake_client)
+
+    assert excinfo.value.reason == "unexpected_response"
+    assert fake_client.get.call_count == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_search_bnf_raises_backend_error_on_transport_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = httpx.ConnectError("boom")
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await bi._search_bnf("Dune", "title", fake_client)
+
+    assert excinfo.value.source == "bnf"
+    assert excinfo.value.reason == "unreachable"
+    assert fake_client.get.call_count == 1
+    sleep.assert_not_awaited()
+
+
 @pytest.mark.anyio
 async def test_search_bnf_title_with_quotes_still_queries(monkeypatch: pytest.MonkeyPatch) -> None:
     """A quote in a title must not break the CQL query into a silent empty result."""
@@ -2849,8 +3157,62 @@ async def test_search_dnb_invalid_isbn_returns_no_request() -> None:
         assert await bi._search_dnb("not-an-isbn", "isbn", client) == []
 
 
+@pytest.mark.parametrize("status_code", sorted(bi._RETRYABLE_STATUSES))
 @pytest.mark.anyio
-async def test_search_dnb_raises_backend_error_on_http_status() -> None:
+async def test_search_dnb_retries_retryable_status(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [_source_response(status_code), _source_response(200)]
+
+    results = await bi._search_dnb("Faust", "title", fake_client)
+
+    assert results == []
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.anyio
+async def test_search_dnb_retries_a_rate_limit_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429) for _ in range(bi._RATE_LIMIT_ATTEMPT_LIMIT)
+    ]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await bi._search_dnb("Faust", "title", fake_client)
+
+    assert excinfo.value.reason == "rate_limited"
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.anyio
+async def test_search_dnb_does_not_retry_a_non_retryable_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.return_value = _source_response(400)
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await bi._search_dnb("Faust", "title", fake_client)
+
+    assert excinfo.value.reason == "unexpected_response"
+    assert fake_client.get.call_count == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_search_dnb_raises_backend_error_on_http_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_retry_delays(monkeypatch)
+
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(503, text="unavailable")
 
@@ -2872,6 +3234,7 @@ async def test_search_dnb_raises_backend_error_on_transport_failure() -> None:
             await bi._search_dnb("Faust", "title", client)
 
     assert excinfo.value.source == "dnb"
+    assert excinfo.value.reason == "unreachable"
 
 
 @pytest.mark.anyio

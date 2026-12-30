@@ -145,6 +145,67 @@ describe('ImportSearch', () => {
 			});
 		});
 
+		it('renders a distinct message for a rate limited source', async () => {
+			mockSearchStream.mockImplementation(
+				makeStreamWithStages([
+					{ stage: 'bnf', status: 'error', reason: 'rate_limited' }
+				])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('BnF rate limited the search (try again later)')).toBeInTheDocument();
+			});
+		});
+
+		it('renders a distinct message for an unreachable source', async () => {
+			mockSearchStream.mockImplementation(
+				makeStreamWithStages([
+					{ stage: 'bnf', status: 'error', reason: 'unreachable' }
+				])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('BnF could not be reached (connection failed)')).toBeInTheDocument();
+			});
+		});
+
+		it('renders a distinct message for an unexpected source response', async () => {
+			mockSearchStream.mockImplementation(
+				makeStreamWithStages([
+					{ stage: 'bnf', status: 'error', reason: 'unexpected_response' }
+				])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('BnF returned an unexpected response')).toBeInTheDocument();
+			});
+		});
+
+		it('keeps an empty result as a zero count instead of an error', async () => {
+			mockSearchStream.mockImplementation(
+				makeStreamWithStages([
+					{ stage: 'open_library', status: 'done', count: 0 }
+				])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Open Library - 0 results')).toBeInTheDocument();
+			});
+			expect(screen.queryByText(/Open Library.*(?:rate limited|could not be reached|unexpected response)/)).not.toBeInTheDocument();
+		});
+
 		it('shows a searching row for a source before its result arrives', async () => {
 			mockSearchStream.mockImplementation(
 				makeStreamWithStages([

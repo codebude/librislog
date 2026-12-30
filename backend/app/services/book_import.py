@@ -106,7 +106,40 @@ query BookMappingsQuery($where: book_mappings_bool_exp!) {
 # 5xx codes that are worth retrying (transient backend / rate-limit errors)
 _RETRYABLE_STATUSES: set[int] = {429, 500, 502, 503, 504}
 _MAX_RETRIES: int = 3
+_RATE_LIMIT_ATTEMPT_LIMIT: int = 2
 _RETRY_BASE_DELAY: float = 1.0
+_RETRY_AFTER_MAX_DELAY: float = 20.0
+
+
+def _retry_plan(response: httpx.Response, attempt: int) -> tuple[int, float] | None:
+    """Return the attempt budget and delay for a retry, if one is allowed."""
+    # Budgets follow the current response status, not attempts spent per status.
+    # So 503 then 429 stops at two requests, but 429 then three 503s reaches four.
+    if response.status_code not in _RETRYABLE_STATUSES:
+        return None
+    attempt_limit = (
+        _RATE_LIMIT_ATTEMPT_LIMIT
+        if response.status_code == 429
+        else _MAX_RETRIES + 1
+    )
+    if attempt + 1 >= attempt_limit:
+        return None
+
+    retry_after = response.headers.get("Retry-After")
+    # Only delta-seconds is supported. Empty, malformed and HTTP-date values fall
+    # back to exponential backoff; HTTP-date parsing is deliberately not attempted.
+    if isinstance(retry_after, str):
+        value = retry_after.strip()
+        if value.isascii() and value.isdigit():
+            significant = value.lstrip("0") or "0"
+            # Avoid converting an arbitrarily long header before applying the cap.
+            if len(significant) > len(str(int(_RETRY_AFTER_MAX_DELAY))):
+                return attempt_limit, _RETRY_AFTER_MAX_DELAY
+            return attempt_limit, min(float(int(significant)), _RETRY_AFTER_MAX_DELAY)
+
+    delay = _RETRY_BASE_DELAY * (2 ** attempt) + random.uniform(0, 0.25)
+    return attempt_limit, delay
+
 
 # Google Books imageLinks size keys in preference order (largest first)
 _COVER_SIZE_PREFERENCE: list[str] = ["extraLarge", "large", "medium", "small", "thumbnail", "smallThumbnail"]
@@ -126,6 +159,12 @@ class SourceBackendError(Exception):
     ) -> None:
         self.source = source
         self.status_code = status_code
+        if status_code == 429:
+            self.reason: Literal["rate_limited", "unreachable", "unexpected_response"] = "rate_limited"
+        elif status_code is None:
+            self.reason = "unreachable"
+        else:
+            self.reason = "unexpected_response"
         super().__init__(f"{source} backend error")
 
 
@@ -354,7 +393,7 @@ async def search_with_progress(
                     results = gb_results
                 except SourceBackendError as exc:
                     logger.warning("Google Books backend error for %r: status=%s", query, exc.status_code)
-                    yield {"stage": "google_books", "status": "error", "reason": "backend_error"}
+                    yield {"stage": "google_books", "status": "error", "reason": exc.reason}
         else:
             enabled_sources = [s for s in _build_sources(hardcover_api_token) if s.enabled()]
 
@@ -388,12 +427,12 @@ async def search_with_progress(
                             "%s backend error for %r: status=%s", spec.stage, query, exc.status_code
                         )
                         all_events[spec.stage].append(
-                            {"stage": spec.stage, "status": "error", "reason": "backend_error"}
+                            {"stage": spec.stage, "status": "error", "reason": exc.reason}
                         )
                     except Exception:
                         logger.exception("%s search error", spec.stage)
                         all_events[spec.stage].append(
-                            {"stage": spec.stage, "status": "error", "reason": "backend_error"}
+                            {"stage": spec.stage, "status": "error", "reason": "unexpected_response"}
                         )
 
                 await asyncio.gather(*[_run_source(s) for s in runnable])
@@ -440,7 +479,7 @@ async def search_with_progress(
                         results = gb_results
                     except SourceBackendError as exc:
                         logger.warning("Google Books backend error for %r: status=%s", query, exc.status_code)
-                        yield {"stage": "google_books", "status": "error", "reason": "backend_error"}
+                        yield {"stage": "google_books", "status": "error", "reason": exc.reason}
 
         yield {"stage": "complete", "results": [r.model_dump() for r in results]}
     except Exception as exc:
@@ -676,11 +715,12 @@ async def _search_google_books(
             logger.warning("Google Books request failed (attempt %d): %s", attempt + 1, exc)
             raise SourceBackendError("google_books") from exc
 
-        if resp.status_code in _RETRYABLE_STATUSES and attempt < _MAX_RETRIES:
-            delay = _RETRY_BASE_DELAY * (2 ** attempt) + random.uniform(0, 0.25)
+        retry_plan = _retry_plan(resp, attempt)
+        if retry_plan is not None:
+            attempt_limit, delay = retry_plan
             logger.warning(
-                "Google Books returned %d on attempt %d/%d — retrying in %.2fs",
-                resp.status_code, attempt + 1, _MAX_RETRIES + 1, delay,
+                "Google Books returned %d on attempt %d/%d, retrying in %.2fs",
+                resp.status_code, attempt + 1, attempt_limit, delay,
             )
             await asyncio.sleep(delay)
             continue
@@ -1179,22 +1219,47 @@ async def _search_bnf(
 
     logger.debug("BnF request — url=%s params=%s", BNF_SRU_URL, params)
 
-    try:
-        resp = await client.get(
-            BNF_SRU_URL,
-            params=params,
-            headers={"User-Agent": _USER_AGENT},
-            timeout=_BNF_TIMEOUT_SECONDS,
+    resp: httpx.Response | None = None
+    for attempt in range(_MAX_RETRIES + 1):
+        try:
+            resp = await client.get(
+                BNF_SRU_URL,
+                params=params,
+                headers={"User-Agent": _USER_AGENT},
+                timeout=_BNF_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("BnF request failed on attempt %d: %s", attempt + 1, exc)
+            raise SourceBackendError("bnf") from exc
+
+        logger.debug(
+            "BnF response: status=%d body_size=%d bytes (attempt %d)",
+            resp.status_code,
+            len(resp.content),
+            attempt + 1,
         )
-        logger.debug("BnF response — status=%d body_size=%d bytes",
-                     resp.status_code, len(resp.content))
+        retry_plan = _retry_plan(resp, attempt)
+        if retry_plan is not None:
+            attempt_limit, delay = retry_plan
+            logger.warning(
+                "BnF returned %d on attempt %d/%d, retrying in %.2fs",
+                resp.status_code,
+                attempt + 1,
+                attempt_limit,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            continue
+        break
+
+    if resp is None:
+        return []
+
+    try:
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
         logger.warning("BnF HTTP error: %s %s", exc.response.status_code, exc.response.text[:200])
         raise SourceBackendError("bnf", exc.response.status_code) from exc
-    except httpx.HTTPError as exc:
-        logger.warning("BnF request failed: %s", exc)
-        raise SourceBackendError("bnf") from exc
 
     candidates = map_bnf_response(resp.text)
     for c in candidates:
@@ -1951,17 +2016,46 @@ async def _search_dnb(
 
     logger.debug("DNB request — url=%s params=%s", DNB_SRU_URL, params)
 
+    resp: httpx.Response | None = None
+    for attempt in range(_MAX_RETRIES + 1):
+        try:
+            resp = await client.get(
+                DNB_SRU_URL,
+                params=params,
+                headers={"User-Agent": _USER_AGENT},
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("DNB request failed on attempt %d: %s", attempt + 1, exc)
+            raise SourceBackendError("dnb") from exc
+
+        logger.debug(
+            "DNB response: status=%d body_size=%d bytes (attempt %d)",
+            resp.status_code,
+            len(resp.content),
+            attempt + 1,
+        )
+        retry_plan = _retry_plan(resp, attempt)
+        if retry_plan is not None:
+            attempt_limit, delay = retry_plan
+            logger.warning(
+                "DNB returned %d on attempt %d/%d, retrying in %.2fs",
+                resp.status_code,
+                attempt + 1,
+                attempt_limit,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            continue
+        break
+
+    if resp is None:
+        return []
+
     try:
-        resp = await client.get(DNB_SRU_URL, params=params, headers={"User-Agent": _USER_AGENT})
-        logger.debug("DNB response — status=%d body_size=%d bytes",
-                     resp.status_code, len(resp.content))
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
         logger.warning("DNB HTTP error: %s %s", exc.response.status_code, exc.response.text[:200])
         raise SourceBackendError("dnb", exc.response.status_code) from exc
-    except httpx.HTTPError as exc:
-        logger.warning("DNB request failed: %s", exc)
-        raise SourceBackendError("dnb") from exc
 
     candidates = map_dnb_response(resp.text)
     for c in candidates:

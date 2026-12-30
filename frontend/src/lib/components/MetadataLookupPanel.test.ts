@@ -156,6 +156,21 @@ function settle() {
 	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+/** A stream that reports the given source stages and then finishes. */
+function streamWithStages(reported: SearchStage[]) {
+	return async function* (): AsyncGenerator<SearchStage> {
+		for (const stage of reported) yield stage;
+	};
+}
+
+/**
+ * A per source failure with an arbitrary reason string, for the case of a reason
+ * the frontend does not know. The union in types.ts cannot express it.
+ */
+function sourceFailure(stage: string, reason: string): SearchStage {
+	return { stage, status: 'error', reason } as unknown as SearchStage;
+}
+
 const EMPTY_FORM = {
 	isbn: '9780441013593',
 	currentPublisher: '',
@@ -173,6 +188,14 @@ async function openSearch(panelProps: Record<string, unknown>) {
 	const utils = render(MetadataLookupPanel, { props: panelProps });
 	await fireEvent.click(screen.getByRole('button', { name: 'Find missing metadata' }));
 	return utils;
+}
+
+/** The offered field rows in the order they are rendered, by row label. */
+function rowLabelOrder(): string[] {
+	return screen.getAllByRole('checkbox').map((box) => {
+		const label = box.closest('label')?.querySelector('.font-medium');
+		return (label?.textContent ?? '').trim();
+	});
 }
 
 describe('MetadataLookupPanel', () => {
@@ -225,6 +248,68 @@ describe('MetadataLookupPanel', () => {
 
 		await waitFor(() => expect(screen.getByText('Metadata search failed.')).toBeInTheDocument());
 		expect(mockToastsAdd).toHaveBeenCalledWith('HTTP 502', 'error');
+	});
+
+	describe('source failure reporting', () => {
+		it('renders a distinct message for a rate limited source', async () => {
+			mockSearchStream.mockImplementation(
+				streamWithStages([{ stage: 'bnf', status: 'error', reason: 'rate_limited' }])
+			);
+			await openSearch(props());
+
+			await waitFor(() =>
+				expect(
+					screen.getByText('BnF rate limited the search (try again later)')
+				).toBeInTheDocument()
+			);
+			expect(screen.queryByText(/BnF backend error/)).not.toBeInTheDocument();
+		});
+
+		it('renders a distinct message for an unreachable source', async () => {
+			mockSearchStream.mockImplementation(
+				streamWithStages([{ stage: 'bnf', status: 'error', reason: 'unreachable' }])
+			);
+			await openSearch(props());
+
+			await waitFor(() =>
+				expect(
+					screen.getByText('BnF could not be reached (connection failed)')
+				).toBeInTheDocument()
+			);
+			expect(screen.queryByText(/BnF backend error/)).not.toBeInTheDocument();
+		});
+
+		it('renders a distinct message for an unexpected source response', async () => {
+			mockSearchStream.mockImplementation(
+				streamWithStages([{ stage: 'bnf', status: 'error', reason: 'unexpected_response' }])
+			);
+			await openSearch(props());
+
+			await waitFor(() =>
+				expect(screen.getByText('BnF returned an unexpected response')).toBeInTheDocument()
+			);
+			expect(screen.queryByText(/BnF backend error/)).not.toBeInTheDocument();
+		});
+
+		it('keeps the generic backend error for a reason it does not know', async () => {
+			mockSearchStream.mockImplementation(
+				streamWithStages([
+					sourceFailure('bnf', 'dns_failure'),
+					sourceFailure('dnb', 'backend_error')
+				])
+			);
+			await openSearch(props());
+
+			await waitFor(() => {
+				expect(screen.getByText('BnF backend error (check backend logs)')).toBeInTheDocument();
+				expect(
+					screen.getByText('German National Library backend error (check backend logs)')
+				).toBeInTheDocument();
+			});
+			expect(
+				screen.queryByText(/rate limited the search|could not be reached|returned an unexpected response/)
+			).not.toBeInTheDocument();
+		});
 	});
 
 	it('cancels a running search', async () => {

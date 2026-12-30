@@ -613,7 +613,14 @@
 			if (stage.stage === 'hardcover') return $_('import.sourceHardcoverSkipped');
 			return $_('import.sourceSkipped', { values: { source } });
 		}
-		if ('reason' in stage) return $_('import.sourceBackendError', { values: { source } });
+		if ('reason' in stage) {
+			// The backend reports why a source failed; surface the concrete reason
+			// here too, so a rate limited source does not read as a backend fault.
+			if (stage.reason === 'rate_limited') return $_('import.sourceRateLimited', { values: { source } });
+			if (stage.reason === 'unreachable') return $_('import.sourceUnreachable', { values: { source } });
+			if (stage.reason === 'unexpected_response') return $_('import.sourceUnexpectedResponse', { values: { source } });
+			return $_('import.sourceBackendError', { values: { source } });
+		}
 		return $_('import.resultCount', { values: { source, count: stage.count } });
 	}
 

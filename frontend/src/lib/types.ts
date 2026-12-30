@@ -507,11 +507,17 @@ export type ImportSource =
 	| 'hardcover'
 	| 'google_books';
 
+export type ImportSourceErrorReason =
+	| 'backend_error'
+	| 'rate_limited'
+	| 'unreachable'
+	| 'unexpected_response';
+
 export type ImportSourceStage =
 	| { stage: ImportSource; status: 'searching' }
 	| { stage: ImportSource; status: 'done'; count: number }
 	| { stage: ImportSource; status: 'skipped'; reason: string }
-	| { stage: ImportSource; status: 'error'; reason: string };
+	| { stage: ImportSource; status: 'error'; reason: ImportSourceErrorReason };
 
 export type SearchStage =
 	| ImportSourceStage
