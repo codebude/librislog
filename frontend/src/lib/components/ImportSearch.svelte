@@ -130,7 +130,12 @@
 			if (s.stage === 'hardcover') return $_('import.sourceHardcoverSkipped');
 			return $_('import.sourceSkipped', { values: { source } });
 		}
-		if ('reason' in s) return $_('import.sourceBackendError', { values: { source } });
+		if ('reason' in s) {
+			if (s.reason === 'rate_limited') return $_('import.sourceRateLimited', { values: { source } });
+			if (s.reason === 'unreachable') return $_('import.sourceUnreachable', { values: { source } });
+			if (s.reason === 'unexpected_response') return $_('import.sourceUnexpectedResponse', { values: { source } });
+			return $_('import.sourceBackendError', { values: { source } });
+		}
 		return $_('import.resultCount', { values: { source, count: s.count } });
 	}
 
@@ -493,6 +498,14 @@
 							{#if selected.published_year}
 								<span>·</span>
 								<span>{selected.published_year}</span>
+							{/if}
+							{#if selected.series}
+								<span>·</span>
+								<span>{selected.series}</span>
+							{/if}
+							{#if selected.volume_number !== null && selected.volume_number !== undefined}
+								<span>·</span>
+								<span>{$_('book.volume')} {selected.volume_number}</span>
 							{/if}
 							{#if selected.language}
 								<span>·</span>

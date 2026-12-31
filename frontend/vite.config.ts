@@ -26,7 +26,7 @@ export default defineConfig({
 		environment: 'happy-dom',
 		globals: true,
 		setupFiles: ['./src/lib/test/setup.ts'],
-		include: ['src/**/*.{test,spec}.{js,ts}'],
+		include: ['src/**/*.{test,spec}.{js,ts}', 'e2e/fixtures/**/*.test.ts'],
 		coverage: {
 			provider: 'v8',
 			reporter: ['text', 'json'],

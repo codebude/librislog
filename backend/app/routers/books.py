@@ -220,7 +220,7 @@ def list_books(
         default=None,
         description=(
             "Search phrase. Use <field>:<value> to restrict a term to a single field "
-            "(author, publisher, title, tag, language, possession, medium, rating, notes, description). "
+            "(author, publisher, title, series, tag, language, possession, medium, rating, notes, description). "
             "The rating: prefix accepts exact values and comparisons (e.g. rating:>=4.5). "
             "Wrap multi-word values in double quotes (e.g. author:\"Marlen Haushofer\") and "
             "prefix any term with - to negate it (e.g. tag:cars -tag:audi)."
@@ -229,7 +229,7 @@ def list_books(
     has_cover: Optional[bool] = Query(default=None),
     tag: Optional[str] = Query(default=None, max_length=100, description="Only books carrying this exact tag"),
     exclude_tag: Optional[str] = Query(default=None, max_length=100, description="Only books without this exact tag"),
-    sort: Literal["title", "date_added", "date_started", "date_finished", "rating"] = Query(
+    sort: Literal["title", "date_added", "date_started", "date_finished", "rating", "series"] = Query(
         default="date_added"
     ),
     order: Literal["asc", "desc"] = Query(default="desc"),
@@ -267,9 +267,18 @@ def list_books(
         select(func.count()).select_from(base_statement.subquery())
     ).one()
 
+    series_sort_applied = False
     if smart_sort and status is not None:
         sort_col = STATUS_DEFAULT_SORT_COLUMN[status]
         sort_order = "desc"
+    elif sort == "series":
+        series_sort_applied = True
+        primary = col(Book.series).desc() if order == "desc" else col(Book.series).asc()
+        statement = base_statement.order_by(
+            primary.nullslast(),
+            col(Book.volume_number).asc().nullslast(),
+            col(Book.id).asc(),
+        ).offset(offset)
     elif sort == "rating":
         sort_col = Book.rating
         sort_order = order
@@ -286,11 +295,12 @@ def list_books(
         sort_col = Book.date_added
         sort_order = order
 
-    sort_expression = col(sort_col).desc() if sort_order == "desc" else col(sort_col).asc()
-    if sort_col in (Book.date_started, Book.date_finished):
-        sort_expression = sort_expression.nullslast()
+    if not series_sort_applied:
+        sort_expression = col(sort_col).desc() if sort_order == "desc" else col(sort_col).asc()
+        if sort_col in (Book.date_started, Book.date_finished):
+            sort_expression = sort_expression.nullslast()
 
-    statement = base_statement.order_by(sort_expression).offset(offset)
+        statement = base_statement.order_by(sort_expression).offset(offset)
     if limit is not None:
         statement = statement.limit(limit)
 

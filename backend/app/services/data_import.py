@@ -22,7 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
 from app.config import settings
-from app.models import AcquisitionStatus, Book, Medium, ReadingProgress, ReadingSession, ReadingStatus, User, normalize_medium_key, normalize_rating
+from app.models import AcquisitionStatus, Book, Medium, ReadingProgress, ReadingSession, ReadingStatus, SERIES_MAX_LENGTH, User, normalize_medium_key, normalize_rating
 from app.schemas import ImportFieldConfig
 from app.services.reading_sessions import create_initial_session
 
@@ -37,6 +37,8 @@ from app.services.isbn_utils import normalize_isbn
 BOOK_IMPORT_FIELDS: list[str] = [
     "title",
     "subtitle",
+    "series",
+    "volume_number",
     "authors",
     "isbn",
     "publisher",
@@ -62,6 +64,10 @@ _ALIASES: dict[str, str] = {
     "name": "title",
     "subtitle": "subtitle",
     "book subtitle": "subtitle",
+    "series": "series",
+    "volume": "volume_number",
+    "volume number": "volume_number",
+    "tome": "volume_number",
     "author": "authors",
     "authors": "authors",
     "author name": "authors",
@@ -489,6 +495,90 @@ def _parse_int(value: object, field: str) -> int | None:
         )
 
 
+def _parse_volume_number(value: object) -> int | None:
+    """Parse an optional series volume number from an import row.
+
+    The digits come from ``_parse_int``, so a decimal or a cell that is not a
+    number fails the row with the message a page count already gives. What is
+    added here is the owner's ruling on D8: a volume number is zero or higher.
+    The API refuses a negative one outright, and an import is the other way a
+    book comes into being, so refusing it here is what keeps that promise true of
+    every stored row rather than only of the rows typed into a form.
+
+    There is deliberately no size cap here, unlike the metadata-source readers in
+    ``book_import.py``, which refuse a digit run of more than nine characters. A
+    CSV or JSON cell is a number the person writing the file chose for this
+    column, the same kind of field a page count is, while a source's series
+    position is free text where a stray date or identifier drifts in. The two
+    readers therefore disagree about an obviously-not-a-volume number on purpose:
+    the file says what it says, and the bound that still applies to both is the
+    column's own type.
+    """
+    parsed = _parse_int(value, "volume_number")
+    if parsed is not None and parsed < 0:
+        raise ValueError(
+            _format_value_error(
+                field="volume_number",
+                expected="a whole number of zero or higher",
+                value=value,
+                hint="A volume number cannot be negative",
+            )
+        )
+    return parsed
+
+
+def _parse_series(value: object) -> str | None:
+    """Parse an optional series name from an import row, trimmed and bounded.
+
+    Trimmed here because an import writes the model directly, past the schema
+    validator that strips a name typed into the drawer or the API. Without it an
+    exported name that picked up a stray space would come back as a second,
+    slightly different series.
+
+    Refused with ``ValueError``, which fails the row the way an unreadable year
+    does: a value that is not text at all, which today means a JSON array (the
+    ``authors`` and ``tags`` targets take arrays, a series cannot hold one), an
+    object, or a set; and a name longer than the column. The import path writes the
+    model without a request schema in front of it, so this is where the bound every
+    other write path enforces has to live; without it a longer name passes the
+    simulation and the preview and only fails against the database, in the middle of
+    the write.
+
+    A scalar that is not text is not refused here, because it never arrives as one:
+    ``_mapped_row`` renders every non-container value with ``str`` on the way in, so
+    a JSON row whose series cell holds the number ``42`` stores the name ``"42"``.
+    That coercion is a decision rather than an oversight. A CSV cell is a string
+    whatever the exporter meant by it, and a number standing in a series column is
+    nearer a name than a container, so rewriting it to nothing would lose the only
+    thing the row says about where the book sits.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            _format_value_error(
+                field="series",
+                expected="a series name",
+                value=value,
+                hint="A series holds one name, not a list, object, or set",
+            )
+        )
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > SERIES_MAX_LENGTH:
+        # The length is reported instead of the name: echoing a 300 character
+        # value into a row error would bury the message that explains it.
+        raise ValueError(
+            _format_value_error(
+                field="series",
+                expected=f"a series name of at most {SERIES_MAX_LENGTH} characters",
+                value=f"{len(text)} characters",
+            )
+        )
+    return text
+
+
 def _parse_rating(value: object) -> Decimal | None:
     """Parse a rating value (integer or decimal), raising on failure.
 
@@ -698,6 +788,14 @@ def _mapped_row(
             # Like authors, transforms are skipped for array values.
             mapped[target] = value
             continue
+        if target == "series" and isinstance(value, (list, tuple, set, dict)):
+            # Kept as it arrived so _parse_series can refuse it. Reaching the
+            # blanket str() below would turn a JSON array into the series name
+            # "['Dune', 'The Navigator']", which is a shelving mistake written to
+            # the database. The array targets above (authors, tags) are the only
+            # ones a list is meaningful for.
+            mapped[target] = value
+            continue
         value_str = "" if value is None else str(value)
         if target in transform_cache:
             from app.services.transform_engine import TransformExecutionError, execute_transform
@@ -825,6 +923,8 @@ def validate_import(
                 warnings.append(f"Row {idx}: rating out of range, will be ignored")
             _parse_year(row_data.get("published_year"), "published_year")
             _parse_int(row_data.get("page_count"), "page_count")
+            _parse_volume_number(row_data.get("volume_number"))
+            _parse_series(row_data.get("series"))
             reading_status = _parse_reading_status(row_data.get("reading_status"))
             if require_acquisition_status:
                 _parse_acquisition_status(row_data.get("acquisition_status"))
@@ -968,6 +1068,8 @@ def preview_import(
                 row_warnings.append("Rating out of range, will be ignored")
             _parse_year(row_data.get("published_year"), "published_year")
             _parse_int(row_data.get("page_count"), "page_count")
+            _parse_volume_number(row_data.get("volume_number"))
+            _parse_series(row_data.get("series"))
             reading_status = _parse_reading_status(row_data.get("reading_status"))
             if require_acquisition_status:
                 _parse_acquisition_status(row_data.get("acquisition_status"))
@@ -1178,6 +1280,8 @@ async def execute_import(
                 book = Book(
                     title=title,
                     subtitle=None if row_data.get("subtitle") in (None, "") else str(row_data.get("subtitle")),
+                    series=_parse_series(row_data.get("series")),
+                    volume_number=_parse_volume_number(row_data.get("volume_number")),
                     isbn=None if row_data.get("isbn") in (None, "") else str(row_data.get("isbn")),
                     cover_url=cover_url,
                     publisher=None if row_data.get("publisher") in (None, "") else str(row_data.get("publisher")),

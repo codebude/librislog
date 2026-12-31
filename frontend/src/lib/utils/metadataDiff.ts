@@ -73,6 +73,50 @@ export function numberChange(
 }
 
 /**
+ * A volume number: a whole number of zero or higher, where zero is a value.
+ *
+ * The plan's whole premise is that the library's fields are not all the same
+ * shape, and this is the one that differs: a series may start at volume 0, so
+ * reading 0 as "no value" (what `positiveInt` does for a year or a page count)
+ * would hide a real place in a series and drop it from an apply. A negative is
+ * no volume, because the backend refuses one everywhere.
+ */
+export function nonNegativeInt(value: number | null | undefined): number | null {
+	return value !== null && value !== undefined && Number.isFinite(value) && value >= 0
+		? Math.trunc(value)
+		: null;
+}
+
+/**
+ * Read a form input ("0", "12", "") as a volume number. Same digit-string rule as
+ * `positiveIntFromText`, without the positivity requirement.
+ */
+export function nonNegativeIntFromText(
+	value: string | number | null | undefined
+): number | null {
+	const trimmed = typeof value === 'number' ? String(value) : (value ?? '').trim();
+	if (!/^\d+$/.test(trimmed)) return null;
+	return Number(trimmed);
+}
+
+/**
+ * True when the edition reports a volume number the book does not already hold,
+ * zero being a value on both sides. The current value may be the raw form string.
+ */
+export function volumeChange(
+	candidateValue: number | null | undefined,
+	currentValue: number | string | null | undefined
+): boolean {
+	const candidate = nonNegativeInt(candidateValue);
+	if (candidate === null) return false;
+	const current =
+		typeof currentValue === 'number'
+			? nonNegativeInt(currentValue)
+			: nonNegativeIntFromText(currentValue);
+	return candidate !== current;
+}
+
+/**
  * The stored form of a language: the backend keeps uppercase ISO 639-1, so an
  * accepted code is stored the same way whether the source wrote "en" or "EN".
  * Anything that is not a two-letter code cannot go into the book form.

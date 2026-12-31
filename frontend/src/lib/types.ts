@@ -27,6 +27,8 @@ export interface Book {
 	cover_url: string | null;
 	publisher: string | null;
 	published_year: number | null;
+	series: string | null;
+	volume_number: number | null;
 	page_count: number | null;
 	language: string | null;
 	tags: string | null;
@@ -51,6 +53,15 @@ export interface BookListResponse {
 export interface BookImportCandidate {
 	title: string;
 	subtitle: string | null;
+	/**
+	 * Series name the source reports, when it reports one: Open Library answers
+	 * `series_name` and Hardcover `book_series` (7.1 and 7.2). Optional because
+	 * most docs carry neither, and a candidate that carries nothing offers
+	 * nothing, which the metadata panel reads as "no row".
+	 */
+	series?: string | null;
+	/** Position in a series, from `series_position` or a `book_series` position. */
+	volume_number?: number | null;
 	author: string | null;
 	authors: string[] | null;
 	isbn: string | null;
@@ -86,6 +97,8 @@ export interface BookMetadataPatch {
 	authors?: string[];
 	publisher?: string;
 	published_year?: number;
+	series?: string;
+	volume_number?: number;
 	page_count?: number;
 	language?: string;
 	blurb?: string;
@@ -127,7 +140,7 @@ export interface TagCloudEntry {
 
 export type ImportSearchMode = 'auto' | 'google_only';
 
-export type SortField = 'title' | 'date_added' | 'date_started' | 'date_finished' | 'rating';
+export type SortField = 'title' | 'date_added' | 'date_started' | 'date_finished' | 'rating' | 'series';
 export type SortOrder = 'asc' | 'desc';
 
 export interface StatusTransitionRequest {
@@ -505,11 +518,17 @@ export type ImportSource =
 	| 'hardcover'
 	| 'google_books';
 
+export type ImportSourceErrorReason =
+	| 'backend_error'
+	| 'rate_limited'
+	| 'unreachable'
+	| 'unexpected_response';
+
 export type ImportSourceStage =
 	| { stage: ImportSource; status: 'searching' }
 	| { stage: ImportSource; status: 'done'; count: number }
 	| { stage: ImportSource; status: 'skipped'; reason: string }
-	| { stage: ImportSource; status: 'error'; reason: string };
+	| { stage: ImportSource; status: 'error'; reason: ImportSourceErrorReason };
 
 export type SearchStage =
 	| ImportSourceStage
@@ -583,6 +602,28 @@ export type HygieneAttribute =
 	| 'page_count'
 	| 'cover_url'
 	| 'medium';
+
+// Bulk-settable metadata fields (plan 93 D14, D22). This is deliberately a
+// second, narrower union next to HygieneAttribute and not a member of it: the
+// data hygiene page enumerates HygieneAttribute as "is this missing" filters,
+// which a series is not. Keep it aligned with BulkMetadataField in
+// backend/app/schemas.py.
+export type BulkMetadataField = 'series';
+
+export interface BulkMetadataUpdateRequest {
+	book_ids: number[];
+	field: BulkMetadataField;
+	// `null` clears the field on the server. The bulk UI never sends it, so the
+	// type keeps it out of reach: a bulk clear is irreversible across a whole
+	// selection (plan 93 8.2).
+	value: string;
+}
+
+export interface BulkMetadataUpdateResponse {
+	updated: number;
+	skipped: number;
+	skipped_ids: number[];
+}
 
 export interface HygieneMissingBook {
 	id: number;

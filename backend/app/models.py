@@ -189,16 +189,29 @@ def validate_enum_column_value(column: str, value: object) -> object:
     raise ValueError(f"{column} must be one of: {accepted}")
 
 
+#: The longest series name the library stores, in characters. Defined once next to
+#: the column it protects, because the limit is enforced in five places: this
+#: column, the three request models in ``backend/app/schemas.py``, the bulk set in
+#: ``backend/app/routers/hygiene.py``, and the check on what a metadata source may
+#: hand over in ``backend/app/services/book_import.py``. Every one of them imports
+#: this constant, so a limit that drifts away from the column it guards cannot
+#: happen by editing one number.
+SERIES_MAX_LENGTH: int = 255
+
+
 class Book(SQLModel, table=True):
     """A book in the user's library."""
 
     __table_args__ = (
         sa.UniqueConstraint("user_id", "isbn", name="uq_book_user_id_isbn"),
+        sa.Index("ix_book_series", "user_id", "series"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     title: str = Field(index=True)
     subtitle: Optional[str] = None
+    series: Optional[str] = Field(default=None, max_length=SERIES_MAX_LENGTH)
+    volume_number: Optional[int] = Field(default=None)
     isbn: Optional[str] = Field(default=None)
     cover_url: Optional[str] = None
     publisher: Optional[str] = None

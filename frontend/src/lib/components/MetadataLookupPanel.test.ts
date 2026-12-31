@@ -156,6 +156,21 @@ function settle() {
 	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+/** A stream that reports the given source stages and then finishes. */
+function streamWithStages(reported: SearchStage[]) {
+	return async function* (): AsyncGenerator<SearchStage> {
+		for (const stage of reported) yield stage;
+	};
+}
+
+/**
+ * A per source failure with an arbitrary reason string, for the case of a reason
+ * the frontend does not know. The union in types.ts cannot express it.
+ */
+function sourceFailure(stage: string, reason: string): SearchStage {
+	return { stage, status: 'error', reason } as unknown as SearchStage;
+}
+
 const EMPTY_FORM = {
 	isbn: '9780441013593',
 	currentPublisher: '',
@@ -173,6 +188,14 @@ async function openSearch(panelProps: Record<string, unknown>) {
 	const utils = render(MetadataLookupPanel, { props: panelProps });
 	await fireEvent.click(screen.getByRole('button', { name: 'Find missing metadata' }));
 	return utils;
+}
+
+/** The offered field rows in the order they are rendered, by row label. */
+function rowLabelOrder(): string[] {
+	return screen.getAllByRole('checkbox').map((box) => {
+		const label = box.closest('label')?.querySelector('.font-medium');
+		return (label?.textContent ?? '').trim();
+	});
 }
 
 describe('MetadataLookupPanel', () => {
@@ -225,6 +248,68 @@ describe('MetadataLookupPanel', () => {
 
 		await waitFor(() => expect(screen.getByText('Metadata search failed.')).toBeInTheDocument());
 		expect(mockToastsAdd).toHaveBeenCalledWith('HTTP 502', 'error');
+	});
+
+	describe('source failure reporting', () => {
+		it('renders a distinct message for a rate limited source', async () => {
+			mockSearchStream.mockImplementation(
+				streamWithStages([{ stage: 'bnf', status: 'error', reason: 'rate_limited' }])
+			);
+			await openSearch(props());
+
+			await waitFor(() =>
+				expect(
+					screen.getByText('BnF rate limited the search (try again later)')
+				).toBeInTheDocument()
+			);
+			expect(screen.queryByText(/BnF backend error/)).not.toBeInTheDocument();
+		});
+
+		it('renders a distinct message for an unreachable source', async () => {
+			mockSearchStream.mockImplementation(
+				streamWithStages([{ stage: 'bnf', status: 'error', reason: 'unreachable' }])
+			);
+			await openSearch(props());
+
+			await waitFor(() =>
+				expect(
+					screen.getByText('BnF could not be reached (connection failed)')
+				).toBeInTheDocument()
+			);
+			expect(screen.queryByText(/BnF backend error/)).not.toBeInTheDocument();
+		});
+
+		it('renders a distinct message for an unexpected source response', async () => {
+			mockSearchStream.mockImplementation(
+				streamWithStages([{ stage: 'bnf', status: 'error', reason: 'unexpected_response' }])
+			);
+			await openSearch(props());
+
+			await waitFor(() =>
+				expect(screen.getByText('BnF returned an unexpected response')).toBeInTheDocument()
+			);
+			expect(screen.queryByText(/BnF backend error/)).not.toBeInTheDocument();
+		});
+
+		it('keeps the generic backend error for a reason it does not know', async () => {
+			mockSearchStream.mockImplementation(
+				streamWithStages([
+					sourceFailure('bnf', 'dns_failure'),
+					sourceFailure('dnb', 'backend_error')
+				])
+			);
+			await openSearch(props());
+
+			await waitFor(() => {
+				expect(screen.getByText('BnF backend error (check backend logs)')).toBeInTheDocument();
+				expect(
+					screen.getByText('German National Library backend error (check backend logs)')
+				).toBeInTheDocument();
+			});
+			expect(
+				screen.queryByText(/rate limited the search|could not be reached|returned an unexpected response/)
+			).not.toBeInTheDocument();
+		});
 	});
 
 	it('cancels a running search', async () => {
@@ -1208,6 +1293,298 @@ describe('MetadataLookupPanel', () => {
 			screen.getByText('The selection changed while the cover was loading, so nothing was applied.')
 		).toBeInTheDocument();
 	});
+
+	// --- Series and volume number rows (plan 93 D12, D13, D24) --------------
+	//
+	// Open Library and Hardcover fill a candidate `series` and `volume_number`,
+	// but most docs carry neither, so these cases feed the values by fixture:
+	// what is under test is the wiring from a candidate that carries them to a
+	// ticked row and into the patch, not what a source returns.
+
+	/** Props that leave every existing panel field equal to `candidate()`. */
+	const EQUAL_FORM = {
+		currentTitle: 'Dune',
+		currentSubtitle: '',
+		currentAuthors: ['Frank Herbert'],
+		currentPublisher: 'Pygmalion',
+		currentPublishedYear: '1990',
+		currentPageCount: '512',
+		currentBlurb: ''
+	};
+
+	it('offers a differing series pre-ticked and puts the ticked row in the patch', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate({ series: 'Discworld' })]));
+		await openSearch(props({ onApply, ...EQUAL_FORM, currentLanguage: 'EN' }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// The book holds no series, so the only offered row starts ticked.
+		expect(screen.getByRole('checkbox', { name: /Series/ })).toBeChecked();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ series: 'Discworld' });
+	});
+
+	it('collapses a differing series to one spaces-and-case-equal row offer', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ series: '  Discworld\nFiles  ' })])
+		);
+		await openSearch(
+			props({ onApply, ...EQUAL_FORM, currentLanguage: '', currentSeries: 'discworld files' })
+		);
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// Same text after trimming, folding, and case folding: no row at all.
+		expect(screen.queryByRole('checkbox', { name: /Series/ })).not.toBeInTheDocument();
+		// Only the language differs, so the exact patch has no series member.
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ language: 'EN' });
+	});
+
+	it('drops an unticked series row from the patch while another row survives', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ series: 'Discworld', blurb: 'A desert epic.' })])
+		);
+		await openSearch(props({ onApply, ...EQUAL_FORM, currentLanguage: 'EN' }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		const seriesBox = screen.getByRole('checkbox', { name: /Series/ });
+		expect(seriesBox).toBeChecked();
+		await fireEvent.click(seriesBox);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ blurb: 'A desert epic.' });
+	});
+
+	it('offers no series row for a candidate without a series and keeps the stored value', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate({ series: null })]));
+		await openSearch(
+			props({ onApply, ...EQUAL_FORM, currentLanguage: '', currentSeries: 'Discworld' })
+		);
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// The edition reports nothing: no row, so nothing can clear the series.
+		expect(screen.queryByRole('checkbox', { name: /Series/ })).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		// The patch holds only the differing language: a series member would
+		// have overwritten the stored 'Discworld' with nothing.
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ language: 'EN' });
+	});
+
+	it('offers a differing volume pre-ticked and puts the ticked row in the patch', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate({ volume_number: 8 })]));
+		await openSearch(props({ onApply, ...EQUAL_FORM, currentLanguage: 'EN' }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(screen.getByRole('checkbox', { name: /Volume/ })).toBeChecked();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ volume_number: 8 });
+	});
+
+	it('offers no volume row when the form already holds that number as text', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate({ volume_number: 8 })]));
+		await openSearch(
+			props({ onApply, ...EQUAL_FORM, currentLanguage: '', currentVolumeNumber: '8' })
+		);
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// The drawer keeps numbers in string state, like year and page count.
+		expect(screen.queryByRole('checkbox', { name: /Volume/ })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ language: 'EN' });
+	});
+
+	it('drops an unticked volume row from the patch while another row survives', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ series: 'Discworld', volume_number: 8 })])
+		);
+		await openSearch(props({ onApply, ...EQUAL_FORM, currentLanguage: 'EN' }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		const volumeBox = screen.getByRole('checkbox', { name: /Volume/ });
+		expect(volumeBox).toBeChecked();
+		await fireEvent.click(volumeBox);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ series: 'Discworld' });
+	});
+
+	it('offers no volume row for a candidate that reports no number and keeps the stored one', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(
+			streamWith([candidate({ volume_number: null })])
+		);
+		await openSearch(
+			props({ onApply, ...EQUAL_FORM, currentLanguage: '', currentVolumeNumber: '8' })
+		);
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(screen.queryByRole('checkbox', { name: /Volume/ })).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		// No volume member: the stored 8 survives an edition that knows nothing.
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ language: 'EN' });
+	});
+
+	it('offers no volume row for a candidate volume that is not a number at all', async () => {
+		const onApply = vi.fn();
+		// A negative is not a volume number: the backend refuses one on every
+		// write path, so the panel must not offer to store one either. (Zero, by
+		// contrast, is a value, and the next test in this file pins that.)
+		mockSearchStream.mockImplementation(streamWith([candidate({ volume_number: -1 })]));
+		await openSearch(props({ onApply, ...EQUAL_FORM, currentLanguage: '' }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(screen.queryByRole('checkbox', { name: /Volume/ })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ language: 'EN' });
+	});
+
+	it('offers a zero volume number as a value, and puts it in the patch', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate({ volume_number: 0 })]));
+		await openSearch(props({ onApply, ...EQUAL_FORM, currentLanguage: 'EN' }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// D8: a volume number is zero or higher, so zero is a place in a series.
+		// Reading it as "no value" here would hide a real volume from the panel
+		// and drop it from the apply.
+		const box = screen.getByRole('checkbox', { name: /Volume/ });
+		expect(box).toBeChecked();
+		expect(box.closest('label')?.textContent).toContain('0');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ volume_number: 0 });
+	});
+
+	it('offers a differing volume over a stored zero rather than treating it as empty', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate({ volume_number: 7 })]));
+		await openSearch(
+			props({ onApply, ...EQUAL_FORM, currentLanguage: 'EN', currentVolumeNumber: '0' })
+		);
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// The stored 0 is a value, so it is shown as the current one and the row
+		// is not pre-ticked: the book does have a volume, just a different one.
+		const box = screen.getByRole('checkbox', { name: /Volume/ });
+		expect(box).not.toBeChecked();
+		expect(box.closest('label')?.textContent).toContain('0');
+
+		await fireEvent.click(box);
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ volume_number: 7 });
+	});
+
+	it('offers no volume row when the book already holds zero and so does the edition', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate({ volume_number: 0 })]));
+		// The language is the one field left differing, so the edition still has a
+		// row: an edition with nothing at all to offer is collapsed instead.
+		await openSearch(
+			props({ onApply, ...EQUAL_FORM, currentLanguage: '', currentVolumeNumber: '0' })
+		);
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(screen.queryByRole('checkbox', { name: /Volume/ })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		// No volume member: applying the language must not rewrite the stored 0,
+		// and must not clear it either.
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ language: 'EN' });
+	});
+
+	it('lists the series row and then the volume row after the publisher and year pair', async () => {
+		mockSearchStream.mockImplementation(
+			streamWith([
+				candidate({
+					subtitle: 'The Great Desert',
+					blurb: 'A desert epic.',
+					series: 'Discworld',
+					volume_number: 8
+				})
+			])
+		);
+		await openSearch(props());
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// D24: the row order mirrors the edit drawer's grid order.
+		expect(rowLabelOrder()).toEqual([
+			'Title',
+			'Subtitle',
+			'Author(s)',
+			'Publisher',
+			'Year',
+			'Series',
+			'Volume',
+			'Pages',
+			'Language',
+			'Description'
+		]);
+	});
+
+	for (const typed of [
+		{ name: 'series', props: { currentSeries: 'Half-Typed Series' } },
+		{ name: 'volume', props: { currentVolumeNumber: '3' } }
+	]) {
+		it(`drops an apply when the ${typed.name} is typed into while its cover was loading`, async () => {
+			const onApply = vi.fn();
+			const loading = gate('/api/covers/local-dune.jpg');
+			mockSearchStream.mockImplementation(
+				streamWith([candidate({ cover_url: 'https://covers.test/dune.jpg' })])
+			);
+			mockImportFromUrl.mockImplementation(() => loading.promise);
+			const { rerender } = await openSearch(props({ onApply }));
+			await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+			await fireEvent.click(screen.getByRole('radio'));
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+			await waitFor(() => expect(mockImportFromUrl).toHaveBeenCalledTimes(1));
+
+			// The user types into one of the fields an apply can write.
+			await rerender(typed.props);
+			loading.resolve('/api/covers/local-dune.jpg');
+			await settle();
+			await settle();
+
+			expect(onApply).not.toHaveBeenCalled();
+			expect(
+				screen.getByText('The selection changed while the cover was loading, so nothing was applied.')
+			).toBeInTheDocument();
+		});
+	}
 
 	// --- Editions with nothing new collapse behind a count -------------------
 

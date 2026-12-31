@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { loginViaUi } from '../fixtures/auth.fixture';
 import { deleteAllBooks, getBookId, getReview, seedBooks, seedReview, updateProfileSettings } from '../fixtures/seed.api';
 import { SEED_USER, SEED_BOOKS } from '../fixtures/seed-data';
@@ -390,5 +390,101 @@ test.describe('Date input preferences', () => {
 		} finally {
 			await disablePreference();
 		}
+	});
+});
+
+/** The stored series and volume of one book, read straight from the API. */
+async function storedPair(page: Page, title: string) {
+	const id = await getBookId(page, title);
+	const resp = await page.request.get(`/api/books/${id}`);
+	expect(resp.ok()).toBeTruthy();
+	const book = await resp.json();
+	return { series: book.series, volume_number: book.volume_number };
+}
+
+test.describe('Series and volume in the edit drawer', () => {
+	test.beforeEach(async ({ page }) => {
+		await loginViaUi(page, SEED_USER.email, SEED_USER.password);
+		await deleteAllBooks(page);
+		await seedBooks(page, SEED_BOOKS);
+	});
+
+	test('5.12 series and volume are stored and shown again after a reload', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await library.switchTab('want to read');
+
+		const drawer = await library.openBookDrawer('Dune');
+		await expect(drawer.seriesInput()).toHaveValue('');
+		await expect(drawer.volumeInput()).toHaveValue('');
+
+		await drawer.seriesInput().fill('Dune Chronicles');
+		await drawer.volumeInput().fill('7');
+		await drawer.clickSave();
+
+		await expect
+			.poll(() => storedPair(page, 'Dune'))
+			.toEqual({ series: 'Dune Chronicles', volume_number: 7 });
+
+		await library.goto();
+		await library.switchTab('want to read');
+		const reopened = await library.openBookDrawer('Dune');
+		await expect(reopened.seriesInput()).toHaveValue('Dune Chronicles');
+		await expect(reopened.volumeInput()).toHaveValue('7');
+	});
+
+	test('5.13 a volume of 0 is stored and preloaded instead of being cleared', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await library.switchTab('want to read');
+
+		const drawer = await library.openBookDrawer('Neuromancer');
+		await drawer.seriesInput().fill('Discworld');
+		await drawer.volumeInput().fill('0');
+		await drawer.clickSave();
+
+		// The drawer sends the pair only when the volume field is empty, so a
+		// guard that tested falsiness would send null here and wipe the 0.
+		await expect.poll(() => storedPair(page, 'Neuromancer')).toEqual({ series: 'Discworld', volume_number: 0 });
+
+		await library.goto();
+		await library.switchTab('want to read');
+		const reopened = await library.openBookDrawer('Neuromancer');
+		await expect(reopened.volumeInput()).toHaveValue('0');
+
+		// Saving the drawer again without touching the pair keeps the 0.
+		await reopened.clickSave();
+		await expect.poll(() => storedPair(page, 'Neuromancer')).toEqual({ series: 'Discworld', volume_number: 0 });
+	});
+
+	test('5.14 clearing both fields stores nulls for both', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await library.switchTab('want to read');
+
+		const drawer = await library.openBookDrawer('Good Omens');
+		await drawer.seriesInput().fill('Penguin Classics');
+		await drawer.volumeInput().fill('12');
+		await drawer.clickSave();
+		await expect
+			.poll(() => storedPair(page, 'Good Omens'))
+			.toEqual({ series: 'Penguin Classics', volume_number: 12 });
+
+		await library.goto();
+		await library.switchTab('want to read');
+		const reopened = await library.openBookDrawer('Good Omens');
+		await expect(reopened.seriesInput()).toHaveValue('Penguin Classics');
+		await expect(reopened.volumeInput()).toHaveValue('12');
+		await reopened.seriesInput().fill('');
+		await reopened.volumeInput().fill('');
+		await reopened.clickSave();
+
+		await expect.poll(() => storedPair(page, 'Good Omens')).toEqual({ series: null, volume_number: null });
+
+		await library.goto();
+		await library.switchTab('want to read');
+		const cleared = await library.openBookDrawer('Good Omens');
+		await expect(cleared.seriesInput()).toHaveValue('');
+		await expect(cleared.volumeInput()).toHaveValue('');
 	});
 });

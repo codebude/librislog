@@ -54,6 +54,8 @@ function createMockBook(id: number, overrides?: Partial<Book>): Book {
 		cover_url: null,
 		publisher: null,
 		published_year: null,
+		series: null,
+		volume_number: null,
 		page_count: 100,
 		language: null,
 		tags: null,

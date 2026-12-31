@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.config import settings
-from app.models import AcquisitionStatus, Book, ReadingStatus, User, UserRole
+from app.models import AcquisitionStatus, Book, ReadingStatus, SERIES_MAX_LENGTH, User, UserRole
 from app.schemas import ImportFieldConfig
 from app.services import cover_import
 from app.services import data_import as di
@@ -302,6 +302,19 @@ def test_suggest_mapping_no_match() -> None:
     assert "unknown_field" not in {cfg.source for cfg in result.values()}
 
 
+def test_suggest_mapping_series_and_volume_aliases() -> None:
+    """The two series columns are recognised under the names exporters use."""
+    for source, target in (
+        ("series", "series"),
+        ("volume", "volume_number"),
+        ("volume number", "volume_number"),
+        ("volume_number", "volume_number"),
+        ("tome", "volume_number"),
+    ):
+        result = di.suggest_mapping([source])
+        assert result[target].source == source, source
+
+
 # ── _parse_int ────────────────────────────────────────────────────────────────
 
 def test_parse_int_whitespace_only() -> None:
@@ -316,6 +329,42 @@ def test_parse_int_decimal_raises() -> None:
 def test_parse_int_invalid_raises() -> None:
     with pytest.raises(ValueError, match="Use digits only"):
         di._parse_int("abc", "field")
+
+
+# ── _parse_volume_number ──────────────────────────────────────────────────────
+
+def test_parse_volume_number_accepts_a_plain_number() -> None:
+    assert di._parse_volume_number("3") == 3
+
+
+def test_parse_volume_number_strips_surrounding_spaces() -> None:
+    assert di._parse_volume_number(" 3 ") == 3
+
+
+def test_parse_volume_number_zero_is_a_volume() -> None:
+    """D8: ``0`` is a value a book may keep, not an empty cell."""
+    assert di._parse_volume_number("0") == 0
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_parse_volume_number_empty_is_unset(value: str | None) -> None:
+    assert di._parse_volume_number(value) is None
+
+
+def test_parse_volume_number_refuses_a_negative() -> None:
+    """The owner ruled a volume number cannot be negative; an import is no exception."""
+    with pytest.raises(ValueError, match="volume_number"):
+        di._parse_volume_number("-2")
+
+
+def test_parse_volume_number_refuses_a_decimal() -> None:
+    with pytest.raises(ValueError, match="Whole numbers only"):
+        di._parse_volume_number("2.5")
+
+
+def test_parse_volume_number_refuses_text() -> None:
+    with pytest.raises(ValueError, match="Use digits only"):
+        di._parse_volume_number("tome II")
 
 
 # ── _parse_year ───────────────────────────────────────────────────────────────
@@ -1000,6 +1049,319 @@ async def test_execute_import_tags_list_and_multi_author(session: Session, tmp_p
 
 
 @pytest.mark.anyio
+async def test_execute_import_series_shapes(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Series text is trimmed, an empty volume cell stays unset, and a series
+    can exist without a volume."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    user = _create_test_user(session)
+    payload = {
+        "rows": [
+            {"title": "The Name of the Wind", "series": " The Kingkiller Chronicle ",
+             "volume_number": " 1 ", "reading_status": "want_to_read"},
+            {"title": "The Wise Man's Fear", "series": "The Kingkiller Chronicle",
+             "volume_number": "", "reading_status": "want_to_read"},
+            {"title": "A Series Of Its Own", "series": "Solitary",
+             "volume_number": "", "reading_status": "want_to_read"},
+        ],
+        "source_fields": ["title", "series", "volume_number", "reading_status"],
+    }
+    file_id = "test_exec_series_shapes"
+    path = di._temp_file_path(user.id, file_id)  # ty: ignore[invalid-argument-type]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload))
+
+    mapping = {
+        "title": ImportFieldConfig(source="title"),
+        "series": ImportFieldConfig(source="series"),
+        "volume_number": ImportFieldConfig(source="volume_number"),
+        "reading_status": ImportFieldConfig(source="reading_status"),
+    }
+    events = []
+    async for event in di.execute_import(file_id, user, mapping, session, "continue_on_error"):
+        events.append(event)
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 3
+    assert complete["failed"] == 0
+
+    imported = {
+        b.title: b for b in session.exec(select(Book).where(Book.user_id == user.id)).all()
+    }
+    assert imported["The Name of the Wind"].series == "The Kingkiller Chronicle"
+    assert imported["The Name of the Wind"].volume_number == 1
+    assert imported["The Wise Man's Fear"].series == "The Kingkiller Chronicle"
+    assert imported["The Wise Man's Fear"].volume_number is None
+    assert imported["A Series Of Its Own"].series == "Solitary"
+    assert imported["A Series Of Its Own"].volume_number is None
+
+
+@pytest.mark.anyio
+async def test_execute_import_rejects_a_negative_volume(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A negative volume fails its row the way any other unreadable number does."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    user = _create_test_user(session)
+    payload = {
+        "rows": [{"title": "Impossible", "series": "Negative", "volume_number": "-2",
+                  "reading_status": "want_to_read"}],
+        "source_fields": ["title", "series", "volume_number", "reading_status"],
+    }
+    file_id = "test_exec_negative_volume"
+    path = di._temp_file_path(user.id, file_id)  # ty: ignore[invalid-argument-type]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload))
+
+    mapping = {
+        "title": ImportFieldConfig(source="title"),
+        "series": ImportFieldConfig(source="series"),
+        "volume_number": ImportFieldConfig(source="volume_number"),
+        "reading_status": ImportFieldConfig(source="reading_status"),
+    }
+    events = []
+    async for event in di.execute_import(file_id, user, mapping, session, "continue_on_error"):
+        events.append(event)
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 0
+    assert complete["failed"] == 1
+    assert any("volume_number" in failure["error"] for failure in complete["failures"]), complete[
+        "failures"
+    ]
+    assert session.exec(select(Book).where(Book.user_id == user.id)).all() == []
+
+
+#: A series name one character longer than the column that stores it.
+_OVER_LONG_SERIES = "x" * (SERIES_MAX_LENGTH + 1)
+
+
+def _write_series_upload(user: User, tmp_path: Path, file_id: str, rows: list[dict]) -> None:
+    """Write an import upload whose rows carry series and volume columns."""
+    payload = {
+        "rows": rows,
+        "source_fields": ["title", "series", "volume_number", "reading_status"],
+    }
+    path = di._temp_file_path(user.id, file_id)  # ty: ignore[invalid-argument-type]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload))
+
+
+def _series_mapping() -> dict[str, ImportFieldConfig]:
+    return {
+        "title": ImportFieldConfig(source="title"),
+        "series": ImportFieldConfig(source="series"),
+        "volume_number": ImportFieldConfig(source="volume_number"),
+        "reading_status": ImportFieldConfig(source="reading_status"),
+    }
+
+
+def test_validate_import_rejects_a_series_longer_than_the_column(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """The simulation refuses an over-long series the way it refuses a bad year.
+
+    The pre-flight pass used to check every other field and skip this one, so the
+    row only failed at the write, after the user had confirmed the import.
+    """
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    user = _create_test_user(session)
+    _write_series_upload(
+        user,
+        tmp_path,
+        "test_validate_over_long_series",
+        [{"title": "Too Long", "series": _OVER_LONG_SERIES, "reading_status": "want_to_read"}],
+    )
+
+    result = di.validate_import("test_validate_over_long_series", user, _series_mapping(), session)
+    assert result["valid"] is False
+    assert any("series" in error for error in result["errors"]), result["errors"]
+
+
+def test_preview_import_rejects_a_series_longer_than_the_column(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """The preview says so on the row, rather than showing a value that cannot be stored."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    user = _create_test_user(session)
+    _write_series_upload(
+        user,
+        tmp_path,
+        "test_preview_over_long_series",
+        [{"title": "Too Long", "series": _OVER_LONG_SERIES, "reading_status": "want_to_read"}],
+    )
+
+    result = di.preview_import("test_preview_over_long_series", user, _series_mapping())
+    assert result["preview_rows"][0]["errors"], result["preview_rows"][0]
+    assert any("series" in error for error in result["preview_rows"][0]["errors"])
+
+
+@pytest.mark.anyio
+async def test_execute_import_rejects_a_series_longer_than_the_column(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """The write itself refuses the row, so the database limit is never reached."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    user = _create_test_user(session)
+    _write_series_upload(
+        user,
+        tmp_path,
+        "test_exec_over_long_series",
+        [{"title": "Too Long", "series": _OVER_LONG_SERIES, "reading_status": "want_to_read"}],
+    )
+
+    events = []
+    async for event in di.execute_import(
+        "test_exec_over_long_series", user, _series_mapping(), session, "continue_on_error"
+    ):
+        events.append(event)
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 0
+    assert complete["failed"] == 1
+    assert any("series" in failure["error"] for failure in complete["failures"]), complete["failures"]
+    assert session.exec(select(Book).where(Book.user_id == user.id)).all() == []
+
+
+@pytest.mark.parametrize(
+    ("label", "series_value"),
+    [
+        # Two array entries is the shape a person exports when a catalogue lists
+        # several series for one book, and the one this refusal exists for.
+        ("a list", ["Dune", "The Navigator"]),
+        # A JSON object is the other container a file can actually carry. The
+        # refusal message names both, so both are proved refused.
+        ("an object", {"name": "Dune", "position": 1}),
+    ],
+    ids=["a list", "an object"],
+)
+@pytest.mark.anyio
+async def test_execute_import_rejects_a_series_that_is_not_text(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch, label: str, series_value: object
+) -> None:
+    """A JSON row whose series is a container fails its row instead of storing the repr.
+
+    ``authors`` and ``tags`` accept arrays on purpose; a series holds one name, so
+    stringifying a container here used to shelve the book in a series named
+    ``['Dune', 'The Navigator']``.
+    """
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    user = _create_test_user(session)
+    file_id = f"test_exec_{label.replace(' ', '_')}_series"
+    _write_series_upload(
+        user,
+        tmp_path,
+        file_id,
+        [{"title": "Omnibus", "series": series_value, "reading_status": "want_to_read"}],  # type: ignore[typeddict-item]
+    )
+
+    events = []
+    async for event in di.execute_import(file_id, user, _series_mapping(), session, "continue_on_error"):
+        events.append(event)
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 0
+    assert complete["failed"] == 1
+    assert any("series" in failure["error"] for failure in complete["failures"]), complete["failures"]
+    # The hint is asserted as well as the refusal, since the hint is the part a
+    # person reads: it names every container the refusal covers, so a message that
+    # says only "not a list" beside a JSON object fails here.
+    assert all(
+        "not a list, object, or set" in failure["error"] for failure in complete["failures"]
+    ), complete["failures"]
+    stored = session.exec(select(Book).where(Book.user_id == user.id)).all()
+    assert stored == []
+
+
+@pytest.mark.anyio
+async def test_execute_import_stores_a_number_in_a_series_column_as_text(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A scalar in a series column is rendered to text, and that is the ruling.
+
+    ``_mapped_row`` renders every non-container value with ``str`` before
+    ``_parse_series`` sees it, so a JSON row whose series cell holds the number 42
+    stores the name ``"42"``. The refusal covers containers, never a scalar: a CSV
+    cell is a string whatever the exporter meant, and a number standing in a series
+    column is nearer a name than a container, so the alternative was to lose the one
+    thing the row says about where the book sits. Pinned because the behaviour is now
+    written down in ``_parse_series``, and a written decision that nothing tests is a
+    decision that can be undone by accident.
+    """
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    user = _create_test_user(session)
+    _write_series_upload(
+        user,
+        tmp_path,
+        "test_exec_numeric_series",
+        [{"title": "Numeric Series", "series": 42, "reading_status": "want_to_read"}],
+    )
+
+    events = []
+    async for event in di.execute_import(
+        "test_exec_numeric_series", user, _series_mapping(), session, "continue_on_error"
+    ):
+        events.append(event)
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 1, complete["failures"]
+    assert complete["failed"] == 0
+    stored = session.exec(select(Book).where(Book.user_id == user.id)).all()
+    assert [book.series for book in stored] == ["42"]
+
+
+@pytest.mark.anyio
+async def test_execute_import_stores_a_volume_number_of_zero(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A file that says volume 0 stores 0, not the absence of a volume.
+
+    The export side has its own test in ``test_data.py``; this is the import half
+    of the same round trip. Any ``... or None`` collapse on the way from the cell
+    to the column turns a book that starts a series into a book with no place in
+    it, and nothing else in the row says so.
+    """
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    user = _create_test_user(session)
+    _write_series_upload(
+        user,
+        tmp_path,
+        "test_exec_volume_zero",
+        [{"title": "Stage Fright", "series": "Hannibal Books", "volume_number": "0",
+          "reading_status": "want_to_read"}],
+    )
+
+    events = []
+    async for event in di.execute_import(
+        "test_exec_volume_zero", user, _series_mapping(), session, "continue_on_error"
+    ):
+        events.append(event)
+    complete = [e for e in events if e["event"] == "complete"][0]
+    assert complete["imported"] == 1, complete.get("failures")
+
+    stored = session.exec(select(Book).where(Book.user_id == user.id)).all()
+    assert [book.volume_number for book in stored] == [0]
+    assert [book.series for book in stored] == ["Hannibal Books"]
+
+
+def test_validate_and_preview_accept_a_volume_number_of_zero(
+    session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """The pre-flight passes a zero, so it cannot be the step that loses it."""
+    monkeypatch.setattr(settings, "import_temp_dir", str(tmp_path))
+    user = _create_test_user(session)
+    _write_series_upload(
+        user,
+        tmp_path,
+        "test_validate_volume_zero",
+        [{"title": "Stage Fright", "series": "Hannibal Books", "volume_number": "0",
+          "reading_status": "want_to_read"}],
+    )
+
+    result = di.validate_import("test_validate_volume_zero", user, _series_mapping(), session)
+    assert result["valid"] is True, result["errors"]
+    preview = di.preview_import("test_validate_volume_zero", user, _series_mapping())
+    assert preview["preview_rows"][0]["errors"] == []
+    assert di._parse_volume_number("0") == 0
+
+
+@pytest.mark.anyio
 async def test_execute_import_full_library_json_round_trip(
     session: Session, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
@@ -1016,6 +1378,8 @@ async def test_execute_import_full_library_json_round_trip(
     full = Book(
         title="Dune",
         subtitle="A sci-fi classic",
+        series="Dune",
+        volume_number=1,
         isbn="9780441013593",
         publisher="Ace Books",
         published_year=1965,
@@ -1097,6 +1461,8 @@ async def test_execute_import_full_library_json_round_trip(
         for field in (
             "title",
             "subtitle",
+            "series",
+            "volume_number",
             "author",
             "isbn",
             "publisher",
@@ -1132,6 +1498,8 @@ async def test_execute_import_full_library_json_round_trip(
     for title, row in exported_by_title.items():
         book = imported[title]
         assert book.subtitle == row["subtitle"]
+        assert book.series == row["series"]
+        assert book.volume_number == row["volume_number"]
         assert book.isbn == row["isbn"]
         assert book.publisher == row["publisher"]
         assert book.published_year == row["published_year"]

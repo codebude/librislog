@@ -1,12 +1,13 @@
 """Tests for the data hygiene endpoints."""
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 from sqlalchemy import text
 from sqlmodel import Session, col, select
 
-from app.models import Author, Book, BookAuthor, Medium, ReadingStatus, User
+from app.models import Author, Book, BookAuthor, Medium, ReadingStatus, SERIES_MAX_LENGTH, User
 from app.routers import hygiene as hygiene_router
 from app.schemas import HygieneAttribute
 from app.services.authors import normalize_author_list
@@ -959,3 +960,269 @@ class TestBatchValidatorCoverage:
 
         session.refresh(b1)
         assert b1.subtitle is None
+
+
+class TestBulkMetadata:
+    def test_series_is_the_only_bulk_metadata_field(self) -> None:
+        """Bulk metadata is separate from the missing-attribute enum."""
+        from app.schemas import BulkMetadataField
+
+        assert [field.value for field in BulkMetadataField] == ["series"]
+        assert set(hygiene_router._BULK_METADATA_VALIDATORS) == set(BulkMetadataField)
+        assert "series" not in {field.value for field in HygieneAttribute}
+
+    def test_bulk_metadata_sets_series_on_owned_books(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """A bulk set overwrites different existing values on every owned id."""
+        b1 = _create_book(session, 1, title="B1", series="Old Series")
+        b2 = _create_book(session, 1, title="B2", series=None)
+
+        resp = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [b1.id, b2.id],
+            "field": "series",
+            "value": "The Stormlight Archive",
+        })
+
+        assert resp.status_code == 200
+        assert resp.json() == {"updated": 2, "skipped": 0, "skipped_ids": []}
+        session.refresh(b1)
+        session.refresh(b2)
+        assert b1.series == "The Stormlight Archive"
+        assert b2.series == "The Stormlight Archive"
+
+    def test_bulk_metadata_strips_series_whitespace(
+        self, client: TestClient, session: Session
+    ) -> None:
+        book = _create_book(session, 1, series="Before")
+        first = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [book.id],
+            "field": "series",
+            "value": " Dune ",
+        })
+        session.refresh(book)
+        stored_after_set = book.series
+        second = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [book.id],
+            "field": "series",
+            "value": " Dune ",
+        })
+
+        assert (
+            first.status_code,
+            first.json(),
+            stored_after_set,
+            second.status_code,
+            second.json(),
+        ) == (
+            200,
+            {"updated": 1, "skipped": 0, "skipped_ids": []},
+            "Dune",
+            200,
+            {"updated": 0, "skipped": 1, "skipped_ids": [book.id]},
+        )
+
+    def test_bulk_metadata_unowned_id_returns_404_and_leaves_it_untouched(
+        self, client: TestClient, session: Session, create_user_with_key
+    ) -> None:
+        """An unowned id aborts the write without changing either library."""
+        user2, _key2 = create_user_with_key(email="bulk-other@example.com")
+        owned = _create_book(session, 1, title="Owned", series="Before")
+        other = _create_book(session, user2.id, title="Other", series="Private")
+
+        resp = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [owned.id, other.id],
+            "field": "series",
+            "value": "After",
+        })
+
+        assert resp.status_code == 404
+        assert resp.json() == {"detail": f"Books not found or not owned: [{other.id}]"}
+        session.refresh(owned)
+        session.refresh(other)
+        assert owned.series == "Before"
+        assert other.series == "Private"
+
+    def test_bulk_metadata_empty_ids_uses_batch_guard(self, client: TestClient) -> None:
+        """The empty selection guard is identical to batch-update."""
+        resp = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [],
+            "field": "series",
+            "value": "Dune",
+        })
+
+        assert resp.status_code == 422
+        assert resp.json() == {"detail": "book_ids must not be empty"}
+
+    def test_bulk_metadata_over_limit_uses_batch_detail(self, client: TestClient) -> None:
+        """The shared over-limit detail keeps the existing frontend mapping."""
+        resp = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": list(range(501)),
+            "field": "series",
+            "value": "Dune",
+        })
+        batch_resp = client.post("/api/hygiene/batch-update", json={
+            "book_ids": list(range(501)),
+            "field": "publisher",
+            "value": "Dune",
+        })
+
+        assert resp.status_code == 422
+        assert resp.json() == {"detail": "At most 500 books can be updated at once"}
+        assert resp.json()["detail"] == batch_resp.json()["detail"]
+
+    def test_bulk_metadata_rejects_256_character_series(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """The bulk validator applies the same 255 character cap as book writes."""
+        book = _create_book(session, 1, series="Before")
+
+        resp = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [book.id],
+            "field": "series",
+            "value": "x" * 256,
+        })
+
+        assert resp.status_code == 422
+        assert resp.json() == {"detail": "series must be at most 255 characters"}
+        session.refresh(book)
+        assert book.series == "Before"
+
+    def test_bulk_metadata_accepts_255_character_series(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """The length cap accepts its exact boundary."""
+        book = _create_book(session, 1, series="Before")
+        value = "x" * 255
+
+        resp = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [book.id],
+            "field": "series",
+            "value": value,
+        })
+
+        assert resp.status_code == 200
+        assert resp.json()["updated"] == 1
+        session.refresh(book)
+        assert book.series == value
+
+    def test_bulk_metadata_series_cap_applies_after_stripping(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """The bulk cap counts the stripped name, as the single book writes do."""
+        padded = _create_book(session, 1, series="Before")
+        over = _create_book(session, 1, series="Before")
+        accepted = "   " + "x" * 255
+        rejected = "   " + "y" * 256
+
+        ok = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [padded.id],
+            "field": "series",
+            "value": accepted,
+        })
+        too_long = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [over.id],
+            "field": "series",
+            "value": rejected,
+        })
+        session.refresh(padded)
+        session.refresh(over)
+
+        assert (ok.status_code, ok.json(), padded.series) == (
+            200,
+            {"updated": 1, "skipped": 0, "skipped_ids": []},
+            "x" * 255,
+        )
+        assert (too_long.status_code, too_long.json(), over.series) == (
+            422,
+            {"detail": "series must be at most 255 characters"},
+            "Before",
+        )
+
+    @pytest.mark.parametrize("value", ["", "   ", "\t\r\n"])
+    def test_bulk_metadata_rejects_empty_or_whitespace_series(
+        self, client: TestClient, session: Session, value: str
+    ) -> None:
+        """An empty input cannot accidentally clear a selection."""
+        book = _create_book(session, 1, series="Before")
+
+        resp = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [book.id],
+            "field": "series",
+            "value": value,
+        })
+
+        assert resp.status_code == 422
+        assert resp.json() == {"detail": "series must not be empty"}
+        session.refresh(book)
+        assert book.series == "Before"
+
+    def test_bulk_metadata_rejects_non_string_series(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """The series validator does not stringify arbitrary values."""
+        book = _create_book(session, 1, series="Before")
+
+        resp = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [book.id],
+            "field": "series",
+            "value": 42,
+        })
+
+        assert resp.status_code == 422
+        assert resp.json() == {"detail": "series must be a string"}
+        session.refresh(book)
+        assert book.series == "Before"
+
+    def test_bulk_metadata_skips_an_exactly_equal_series(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """An already equal value is reported as skipped, not rewritten."""
+        book = _create_book(session, 1, series="Dune")
+
+        resp = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [book.id],
+            "field": "series",
+            "value": "Dune",
+        })
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "updated": 0,
+            "skipped": 1,
+            "skipped_ids": [book.id],
+        }
+
+    def test_bulk_metadata_null_clears_series(
+        self, client: TestClient, session: Session
+    ) -> None:
+        """An explicit JSON null clears series, as specified in plan 93."""
+        book = _create_book(session, 1, series="Before")
+
+        resp = client.post("/api/hygiene/bulk-metadata", json={
+            "book_ids": [book.id],
+            "field": "series",
+            "value": None,
+        })
+
+        assert resp.status_code == 200
+        assert resp.json() == {"updated": 1, "skipped": 0, "skipped_ids": []}
+        session.refresh(book)
+        assert book.series is None
+
+
+@pytest.mark.anyio
+async def test_bulk_series_cap_and_refusal_message_name_the_shared_constant() -> None:
+    """The bulk set refuses at the column's limit and says that number out loud.
+
+    Plan 93 fix round item 8: the cap and the sentence that explains it used to be
+    two hand-written 255s in the same function, so one could be raised without the
+    other following and leave a refusal that names a limit it does not enforce.
+    """
+    exact = "x" * SERIES_MAX_LENGTH
+    assert await hygiene_router._validate_series(exact, None) == exact
+
+    with pytest.raises(HTTPException) as exc_info:
+        await hygiene_router._validate_series("x" * (SERIES_MAX_LENGTH + 1), None)
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.detail == f"series must be at most {SERIES_MAX_LENGTH} characters"

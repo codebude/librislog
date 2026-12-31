@@ -1,6 +1,9 @@
 """Unit tests for app.services.book_import module."""
 
+import inspect
 import json
+import re
+import traceback
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -62,6 +65,22 @@ def test_source_backend_error_with_status() -> None:
 def test_source_backend_error_without_status() -> None:
     exc = bi.SourceBackendError("google_books")
     assert exc.status_code is None
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [
+        (429, "rate_limited"),
+        (None, "unreachable"),
+        (500, "unexpected_response"),
+        (400, "unexpected_response"),
+    ],
+)
+def test_source_backend_error_has_a_machine_readable_reason(
+    status_code: int | None, expected: str
+) -> None:
+    exc = bi.SourceBackendError("bnf", status_code)
+    assert exc.reason == expected
 
 
 # ── _truncate_api_key ──────────────────────────────────────────────────────────
@@ -199,6 +218,39 @@ async def test_search_with_progress_general_exception(monkeypatch: pytest.Monkey
     async for e in bi.search_with_progress("query", "title"):
         events.append(e)
     assert any(e.get("stage") == "open_library" and e.get("status") == "error" for e in events)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [
+        (429, "rate_limited"),
+        (None, "unreachable"),
+        (503, "unexpected_response"),
+    ],
+)
+@pytest.mark.anyio
+async def test_search_with_progress_carries_the_source_failure_reason(
+    monkeypatch: pytest.MonkeyPatch, status_code: int | None, expected: str
+) -> None:
+    monkeypatch.setattr(
+        bi,
+        "_search_open_library",
+        AsyncMock(side_effect=bi.SourceBackendError("open_library", status_code)),
+    )
+    monkeypatch.setattr(bi, "_search_bnf", AsyncMock(return_value=[]))
+    monkeypatch.setattr(bi, "_search_inventaire", AsyncMock(return_value=[]))
+    monkeypatch.setattr(bi, "_search_loc", AsyncMock(return_value=[]))
+    monkeypatch.setattr(bi, "_search_dnb", AsyncMock(return_value=[]))
+
+    events = []
+    async for event in bi.search_with_progress("query", "title"):
+        events.append(event)
+
+    assert {
+        "stage": "open_library",
+        "status": "error",
+        "reason": expected,
+    } in events
 
 
 # ── search ─────────────────────────────────────────────────────────────────────
@@ -395,29 +447,25 @@ def test_map_open_library_minimal() -> None:
 
 @pytest.mark.anyio
 async def test_search_google_books_retry_then_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    responses = []
-    for i in range(2):
-        resp = MagicMock()
-        resp.status_code = 429
-        resp.content = b""
-        resp.is_success = False
-        responses.append(resp)
+    resp = MagicMock()
+    resp.status_code = 429
+    resp.content = b""
+    resp.is_success = False
     success_resp = MagicMock()
     success_resp.status_code = 200
     success_resp.content = b'{"items": []}'
     success_resp.is_success = True
     success_resp.json.return_value = {"items": []}
-    responses.append(success_resp)
 
     fake_client = AsyncMock()
-    fake_client.get.side_effect = responses
+    fake_client.get.side_effect = [resp, success_resp]
 
     # Patch asyncio.sleep to avoid actual delays
     monkeypatch.setattr(bi.asyncio, "sleep", AsyncMock())
 
     results = await bi._search_google_books("query", "title", "key", fake_client)
     assert results == []
-    assert fake_client.get.call_count == 3
+    assert fake_client.get.call_count == 2
 
 
 @pytest.mark.anyio
@@ -2002,6 +2050,269 @@ def test_sanitize_cql_term_removes_quotes_and_backslashes(raw: str) -> None:
     assert "\\" not in cleaned
 
 
+def _source_response(
+    status_code: int, retry_after: str | None = None
+) -> httpx.Response:
+    text = "<searchRetrieveResponse/>" if status_code == 200 else "unavailable"
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    return httpx.Response(
+        status_code,
+        text=text,
+        headers=headers,
+        request=httpx.Request("GET", "https://example.test"),
+    )
+
+
+def _source_success(source: str) -> httpx.Response:
+    if source == "google_books":
+        return httpx.Response(
+            200,
+            json={"items": []},
+            request=httpx.Request("GET", "https://example.test"),
+        )
+    return _source_response(200)
+
+
+async def _run_source_search(
+    source: str, client: AsyncMock
+) -> list[BookImportCandidate]:
+    if source == "google_books":
+        return await bi._search_google_books("Dune", "title", "key", client)
+    if source == "bnf":
+        return await bi._search_bnf("Dune", "title", client)
+    return await bi._search_dnb("Faust", "title", client)
+
+
+def _patch_retry_delays(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    sleep = AsyncMock()
+    monkeypatch.setattr(bi.asyncio, "sleep", sleep)
+    monkeypatch.setattr(bi.random, "uniform", lambda _start, _end: 0.0)
+    return sleep
+
+
+_RETRY_SOURCES = ("google_books", "bnf", "dnb")
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.parametrize(("retry_after", "expected"), [("7", 7), ("0", 0)])
+@pytest.mark.anyio
+async def test_retry_after_delta_seconds_replace_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    retry_after: str,
+    expected: int,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429, retry_after=retry_after),
+        _source_success(source),
+    ]
+
+    assert await _run_source_search(source, fake_client) == []
+
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(expected)
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_rate_limited_response_is_retried_once(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [_source_response(429) for _ in range(4)]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await _run_source_search(source, fake_client)
+
+    assert excinfo.value.reason == "rate_limited"
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_service_unavailable_keeps_existing_retry_budget(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [_source_response(503) for _ in range(4)]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await _run_source_search(source, fake_client)
+
+    assert excinfo.value.status_code == 503
+    assert fake_client.get.call_count == bi._MAX_RETRIES + 1
+    assert [call.args[0] for call in sleep.await_args_list] == [
+        bi._RETRY_BASE_DELAY * (2 ** attempt)
+        for attempt in range(bi._MAX_RETRIES)
+    ]
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_late_rate_limit_uses_current_response_budget(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(status) for status in (503, 429, 503, 503)
+    ]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await _run_source_search(source, fake_client)
+
+    assert fake_client.get.call_count == 2
+    assert excinfo.value.status_code == 429
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_early_rate_limit_keeps_global_retry_cap(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(status) for status in (429, 503, 503, 503)
+    ]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await _run_source_search(source, fake_client)
+
+    assert fake_client.get.call_count == 4
+    assert excinfo.value.status_code == 503
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_retry_after_is_capped(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429, retry_after="600"),
+        _source_success(source),
+    ]
+
+    assert await _run_source_search(source, fake_client) == []
+
+    sleep.assert_awaited_once_with(20.0)
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.parametrize(
+    "retry_after",
+    ["", "not-a-number", "Wed, 30 Dec 2026 23:59:59 GMT", "-1", "1.5"],
+)
+@pytest.mark.anyio
+async def test_invalid_retry_after_uses_computed_backoff(
+    monkeypatch: pytest.MonkeyPatch, source: str, retry_after: str
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429, retry_after=retry_after),
+        _source_success(source),
+    ]
+
+    assert await _run_source_search(source, fake_client) == []
+
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.parametrize("source", _RETRY_SOURCES)
+@pytest.mark.anyio
+async def test_retry_after_adds_no_jitter(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    jitter = MagicMock(return_value=0.25)
+    monkeypatch.setattr(bi.random, "uniform", jitter)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429, retry_after="7"),
+        _source_success(source),
+    ]
+
+    assert await _run_source_search(source, fake_client) == []
+
+    sleep.assert_awaited_once_with(7)
+    jitter.assert_not_called()
+
+
+@pytest.mark.parametrize("status_code", sorted(bi._RETRYABLE_STATUSES))
+@pytest.mark.anyio
+async def test_search_bnf_retries_retryable_status(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [_source_response(status_code), _source_response(200)]
+
+    results = await bi._search_bnf("Dune", "title", fake_client)
+
+    assert results == []
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.anyio
+async def test_search_bnf_retries_a_rate_limit_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429) for _ in range(bi._RATE_LIMIT_ATTEMPT_LIMIT)
+    ]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await bi._search_bnf("Dune", "title", fake_client)
+
+    assert excinfo.value.reason == "rate_limited"
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.anyio
+async def test_search_bnf_does_not_retry_a_non_retryable_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.return_value = _source_response(400)
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await bi._search_bnf("Dune", "title", fake_client)
+
+    assert excinfo.value.reason == "unexpected_response"
+    assert fake_client.get.call_count == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_search_bnf_raises_backend_error_on_transport_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = httpx.ConnectError("boom")
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await bi._search_bnf("Dune", "title", fake_client)
+
+    assert excinfo.value.source == "bnf"
+    assert excinfo.value.reason == "unreachable"
+    assert fake_client.get.call_count == 1
+    sleep.assert_not_awaited()
+
+
 @pytest.mark.anyio
 async def test_search_bnf_title_with_quotes_still_queries(monkeypatch: pytest.MonkeyPatch) -> None:
     """A quote in a title must not break the CQL query into a silent empty result."""
@@ -2849,8 +3160,62 @@ async def test_search_dnb_invalid_isbn_returns_no_request() -> None:
         assert await bi._search_dnb("not-an-isbn", "isbn", client) == []
 
 
+@pytest.mark.parametrize("status_code", sorted(bi._RETRYABLE_STATUSES))
 @pytest.mark.anyio
-async def test_search_dnb_raises_backend_error_on_http_status() -> None:
+async def test_search_dnb_retries_retryable_status(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [_source_response(status_code), _source_response(200)]
+
+    results = await bi._search_dnb("Faust", "title", fake_client)
+
+    assert results == []
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.anyio
+async def test_search_dnb_retries_a_rate_limit_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = [
+        _source_response(429) for _ in range(bi._RATE_LIMIT_ATTEMPT_LIMIT)
+    ]
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await bi._search_dnb("Faust", "title", fake_client)
+
+    assert excinfo.value.reason == "rate_limited"
+    assert fake_client.get.call_count == 2
+    sleep.assert_awaited_once_with(bi._RETRY_BASE_DELAY)
+
+
+@pytest.mark.anyio
+async def test_search_dnb_does_not_retry_a_non_retryable_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep = _patch_retry_delays(monkeypatch)
+    fake_client = AsyncMock()
+    fake_client.get.return_value = _source_response(400)
+
+    with pytest.raises(bi.SourceBackendError) as excinfo:
+        await bi._search_dnb("Faust", "title", fake_client)
+
+    assert excinfo.value.reason == "unexpected_response"
+    assert fake_client.get.call_count == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_search_dnb_raises_backend_error_on_http_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_retry_delays(monkeypatch)
+
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(503, text="unavailable")
 
@@ -2872,6 +3237,7 @@ async def test_search_dnb_raises_backend_error_on_transport_failure() -> None:
             await bi._search_dnb("Faust", "title", client)
 
     assert excinfo.value.source == "dnb"
+    assert excinfo.value.reason == "unreachable"
 
 
 @pytest.mark.anyio
@@ -2901,3 +3267,819 @@ def test_dnb_is_skipped_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     spec = next(s for s in bi._build_sources("") if s.stage == "dnb")
     assert spec.enabled() is False
     assert spec.display_name == "Deutsche Nationalbibliothek"
+
+
+# ── Open Library subtitle field ────────────────────────────────────────────────
+
+#: Every field Open Library is asked for. It only returns what the ``fields``
+#: parameter names, so a missing name here is a permanently empty column, and a
+#: dropped one is a silent regression in the candidates.
+OPEN_LIBRARY_REQUESTED_FIELDS: set[str] = {
+    "title",
+    "author_name",
+    "isbn",
+    "publisher",
+    "first_publish_year",
+    "number_of_pages_median",
+    "subject",
+    "cover_i",
+    "language",
+    "subtitle",
+    # The two series fields. A field outside this list is never returned, so an
+    # unrequested series is indistinguishable from a book with no series.
+    "series_name",
+    "series_position",
+}
+
+
+def _open_library_transport(seen: dict) -> httpx.MockTransport:
+    """Record the outgoing ``fields`` parameter and answer with no docs."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["fields"] = request.url.params.get("fields", "")
+        seen["limit"] = request.url.params.get("limit", "")
+        return httpx.Response(200, json={"docs": []})
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.parametrize(
+    ("query", "search_type", "expected_limit"),
+    [
+        ("9781234567897", "isbn", "5"),
+        ("Dune", "title", "10"),
+    ],
+)
+@pytest.mark.anyio
+async def test_search_open_library_requests_the_subtitle_and_series_fields(
+    query: str, search_type: str, expected_limit: str
+) -> None:
+    """An unrequested field is always empty, whatever the docs would have carried.
+
+    The asserted set is every field ``map_open_library`` reads, subtitle and the
+    ``series_name``/``series_position`` pair included, and it is checked in both
+    query branches, because the two ``fields`` strings are written out separately.
+    """
+    seen: dict = {}
+
+    async with httpx.AsyncClient(transport=_open_library_transport(seen)) as client:
+        await bi._search_open_library(query, search_type, client)
+
+    assert set(seen["fields"].split(",")) == OPEN_LIBRARY_REQUESTED_FIELDS
+    # The two branches differ only in query and limit, both unchanged here.
+    assert seen["limit"] == expected_limit
+
+
+@pytest.mark.parametrize(
+    ("doc", "expected"),
+    [
+        ({"title": "Dune", "subtitle": "The Saga of Dune"}, "The Saga of Dune"),
+        # No subtitle in the doc, and an empty one, both stay unset rather than
+        # becoming an empty string the import form would show.
+        ({"title": "Dune"}, None),
+        ({"title": "Dune", "subtitle": ""}, None),
+        # A whitespace-only subtitle is different: a non-empty string is truthy, so the
+        # mapper's `or None` keeps it and it would be stored as a blank subtitle. This
+        # row records what the code does today rather than what it ideally would, so
+        # trimming here stays a decision someone takes on purpose.
+        ({"title": "Dune", "subtitle": "   "}, "   "),
+    ],
+)
+def test_map_open_library_carries_the_subtitle(doc: dict, expected: str | None) -> None:
+    assert bi.map_open_library(doc).subtitle == expected
+
+
+# ── Series and volume from Open Library (plan 93, 7.1) ───────────────────────
+
+#: Every value ``_parse_series_position`` has to survive. D20 makes "never
+#: raises" a requirement rather than a nicety: inside ``_search_open_library``
+#: the mapping runs after the request handler, at
+#: ``backend/app/services/book_import.py``'s list comprehension over the docs,
+#: so one raise there is turned into one source-wide ``backend_error`` event by
+#: the source runner and every Open Library candidate for that search is lost.
+#: The expected column is what the parser answers, not a wish: the plan fixes
+#: the digit-run rule, the nine-character cap, and the span refusal.
+SERIES_POSITION_CASES: list[tuple[str, object, int | None]] = [
+    # D20's junk list.
+    ("none", None, None),
+    ("list", ["1"], None),
+    ("int", 1, None),
+    ("float", 1.0, None),
+    ("bool", True, None),
+    ("empty string", "", None),
+    ("roman numeral only", "Vol. I", None),
+    ("volume with parenthetical", "1 (of 5)", 1),
+    ("french tome", "t. 3", 3),
+    ("twenty digit string", "12345678901234567890", None),
+    # The measured Open Library shapes: a digit run on its own.
+    ("bare digit run", "1", 1),
+    ("numbered prefix", "no. 12", 12),
+    ("trailing punctuation", "7.", 7),
+    ("surrounding spaces", " 7 ", 7),
+    ("zero is a volume", "0", 0),
+    ("nine digits is at the cap", "123456789", 123456789),
+    ("ten digits is past the cap", "1234567890", None),
+    # A span is not a position: storing 1 for a "1-7" box set is the
+    # wrong-volume guess D8 refuses. A span is also written with more than one
+    # kind of dash, so the refusal has to know the whole dash set.
+    ("span", "1-7", None),
+    ("span with spaces", "1 - 7", None),
+    ("span after words", "Book 1-12", None),
+    # The dashes are written as escapes so the file holds no literal dash
+    # characters: U+2013, U+2014 and U+2212 are what catalogues actually print.
+    ("en dash span", "1\u20137", None),
+    ("en dash span with spaces", "1 \u2013 7", None),
+    ("em dash span", "1\u20147", None),
+    ("minus sign span", "1\u22127", None),
+    # A digit run that a dash or minus sign sits in front of states a negative
+    # position, and no path may store one: the schemas refuse a negative volume
+    # outright (D8), so reading "-3" as its own absolute value 3 invents a volume
+    # for a book that says it has none. All four characters are here, because the
+    # set behind the guard is the same set in both roles, and a battery that tried
+    # only two of them in this role would let a guard narrowed to hyphen-minus pass.
+    ("dash before the digits", "tome -3", None),
+    ("leading minus", "-3", None),
+    ("spaced leading minus", " -3", None),
+    ("unicode minus before the digits", "\u22123", None),
+    ("en dash before the digits", "\u20133", None),
+    ("em dash before the digits", "\u20143", None),
+    ("en dash before a spaced digit", "tome \u2013 3", None),
+    ("em dash before a spaced digit", "tome \u2014 3", None),
+    ("dash before a spaced digit", "tome - 3", None),
+    # A dash with no digit behind it ranges nothing, so it stays a position.
+    ("trailing dash", "3-", 3),
+    ("no digits at all", "vol. one", None),
+]
+
+
+@pytest.mark.parametrize(
+    ("label", "value", "expected"),
+    SERIES_POSITION_CASES,
+    ids=[case[0] for case in SERIES_POSITION_CASES],
+)
+def test_parse_series_position_answers_every_input(label: str, value: object, expected: int | None) -> None:
+    """The position parser is total: an answer for every input, a raise for none."""
+    assert bi._parse_series_position(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("doc", "expected_series", "expected_volume"),
+    [
+        # The measured shape: both fields are lists, entry 0 is the value.
+        (
+            {"title": "Stone", "series_name": ["Harry Potter"], "series_position": ["1"]},
+            "Harry Potter",
+            1,
+        ),
+        # Several names is routine for box sets: entry 0 wins (D10).
+        (
+            {"title": "Stone", "series_name": ["Harry Potter", "Harry Potter Collection"],
+             "series_position": ["1", "1"]},
+            "Harry Potter",
+            1,
+        ),
+        # Absent, empty, and unusable entries all mean "this source says nothing".
+        ({"title": "Stone"}, None, None),
+        ({"title": "Stone", "series_name": [], "series_position": []}, None, None),
+        ({"title": "Stone", "series_name": [None], "series_position": [None]}, None, None),
+        ({"title": "Stone", "series_name": ["   "], "series_position": [""]}, None, None),
+        # A bare string is not a list, so it is never indexed into: entry 0 of
+        # "Harry Potter" would otherwise store the letter "H".
+        ({"title": "Stone", "series_name": "Harry Potter"}, None, None),
+        ({"title": "Stone", "series_position": "3"}, None, None),
+        ({"title": "Stone", "series_name": ["Potter"], "series_position": [3]}, "Potter", None),
+        # A span names no single volume.
+        (
+            {"title": "Stone", "series_name": ["Harry Potter"], "series_position": ["1-7"]},
+            "Harry Potter",
+            None,
+        ),
+        # Surrounding spaces go, the way every other path that stores a series
+        # trims it, so one series cannot become two.
+        (
+            {"title": "Stone", "series_name": ["  Discworld  "], "series_position": [" 8 "]},
+            "Discworld",
+            8,
+        ),
+        # A name longer than the 255 characters the column holds cannot be
+        # built into a candidate at all: SQLModel validates on construction, so
+        # passing it through would raise inside the mapper and cost the whole
+        # source its results. Refusing it costs one book its series.
+        ({"title": "Stone", "series_name": ["A" * 256]}, None, None),
+        ({"title": "Stone", "series_name": ["A" * 255]}, "A" * 255, None),
+    ],
+)
+def test_map_open_library_carries_the_series_and_volume(
+    doc: dict, expected_series: str | None, expected_volume: int | None
+) -> None:
+    candidate = bi.map_open_library(doc)
+    assert candidate.series == expected_series
+    assert candidate.volume_number == expected_volume
+
+
+def test_map_open_library_logs_the_discarded_series_names(caplog: pytest.LogCaptureFixture) -> None:
+    """D10: the extra names are logged at debug level, never dropped in silence.
+
+    Asserted as "the discarded names appear", not as one exact rendering: how the
+    list is written is the logging module's business, and a test that restates
+    ``['B', 'C']`` breaks on any unrelated change to the message.
+    """
+    with caplog.at_level("DEBUG", logger="app.services.book_import"):
+        candidate = bi.map_open_library(
+            {"title": "Omnibus", "isbn": ["9781234567897"], "series_name": ["Keeper", "Second Name", "Third Name"]}
+        )
+    assert candidate.series == "Keeper"
+    messages = [record.message for record in caplog.records if "Discarded extra series names" in record.message]
+    assert messages, "the discarded names were dropped without a log line"
+    logged = " ".join(messages)
+    assert "Second Name" in logged
+    assert "Third Name" in logged
+
+
+def test_log_discarded_series_names_copies_nothing_when_debug_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The discarded tail is only sliced when something will read it.
+
+    ``logger.debug`` evaluates its arguments before the level check, so the
+    ``value[1:]`` copy is built per multi-series book per search even though the
+    line is dropped. A list subclass counts the slices, which is the only way to
+    see the copy at all: nothing about the logged text changes either way.
+    """
+    calls: list[int] = []
+
+    class _CountingNames(list):
+        def __getitem__(self, index: object) -> object:
+            if isinstance(index, slice):
+                calls.append(1)
+            return list.__getitem__(self, index)
+
+    monkeypatch.setattr(bi.logger, "isEnabledFor", lambda _level: False)
+    names = _CountingNames(["First", "Second", "Third"])
+    bi._log_discarded_series_names(names, "Omnibus")
+    assert calls == [], "the discarded tail was copied for a logger that drops it"
+
+    monkeypatch.setattr(bi.logger, "isEnabledFor", lambda _level: True)
+    bi._log_discarded_series_names(names, "Omnibus")
+    assert len(calls) == 1, "with debug on, the tail should be built exactly once"
+
+
+def test_map_open_library_logs_a_refused_series_span(caplog: pytest.LogCaptureFixture) -> None:
+    """The span refusal is the one case where a position was there and went unused."""
+    with caplog.at_level("DEBUG", logger="app.services.book_import"):
+        candidate = bi.map_open_library(
+            {"title": "Box", "series_name": ["Discworld"], "series_position": ["1-7"]}
+        )
+    assert candidate.volume_number is None
+    assert any("span" in record.message.lower() for record in caplog.records)
+
+
+# ── Series and volume from Hardcover (plan 93, 7.2) ──────────────────────────
+
+#: The GraphQL selection has to ask for the series or the mapper never sees one,
+#: and the name is one level down: a ``book_series`` row carries ``position`` and
+#: the ``series`` it points at, and only that ``series`` carries ``name``. Asking
+#: for a ``name`` on the row itself is a schema error, which makes Hardcover
+#: answer the whole request with ``errors`` and return nothing at all.
+def test_hardcover_query_selects_the_series_name_and_position() -> None:
+    selection = " ".join(bi.HARDCOVER_BOOK_MAPPINGS_QUERY.split())
+    assert "book_series {" in selection
+    assert re.search(r"book_series \{ [^}]*series \{ name \}[^}]*position[^}]*\}", selection)
+
+
+#: Entry shapes the two sources have been seen to hand over. ``_first_series_name``
+#: is shared, because Open Library reports ``series_name`` as a list of bare
+#: strings while Hardcover reports ``book_series`` rows, so the one reader has to
+#: answer both without ever indexing into a string.
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        # Hardcover's real row: the name sits inside the ``series`` the row points at.
+        ([{"position": 8.0, "series": {"name": "Discworld"}}], "Discworld"),
+        # A row that names itself, the flatter shape the plan allows for.
+        ([{"name": "Discworld", "position": 8}], "Discworld"),
+        # Open Library reports the name directly.
+        (["Harry Potter"], "Harry Potter"),
+        # Several names: entry 0 wins, the rest are logged by the mapper (D10).
+        (["A", "B"], "A"),
+        ([{"name": "A"}, {"name": "B"}], "A"),
+        # Surrounding spaces go, the way every other path that stores a series
+        # trims it, so one series cannot become two by accident.
+        (["  Discworld  "], "Discworld"),
+        # Nothing usable, in all the ways a payload can be unusable.
+        (None, None),
+        ([], None),
+        ("Discworld", None),
+        ([None], None),
+        ([1], None),
+        (["   "], None),
+        ([{"position": 1}], None),
+        ([{"name": None}], None),
+        ([{"name": 7}], None),
+        ([{"series": None}], None),
+        ([{"series": "Discworld"}], None),
+        ([{"series": {}}], None),
+        # A name longer than the 255 characters the column holds cannot be built
+        # into a candidate at all: SQLModel validates on construction, so handing
+        # it on would raise inside the mapper and cost the whole source its
+        # results. Refusing it costs one book its series.
+        (["A" * 255], "A" * 255),
+        (["A" * 256], None),
+    ],
+)
+def test_first_series_name_reads_every_entry(value: object, expected: str | None) -> None:
+    assert bi._first_series_name(value) == expected
+
+
+def test_first_series_name_keeps_strict_entry_zero_by_design() -> None:
+    """An empty entry 0 costs the name even when a later entry holds one.
+
+    This is the intended behaviour, not a bug to fix, and it is the cost of a
+    deliberate ruling. ``series_name`` and ``series_position`` arrive as two
+    independent lists, so the only pairing that can be trusted is entry 0 of each.
+    Picking the first *usable* entry of each list independently can join one
+    volume's name to another volume's position, and a book in the wrong series is
+    a worse outcome than a book with no series. ``["", "Discworld"]`` therefore
+    stores no name, and the discarded entries are logged.
+    """
+    assert bi._first_series_name(["", "Discworld"]) is None
+    assert bi._first_series_position(["", "3"]) is None
+
+
+#: The same for the position of a Hardcover row, whose values are numbers rather
+#: than the free text Open Library reports.
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ([{"position": 8.0, "series": {"name": "S"}}], 8),
+        ([{"position": 8, "series": {"name": "S"}}], 8),
+        ([{"position": "3", "series": {"name": "S"}}], 3),
+        ([{"position": "no. 12"}], 12),
+        ([{"position": 0}], 0),
+        ([{"position": -1}], None),
+        ([{"position": 0.5}], None),
+        ([{"position": 2.5}], None),
+        ([{"position": "1-7"}], None),
+        ([{"position": True}], None),
+        ([{"position": None}], None),
+        ([{}], None),
+        (["1"], None),
+        ([None], None),
+        ([], None),
+        (None, None),
+        ("3", None),
+    ],
+)
+def test_first_hardcover_series_position_reads_entry_zero(value: object, expected: int | None) -> None:
+    assert bi._first_hardcover_series_position(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("position", "expected"),
+    [
+        (1, 1),
+        (8.0, 8),
+        ("3", 3),
+        ("no. 12", 12),
+        (0, 0),
+        (True, None),
+        (False, None),
+        (None, None),
+        (-1, None),
+        (-0.5, None),
+        (0.5, None),
+        (2.5, None),
+        ("1-7", None),
+        ("Vol. I", None),
+        (["1"], None),
+        ({"position": 1}, None),
+        (1234567890, None),
+        # The cap is a numeric bound, not a string length: Python 3.14 refuses to
+        # turn an int with more than 4300 digits into a string at all, so a length
+        # check would raise on the very value the guard exists to refuse. These
+        # carry an explicit id because pytest would otherwise stringify them.
+        pytest.param(10**10, None, id="ten billion is past the cap"),
+        pytest.param(10**5000, None, id="five thousand digit int"),
+        pytest.param(-(10**5000), None, id="negative five thousand digit int"),
+        (1e30, None),
+        # The float specials the helper's "never raises" promise covers. nan and
+        # the infinities fail the whole-number test rather than the range test;
+        # negative zero is zero, and zero is a volume (D8), so it is kept.
+        (float("inf"), None),
+        pytest.param(float("-inf"), None, id="negative infinity"),
+        (float("nan"), None),
+        pytest.param(-0.0, 0, id="negative zero is zero and zero is a volume"),
+        (123456789, 123456789),
+        (123456789.0, 123456789),
+    ],
+)
+def test_hardcover_position_is_also_total(position: object, expected: int | None) -> None:
+    """A surprise in a Hardcover position costs the volume, never the source."""
+    assert bi._hardcover_series_position(position) == expected
+
+
+def test_map_hardcover_carries_the_series_and_volume() -> None:
+    edition = {
+        "title": "Mort",
+        "book": {
+            "book_series": [{"position": 8.0, "series": {"name": "Discworld"}}],
+        },
+    }
+    candidate = bi.map_hardcover(edition)
+    assert candidate is not None
+    assert candidate.series == "Discworld"
+    assert candidate.volume_number == 8
+
+
+def test_map_hardcover_without_a_series_block_still_maps() -> None:
+    """An edition that reports no book block maps with both fields unset."""
+    candidate = bi.map_hardcover({"title": "Book"})
+    assert candidate is not None
+    assert candidate.series is None
+    assert candidate.volume_number is None
+
+
+#: The series rows one Hardcover book carries, in the shape its API reports them:
+#: the name sits one level down, inside the ``series`` each row points at.
+_DISCWORLD_ROWS: list[dict] = [{"position": 8, "series": {"name": "Discworld"}}]
+
+
+@pytest.mark.parametrize(
+    ("book_node", "expected"),
+    [
+        # An explicit "book": null keeps the key, so a ``.get("book", {})`` default
+        # does not apply and the value is None: the shape this helper exists for.
+        (None, None),
+        ("Discworld", None),
+        ([{"position": 1}], None),
+        ({}, None),
+        ({"book_series": None}, None),
+        # A key spelled almost right is not the key, and a node whose rows hang off
+        # some other key has no series here. This row is what the previous revision
+        # of the positive case could not see: its input and its expectation were the
+        # same literal, so it passed for any implementation that handed the value
+        # back untouched, including one reading the wrong key off a dict.
+        ({"bookSeries": _DISCWORLD_ROWS}, None),
+        # The one row that expects a value. The node carries sibling keys, so an
+        # implementation returning what it was handed fails this row rather than
+        # passing it: what it was handed is the node, and the node is not the rows.
+        ({"id": "OL3418893M", "title": "Mort", "book_series": _DISCWORLD_ROWS}, _DISCWORLD_ROWS),
+    ],
+)
+def test_hardcover_series_rows_reads_a_book_node_without_raising(
+    book_node: object, expected: object
+) -> None:
+    """The series read this feature added is total for any book node.
+
+    Two things are pinned here, and they are different. Nothing may raise, whatever
+    the node holds, because a null book node has to cost a candidate its series and
+    nothing more: ``map_hardcover`` runs bare in its loop and ``_search_hardcover``
+    turns any exception into an empty result, so one odd edition would otherwise
+    discard the whole Hardcover search. And the rows do arrive when they are there,
+    under that key and not a near miss, which is the half an all-``None`` table
+    cannot show.
+
+    Scope note: the taggings and description reads in ``map_hardcover`` have the
+    same shape and run before this one. They are tracked as a separate follow-up,
+    and the next test pins what that leaves broken, so this passing test is not
+    evidence that the null path is finished work.
+    """
+    assert bi._hardcover_series_rows(book_node) == expected
+
+
+def test_map_hardcover_still_crashes_on_the_taggings_read_for_a_null_book() -> None:
+    """The tracked follow-up, pinned so its blast radius stays visible.
+
+    A null book node still raises, and the raise is the pre-existing taggings
+    read, which runs first. That line and the description read next to it are the
+    two line fix this round deliberately left out of the feature commit; the
+    series read above no longer needs it. When those lines are hardened, this test
+    is the one to delete, and the candidate it mentions should then map with both
+    series fields unset.
+    """
+    source_lines, start_line = inspect.getsourcelines(bi.map_hardcover)
+    taggings_offset = next(
+        index
+        for index, line in enumerate(source_lines)
+        if line.strip().startswith("taggings = edition.get(")
+    )
+    _TAGGINGS_READ_LINE = start_line + taggings_offset
+
+    with pytest.raises(AttributeError) as exc_info:
+        bi.map_hardcover({"title": "Stone", "book": None, "publishers": [], "editions": []})
+    frames = traceback.extract_tb(exc_info.value.__traceback__)
+    assert frames[-1].lineno == _TAGGINGS_READ_LINE, (
+        "the null book crash moved off the taggings read; harden that read and "
+        "the description read next to it, then delete this test"
+    )
+
+
+def test_map_hardcover_reads_series_rows_through_the_total_helper() -> None:
+    """The series line goes through the total helper, not the unsafe inline shape.
+
+    The null book path cannot be observed through ``map_hardcover`` at all, because
+    the taggings read in the test above raises first. So the line this plan added is
+    pinned by its shape: the ``book_series`` key is read through
+    ``_hardcover_series_rows``, and the two unsafe ``edition.get("book", {})`` reads
+    that remain are exactly the tracked pair, with nothing this plan added among
+    them.
+    """
+    source = inspect.getsource(bi.map_hardcover)
+    helper_calls = [line.strip() for line in source.splitlines() if "_hardcover_series_rows(" in line]
+    assert len(helper_calls) == 1, helper_calls
+    assert '.get("book_series")' not in source, (
+        "the inline book_series read is back, and it is the shape that turns an "
+        "explicit null book node into an AttributeError that costs the whole search"
+    )
+    unsafe_read_targets = sorted(
+        line.strip().split("=")[0].strip()
+        for line in source.splitlines()
+        if 'edition.get("book", {}).get' in line
+    )
+    assert unsafe_read_targets == ["blurb", "taggings"], unsafe_read_targets
+
+
+def test_map_hardcover_ignores_a_series_on_the_edition_level() -> None:
+    """The series hangs off the book, so a stray key beside it is not read."""
+    candidate = bi.map_hardcover({"title": "Book", "book_series": [{"name": "Nope"}]})
+    assert candidate is not None
+    assert candidate.series is None
+
+
+def test_map_hardcover_logs_the_discarded_series_names(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("DEBUG", logger="app.services.book_import"):
+        candidate = bi.map_hardcover(
+            {
+                "title": "Omnibus",
+                "isbn_13": "9781234567897",
+                "book": {
+                    "book_series": [
+                        {"name": "A", "position": 1},
+                        {"name": "B", "position": 1},
+                    ]
+                },
+            }
+        )
+    assert candidate is not None
+    assert candidate.series == "A"
+    assert any(
+        "Discarded extra series names" in record.message for record in caplog.records
+    )
+
+
+# ── Per-source request timeouts ────────────────────────────────────────────────
+
+#: The timeout of the client these tests inject into the source search functions.
+#: The cases below that expect this value therefore prove one thing only: a source
+#: adds no ``timeout=`` of its own on top of the client it was handed. They cannot
+#: see the budget the production code asks httpx for, because that budget is not
+#: what they inject. That budget is pinned by
+#: ``test_the_production_clients_ask_httpx_for_ten_seconds`` and by
+#: ``test_the_import_router_clients_ask_httpx_for_ten_seconds``.
+INJECTED_CLIENT_TIMEOUT_SECONDS: float = 10.0
+
+# Retuning an import search budget: the production value is written at four sites that
+# must move together, backend/app/services/book_import.py:325 and :478 plus
+# backend/app/routers/import_.py:52 and :82, and the two pin tests named above. There
+# is no config setting for it. The constant just above is a test control value, not the
+# production budget.
+
+#: Registry stage (plus ``google_books``, the fallback that is not in
+#: ``_build_sources``) mapped to the search function behind it. The two differ in
+#: name for the Library of Congress, whose stage is ``library_of_congress`` while its
+#: function is ``_search_loc``, so the mapping is spelled out rather than derived.
+SOURCE_SEARCH_FUNCTIONS: dict[str, str] = {
+    "open_library": "_search_open_library",
+    "bnf": "_search_bnf",
+    "inventaire": "_search_inventaire",
+    "library_of_congress": "_search_loc",
+    "dnb": "_search_dnb",
+}
+
+#: One row per import source: the stage as ``_build_sources`` names it, the search
+#: type to send, and the effective timeout that source's request must carry. The two
+#: credentialed sources (Google Books, Hardcover) are reached with a dummy credential
+#: because neither searches without one.
+TIMEOUT_CASES: tuple[tuple[str, str, float], ...] = (
+    ("open_library", "title", INJECTED_CLIENT_TIMEOUT_SECONDS),
+    ("bnf", "title", 15.0),
+    ("inventaire", "isbn", INJECTED_CLIENT_TIMEOUT_SECONDS),
+    ("library_of_congress", "title", 5.0),
+    ("dnb", "title", INJECTED_CLIENT_TIMEOUT_SECONDS),
+    ("hardcover", "title", INJECTED_CLIENT_TIMEOUT_SECONDS),
+    ("google_books", "title", INJECTED_CLIENT_TIMEOUT_SECONDS),
+)
+
+
+def _timeout_recorder() -> tuple[list[dict], httpx.MockTransport]:
+    """Capture the effective timeout of each request, answering with empty results.
+
+    httpx writes the timeout it will really use into ``request.extensions``, so what
+    is recorded here distinguishes a per-request override from the injected client
+    default. Every answer is empty, which keeps the reach of the cases narrow on
+    purpose: a Google Books result list with volumes would go on to probe cover image
+    sizes, and that second family of requests is not what is being checked here.
+    """
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append({"url": str(request.url), "timeout": dict(request.extensions.get("timeout") or {})})
+        host = request.url.host or ""
+        if "openlibrary" in host or "googleapis" in host:
+            # One body serves both JSON sources.
+            return httpx.Response(200, json={"docs": [], "items": [], "totalItems": 0})
+        if "inventaire" in host:
+            return httpx.Response(200, json={})
+        if "hardcover" in host:
+            # A GraphQL search with no hits: one request, no book_mappings follow-up.
+            return httpx.Response(
+                200, json={"data": {"search": {"results": {"found": 0, "hits": []}}}}
+            )
+        return httpx.Response(200, text="<searchRetrieveResponse/>")
+
+    return seen, httpx.MockTransport(handler)
+
+
+@pytest.mark.parametrize("search_type", ["title", "isbn"])
+@pytest.mark.anyio
+async def test_search_bnf_uses_its_own_timeout(search_type: str) -> None:
+    """BnF needs more than the injected budget, or French results are dropped."""
+    seen, transport = _timeout_recorder()
+
+    async with httpx.AsyncClient(
+        transport=transport, timeout=INJECTED_CLIENT_TIMEOUT_SECONDS
+    ) as client:
+        await bi._search_bnf(
+            "9782070612508" if search_type == "isbn" else "L'heure du Sud",
+            search_type,
+            client,
+        )
+
+    assert len(seen) == 1, "exactly one BnF request should be issued"
+    assert seen[0]["url"].startswith(bi.BNF_SRU_URL)
+    # The mutation this catches is the ``timeout=_BNF_TIMEOUT_SECONDS`` kwarg being
+    # deleted from the BnF request: the effective timeout then falls back to the
+    # client's, and this assertion sees it. Checking the constant as well would detect
+    # nothing extra, since a deleted kwarg leaves the constant untouched at 15.0.
+    assert seen[0]["timeout"] == {key: 15.0 for key in ("connect", "read", "write", "pool")}
+
+
+@pytest.mark.parametrize(("stage", "search_type", "expected_seconds"), list(TIMEOUT_CASES))
+@pytest.mark.anyio
+async def test_only_bnf_and_loc_override_the_injected_client_timeout(
+    stage: str, search_type: str, expected_seconds: float
+) -> None:
+    """The two sources with a stated reason to differ are the only two that do.
+
+    What a case proves is that the source issues its search request with no
+    ``timeout=`` of its own, so it carries the injected client's default. Only the
+    search request of each source is covered: the answers here are empty, so a
+    follow-up request family such as the Google Books cover probe never fires.
+    """
+    seen, transport = _timeout_recorder()
+    query = "9782070612508" if search_type == "isbn" else "Dune"
+
+    async with httpx.AsyncClient(
+        transport=transport, timeout=INJECTED_CLIENT_TIMEOUT_SECONDS
+    ) as client:
+        if stage == "google_books":
+            await bi._search_google_books(query, search_type, "dummy-key", client)
+        elif stage == "hardcover":
+            await bi._search_hardcover(query, search_type, "dummy-token", client)
+        else:
+            await getattr(bi, SOURCE_SEARCH_FUNCTIONS[stage])(query, search_type, client)
+
+    assert len(seen) == 1, f"{stage} should issue exactly one request"
+    assert seen[0]["timeout"] == {
+        key: expected_seconds for key in ("connect", "read", "write", "pool")
+    }
+
+
+def test_the_timeout_cases_cover_every_import_source() -> None:
+    """A new import source must join ``TIMEOUT_CASES`` rather than escape this guard."""
+    covered = {stage for stage, _, _ in TIMEOUT_CASES}
+    registered = {spec.stage for spec in bi._build_sources("dummy-token")}
+    assert covered == registered | {"google_books"}
+
+
+#: The kwargs every production shared-client site passes today, exactly ``timeout``
+#: and ``headers``: backend/app/services/book_import.py:325 and :478, and
+#: backend/app/routers/import_.py:52 and :82. The assertion below enforces that shape
+#: because a client built with extra machinery (``event_hooks``, ``transport``,
+#: ``mounts``, ``limits``, ``proxy``) is no longer the plain shared client whose budget
+#: this test is about, and a budget routed through one of those knobs, an event hook
+#: rewriting the read leg for instance, is invisible to an assertion on the timeout
+#: kwarg alone.
+SHARED_CLIENT_KWARG_NAMES: set[str] = {"timeout", "headers"}
+
+#: The four legs an httpx timeout resolves to, compared individually.
+TIMEOUT_LEG_NAMES: tuple[str, ...] = ("connect", "read", "write", "pool")
+
+
+def _client_construction_recorder() -> tuple[list[dict], type[httpx.AsyncClient]]:
+    """Record the position args and kwargs of every client built while installed."""
+    constructions: list[dict] = []
+
+    class _RecordingClient(httpx.AsyncClient):
+        def __init__(self, *args, **kwargs) -> None:
+            constructions.append({"args": args, "kwargs": dict(kwargs)})
+            super().__init__(*args, **kwargs)
+
+    return constructions, _RecordingClient
+
+
+def _assert_one_plain_ten_second_client(constructions: list[dict], label: str) -> None:
+    """Assert the clients recorded since the last mark are one plain 10 second build.
+
+    ``label`` names the call those constructions are attributed to, so a client built
+    somewhere else cannot stand in for the one this step was about. The timeout is read
+    through ``httpx.Timeout(...).as_dict()`` on purpose: the semantically identical
+    ``httpx.Timeout(10.0)`` then passes, while a timeout whose legs differ does not. Per
+    leg budgets are a different policy from one shared budget, so changing to one has to
+    fail here and be decided on rather than slip through.
+    """
+    assert len(constructions) == 1, (
+        f"{label} should build exactly one client, saw {len(constructions)}"
+    )
+    (construction,) = constructions
+    assert construction["args"] == ()
+    assert set(construction["kwargs"]) == SHARED_CLIENT_KWARG_NAMES
+    legs = httpx.Timeout(construction["kwargs"]["timeout"]).as_dict()
+    assert legs == {name: 10.0 for name in TIMEOUT_LEG_NAMES}
+
+
+@pytest.mark.anyio
+async def test_the_production_clients_ask_httpx_for_ten_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pin the shared budget ``search`` and ``search_with_progress`` hand httpx.
+
+    Expecting the value from a constant the code also reads would be a tautology: the
+    mutation of turning every shared ``timeout=10.0`` into ``timeout=99.0`` would stay
+    green. Each call is therefore driven on its own and its own construction asserted,
+    and the construction is checked as a shape (args, kwargs names, every timeout leg)
+    rather than as one float.
+    """
+    constructions, recorder = _client_construction_recorder()
+    monkeypatch.setattr(httpx, "AsyncClient", recorder)
+    for name in (
+        "_search_open_library",
+        "_search_bnf",
+        "_search_inventaire",
+        "_search_loc",
+        "_search_dnb",
+        "_search_hardcover",
+        "_search_google_books",
+    ):
+        monkeypatch.setattr(bi, name, AsyncMock(return_value=[]))
+
+    await bi.search("Dune", "title", api_key="")
+    _assert_one_plain_ten_second_client(constructions[0:1], "search()")
+    after_search = len(constructions)
+
+    async for _ in bi.search_with_progress("Dune", "title", api_key=""):
+        pass
+    _assert_one_plain_ten_second_client(constructions[after_search:], "search_with_progress()")
+
+    # Attribution above says each call got its own client; this says nothing else built
+    # one behind their backs.
+    assert len(constructions) == 2, "only the two driven calls should build a client"
+
+
+@pytest.mark.anyio
+async def test_the_import_router_clients_ask_httpx_for_ten_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The two import endpoints build a client of their own, so pin those too.
+
+    The endpoint functions are called directly with a stand-in user, which keeps the
+    auth dependency and the database out of the way: neither endpoint's client is built
+    through HTTP or session scaffolding, only around the search call. The stream
+    endpoint builds its client inside its generator, so its construction is only
+    recorded once the response body is consumed.
+    """
+    from app.routers import import_ as import_router
+
+    constructions, recorder = _client_construction_recorder()
+    monkeypatch.setattr(httpx, "AsyncClient", recorder)
+    monkeypatch.setattr(bi, "search", AsyncMock(return_value=[]))
+
+    async def _no_progress_events(*_args, **_kwargs):
+        return
+        yield  # pragma: no cover - makes this an (empty) async generator
+
+    monkeypatch.setattr(bi, "search_with_progress", _no_progress_events)
+
+    user = MagicMock()
+    await import_router.search_books("Dune", "title", user)
+    _assert_one_plain_ten_second_client(constructions[0:1], "search_books()")
+    after_search = len(constructions)
+
+    response = await import_router.search_books_stream("Dune", "title", "auto", user)
+    async for _ in response.body_iterator:
+        pass
+    _assert_one_plain_ten_second_client(
+        constructions[after_search:], "search_books_stream() event generator"
+    )
+
+    assert len(constructions) == 2, "only the two endpoints should build a client"

@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 from sqlmodel import Session
@@ -54,7 +55,7 @@ def test_data_export_zip_contains_manifest_and_books_json(client: TestClient) ->
 def test_data_export_csv_format(client: TestClient) -> None:
     create_resp = client.post(
         "/api/books",
-        json={"title": "Dune", "author": "Frank Herbert", "page_count": 412, "reading_status": "read", "medium": "Audiobook", "acquisition_status": "not_owned_anymore"},
+        json={"title": "Dune", "author": "Frank Herbert", "page_count": 412, "reading_status": "read", "medium": "Audiobook", "acquisition_status": "not_owned_anymore", "series": "Earthsea", "volume_number": 3},
     )
     assert create_resp.status_code == 201
 
@@ -71,10 +72,81 @@ def test_data_export_csv_format(client: TestClient) -> None:
         assert "tags.csv" in names
         books_csv = zf.read("books.csv").decode()
         assert "title,subtitle" in books_csv
-        assert "medium" in books_csv.splitlines()[0]
+        header = books_csv.splitlines()[0].split(",")
+        assert "medium" in header
+        # Both series columns are exported, so a backup carries a shelf and the
+        # volume order inside it, and a restore can map them back by name.
+        assert "series" in header
+        assert "volume_number" in header
         assert "Audiobook" in books_csv
         assert "Dune" in books_csv
         assert "not_owned_anymore" in books_csv
+        rows = list(csv.DictReader(io.StringIO(books_csv)))
+        by_title = {row["title"]: row for row in rows}
+        assert by_title["Dune"]["series"] == "Earthsea"
+        assert by_title["Dune"]["volume_number"] == "3"
+
+
+def test_data_export_csv_keeps_an_unset_series_empty(client: TestClient) -> None:
+    """A book with no series exports empty cells rather than a zero or a guess."""
+    create_resp = client.post(
+        "/api/books",
+        json={"title": "Standalone", "author": "An Author", "page_count": 100,
+              "reading_status": "want_to_read", "acquisition_status": "owned"},
+    )
+    assert create_resp.status_code == 201
+
+    export_resp = client.post("/api/data/export", json={"datasets": ["books"], "format": "csv"})
+    assert export_resp.status_code == 200
+
+    with zipfile.ZipFile(io.BytesIO(export_resp.content), "r") as zf:
+        rows = list(csv.DictReader(io.StringIO(zf.read("books.csv").decode())))
+    by_title = {row["title"]: row for row in rows}
+    assert by_title["Standalone"]["series"] == ""
+    assert by_title["Standalone"]["volume_number"] == ""
+
+
+@pytest.mark.parametrize("export_format", ["csv", "json"])
+def test_data_export_carries_a_volume_number_of_zero(
+    client: TestClient, export_format: str
+) -> None:
+    """Volume 0 survives a backup in both formats, rather than reading as unset.
+
+    This is the export half of D8. A collapse of a falsy-but-real value here (any
+    ``value or ""``, or a "skip empty" rule keyed on truthiness) leaves a restore
+    that silently drops the first volume of a series that starts at zero, and the
+    book looks like it never had a place on its shelf.
+    """
+    create_resp = client.post(
+        "/api/books",
+        json={
+            "title": "Volume Zero",
+            "author": "An Author",
+            "page_count": 100,
+            "reading_status": "want_to_read",
+            "acquisition_status": "owned",
+            "series": "Starts at Zero",
+            "volume_number": 0,
+        },
+    )
+    assert create_resp.status_code == 201
+
+    export_resp = client.post(
+        "/api/data/export", json={"datasets": ["books"], "format": export_format}
+    )
+    assert export_resp.status_code == 200
+
+    with zipfile.ZipFile(io.BytesIO(export_resp.content), "r") as zf:
+        if export_format == "csv":
+            rows = list(csv.DictReader(io.StringIO(zf.read("books.csv").decode())))
+            mine = next(row for row in rows if row["title"] == "Volume Zero")
+            assert mine["volume_number"] == "0"
+            assert mine["series"] == "Starts at Zero"
+        else:
+            books = json.loads(zf.read("books.json").decode())
+            mine = next(book for book in books if book["title"] == "Volume Zero")
+            assert mine["volume_number"] == 0
+            assert mine["series"] == "Starts at Zero"
 
 
 def test_data_export_with_covers(client: TestClient, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:

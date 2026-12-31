@@ -54,6 +54,8 @@
 	let isbn = $state('');
 	let publisher = $state('');
 	let published_year = $state('');
+	let series = $state('');
+	let volume_number = $state('');
 	let page_count = $state('');
 	let language = $state('');
 	let tags = $state('');
@@ -105,6 +107,8 @@
 		isbn = '';
 		publisher = '';
 		published_year = '';
+		series = '';
+		volume_number = '';
 		page_count = '';
 		language = '';
 		tags = '';
@@ -204,6 +208,11 @@
 				isbn: isbn || null,
 				publisher: publisher || null,
 				published_year: published_year ? parseInt(published_year) : null,
+				series: series || null,
+				// Emptiness, not falsiness, so a volume of 0 is kept: the same
+				// guard the edit drawer sends.
+				volume_number:
+					String(volume_number ?? '').trim() === '' ? null : parseInt(String(volume_number), 10),
 				page_count: parseInt(page_count),
 				language: language || null,
 				tags: tags || null,
@@ -317,6 +326,14 @@
 						<label class="flex flex-col gap-1">
 							<span class="label label-text">{$_('book.year')}</span>
 							<input type="number" class="input input-bordered" name="published_year" bind:value={published_year} max="2100" />
+						</label>
+						<label class="flex flex-col gap-1">
+							<span class="label label-text">{$_('book.series')}</span>
+							<input type="text" class="input input-bordered" name="series" bind:value={series} maxlength="255" />
+						</label>
+						<label class="flex flex-col gap-1">
+							<span class="label label-text">{$_('book.volume')}</span>
+							<input type="number" class="input input-bordered" name="volume_number" bind:value={volume_number} min="0" />
 						</label>
 						<label class="flex flex-col gap-1">
 							<span class="label label-text">{$_('book.pages')} <span class="text-error">*</span></span>

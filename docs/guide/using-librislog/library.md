@@ -45,11 +45,11 @@ Each book card shows:
 
 Clicking a book opens the detail dialog/drawer showing:
 - Full cover image
-- Complete metadata (title, subtitle, author, ISBN, publisher, year, pages, language, medium)
+- Complete metadata (title, subtitle, author, ISBN, publisher, year, pages, and language, plus the medium, the series name and its volume where the book has them)
 - Reading status badge
 - Star rating (clickable and draggable to change, in 0.1 steps from 1.0 to 5.0; arrow keys fine-tune by 0.1, Shift+arrow by 0.5)
 - Reading progress slider (for books with page count)
-- Tags
+- Tags (only where the book has any)
 - Notes
 - Review (your own write-up, see [Review](#review))
 - Blurb/description with expand/collapse
@@ -77,6 +77,8 @@ Search external sources for book metadata:
 - **Google Books** — Requires API key, off in `.env.example` by default, fallback only
 
 All enabled sources are queried **in parallel** for both title and ISBN searches. Inventaire is the exception: it has no title-search route, so on a title search it is reported as skipped. Google Books is only used as a **fallback** when the other sources return no results, or on demand via the **Search Google Books too** button, which adds Google Books results to the current results.
+
+A result line shows the source, the publication year, and, when the source reports one, the series name with its volume. **Open Library** and **Hardcover** are the only sources that report a series, and Open Library carries one for a minority of the docs it returns (its French coverage is the weakest), so a result without a series line says nothing about the book itself. Importing a result that does carry one stores the series and the volume on the new book. [Editing books](#editing-books) covers typing the two values yourself, and the Mass Tag Editor's **Series** action sets one name across a selection.
 
 Each source can be switched off individually. Hardcover and Google Books are set to `false` in `.env.example`, because neither can answer without credentials: add the key or token and set the matching `*_IMPORT_SEARCH_ENABLED` to `true`. A source that is on but has no credential is listed as skipped and is never contacted. See [Configuration](/guide/configuration) for the settings and for the rule that at least one source must stay usable.
 
@@ -128,6 +130,14 @@ If the barcode scan button is hidden or the scanner shows a black box, your brow
 
 Click the "Edit" button in the detail view to modify any book property. Changes are saved immediately.
 
+The **Series** and **Volume** fields sit in the edit drawer beside publisher, publication year,
+page count, and language. Type the series name as you want it grouped and sorted, and the volume
+number as a whole number of zero or higher. A volume number can be `0`, but a negative one is
+refused: the form will not save it and the API rejects the request, so a negative is never stored
+and never rewritten to zero. Series names are compared as plain text, so keep the spelling
+consistent across the volumes of one series. The series name takes at most 255 characters, the
+same limit the server enforces. Clearing either field and saving removes the stored value.
+
 ### Filling In Missing Metadata
 
 Imported books sometimes arrive without a publisher, a publication year, a page count, a
@@ -146,11 +156,12 @@ could be improved. Open the book, click **Edit**, and use **Find missing metadat
    showing an empty list. The edition you are working with never moves out from under you while it
    is selected, even after you apply its fields.
 3. Tick the fields you want from the ones the panel lists: title, subtitle, author list,
-   publisher, publication year, page count, language, and description. A field appears only when
-   the chosen edition reports a value for it and that value differs from what the book already
-   holds. A field that is still empty on the book is pre-ticked. A field that already holds a
-   value is not, and only changes when you tick it yourself. The ticks follow the form: fill a
-   field in by hand while the panel is open and its pre-tick goes away, and a tick you gave
+   publisher, publication year, series, volume number, page count, language, and description. A
+   field appears only when the chosen edition reports a value for it and that value differs from
+   what the book already holds. A field that is still empty on the book is pre-ticked. A field
+   that already holds a value is not, and only changes when you tick it yourself. The ticks
+   follow the form: fill a field in by hand while the panel is open and its pre-tick goes
+   away, and a tick you gave
    yourself survives further edits until you pick another edition or search again. Text values are
    compared ignoring letter case and extra spaces, and the author list is compared as a set, so the
    same authors in another order are not offered as a change. Applying an author list also drops
@@ -266,8 +277,10 @@ Downloaded covers are cached locally in the `COVERS_DIR` directory to avoid repe
 
 ## Sort
 
-- Sort by title, date added, date started, date finished, or rating
+- Sort by title, date added, date started, date finished, rating, or series
 - Sort order: ascending or descending
+- **Series** groups the library by the series name on each book. Inside a group the books are ordered by volume number, lowest first, and that volume order stays ascending even when you sort the series names descending. Volume numbers are compared as numbers rather than as text, so volume 978 comes after volume 2. A book with no series sorts after every book that has one, in both directions, and inside a group a book with no volume number sorts last. Series names are compared as plain text, so an accented or misspelled variant forms its own group.
+- Set the two values in the [book edit drawer](#editing-books): **Series** and **Volume** sit in the form beside publisher, publication year, page count, and language.
 
 ## View Modes
 

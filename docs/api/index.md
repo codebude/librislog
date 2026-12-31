@@ -63,6 +63,8 @@ When creating a book you must provide at least one author — either `authors` a
 
 Books have an optional nullable `medium` field. Accepted values are `Print`, `eBook`, `Audiobook`, `Comic / Graphic Novel`, and `Magazine / Newspaper`. Omit it or send `null` when the medium is not known. Books can be filtered with `GET /api/books?medium=Audiobook` or searched with `q=medium:audiobook`.
 
+Books also have optional nullable `series` and `volume_number` fields. `series` is free text: surrounding whitespace is removed when the value is stored, so a `series` that is empty or whitespace-only is stored as `null` exactly like an explicit clear, and the 255 character limit counts the stripped name, which means a 255 character name inside padding is stored while a longer name is rejected with a `422` validation error. `volume_number` is a whole number of zero or higher, and a negative value is rejected with a `422` validation error rather than stored or clamped. A boolean is rejected the same way: JSON `true` is not volume 1 and `false` is not volume 0, so `{"volume_number": true}` on create or update is a `422` rather than a book shelved at the first or the last volume. Omit either field or send `null` when the value is not known. Books can be searched with `q=series:Dune` or sorted with `GET /api/books?sort=series&order=asc`.
+
 For updates, `author`/`authors` are optional; if you send an empty `authors` list the book's authors are cleared.
 
 The legacy `author` string is **parsed on commas, tag-style** (e.g. `"Isaac Asimov, Frank Herbert"` becomes two authors). This only applies to the API create/update path. It differs from **file import** (CSV/JSON/XLSX), where a single author string is split on `;`, ` & `, or ` and ` — never on commas — so a name like `"Asimov, Isaac"` stays one author. See [Import & Export](../guide/using-librislog/import-export.md) for the import behaviour.
@@ -118,6 +120,46 @@ deletes its review.
 | GET | `/api/statistics` | Full statistics |
 | GET | `/api/statistics/pages-per-day` | Daily page breakdown |
 
+### Data Hygiene
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/hygiene/bulk-metadata` | Set a bulk-editable metadata field on owned books |
+
+`POST /api/hygiene/bulk-metadata` currently supports only the `series` field. A bulk set overwrites the selected books' existing series values. At most 500 book ids can be sent in one request.
+
+```json
+{
+  "book_ids": [12, 14, 18],
+  "field": "series",
+  "value": "The Stormlight Archive"
+}
+```
+
+`value` must be a string whose stripped form holds 1 to 255 characters: surrounding spaces are ignored and the limit counts the name itself. An explicit JSON `null` clears the series instead. Empty strings, whitespace-only strings, numbers, and names longer than 255 characters after stripping are rejected.
+
+The response reports real write and skip counts. A book whose stored value already equals the requested value is skipped rather than rewritten, and its id appears in `skipped_ids`.
+
+```json
+{
+  "updated": 2,
+  "skipped": 1,
+  "skipped_ids": [14]
+}
+```
+
+The endpoint returns these endpoint-specific error bodies:
+
+- Empty id list: `422` with `{"detail": "book_ids must not be empty"}`.
+- More than 500 ids: `422` with `{"detail": "At most 500 books can be updated at once"}`.
+- Blank series value: `422` with `{"detail": "series must not be empty"}`.
+- Non-string, non-null series value: `422` with `{"detail": "series must be a string"}`.
+- Series value longer than 255 characters after stripping: `422` with `{"detail": "series must be at most 255 characters"}`.
+- Any id that is missing or belongs to another user: `404` with `{"detail": "Books not found or not owned: [123]"}`. No books are changed.
+- Database failure during the write: `500` with `{"detail": "Batch update failed due to a database error"}`.
+
+An unsupported `field` value receives the standard FastAPI `422` validation response.
+
 ### Data Import/Export
 
 | Method | Endpoint | Description |
@@ -134,6 +176,8 @@ deletes its review.
 | GET | `/api/import/search` | Search external sources |
 | GET | `/api/import/search/stream` | Stream search progress |
 | POST | `/api/import` | Import a candidate |
+
+`POST /api/import` takes the candidate a search returned plus the possession, medium, and reading status to give the new book. The candidate carries the two series fields like any other book value, and a search by Open Library or Hardcover fills them where the source reports a series, so importing such a result stores the series name and volume number on the new book without you typing either. Both follow the rules on every other write path: `series` is trimmed and then held to 255 characters, and `volume_number` is a whole number of zero or higher, so a negative value or a boolean is refused with a `422` validation error rather than stored. Omit them, or send `null`, to import a book with no series and no volume number. `GET /api/import/search` returns both fields on each candidate.
 
 ### Authentication
 

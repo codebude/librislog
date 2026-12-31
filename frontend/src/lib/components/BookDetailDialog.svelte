@@ -780,6 +780,26 @@
 					<div class="text-xs text-base-content/60">{$_('book.pages')}</div>
 					<div>{book.page_count ?? '-'}</div>
 				</div>
+				{#if book.series?.trim()}
+					<div>
+						<div class="text-xs text-base-content/60">{$_('book.series')}</div>
+						<div>{book.series}</div>
+					</div>
+				{/if}
+				<!-- An unset series, volume or tags value gets no cell at all, the way an
+				     unset medium already does, so the grid holds only what the owner
+				     actually filled in. The guards are independent: a name is worth
+				     showing without a number beside it. The volume guard is a null check
+				     and never truthiness, because a volume number of zero is a real
+				     position (plan 93 D8) and a plain `{book.volume_number}` would drop
+				     it. The series guard trims for the same reason the backend trims: a
+				     name of spaces is no name. -->
+				{#if book.volume_number != null}
+					<div>
+						<div class="text-xs text-base-content/60">{$_('book.volume')}</div>
+						<div>{book.volume_number}</div>
+					</div>
+				{/if}
 				<div>
 					<div class="text-xs text-base-content/60">{$_('book.dateStarted')}</div>
 					<div>{book.date_started ? formatDate(book.date_started, tz) : '-'}</div>
@@ -802,18 +822,16 @@
 						<div>{MEDIUM_LABEL_KEYS[book.medium] ? $_(MEDIUM_LABEL_KEYS[book.medium]) : book.medium}</div>
 					</div>
 				{/if}
-				<div>
-					<div class="text-xs text-base-content/60">{$_('book.tags')}</div>
-					{#if splitTags(book.tags).length > 0}
+				{#if splitTags(book.tags).length > 0}
+					<div>
+						<div class="text-xs text-base-content/60">{$_('book.tags')}</div>
 						<div class="flex flex-wrap gap-1">
 							{#each splitTags(book.tags) as tag (tag)}
 								<span class="badge badge-outline badge-primary h-auto py-1 px-2 max-w-full whitespace-normal break-all leading-tight">{tag}</span>
 							{/each}
 						</div>
-					{:else}
-						<div>-</div>
-					{/if}
-				</div>
+					</div>
+				{/if}
 			</div>
 
 			<!-- Reading Progress Block -->

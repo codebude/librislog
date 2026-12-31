@@ -19,10 +19,13 @@
 		languageCode,
 		normalizeAuthorList,
 		normalizeWhitespace,
+		nonNegativeInt,
+		nonNegativeIntFromText,
 		numberChange,
 		positiveInt,
 		positiveIntFromText,
-		textChange
+		textChange,
+		volumeChange
 	} from '#lib/utils/metadataDiff.js';
 	import { ChevronDown, ChevronRight, Sparkles } from '@lucide/svelte';
 
@@ -34,6 +37,8 @@
 		currentBlurb = '',
 		currentPublisher = '',
 		currentPublishedYear = '',
+		currentSeries = '',
+		currentVolumeNumber = '',
 		currentPageCount = '',
 		currentLanguage = '',
 		currentCoverUrl = null,
@@ -51,6 +56,10 @@
 		currentBlurb?: string;
 		currentPublisher?: string;
 		currentPublishedYear?: string | number;
+		/** Series name currently in the book form. */
+		currentSeries?: string;
+		/** Volume number currently in the form, kept as text like the year. */
+		currentVolumeNumber?: string | number;
 		currentPageCount?: string | number;
 		currentLanguage?: string;
 		currentCoverUrl?: string | null;
@@ -75,6 +84,8 @@
 		| 'authors'
 		| 'publisher'
 		| 'published_year'
+		| 'series'
+		| 'volume_number'
 		| 'page_count'
 		| 'language'
 		| 'blurb'
@@ -153,6 +164,8 @@
 			authorsChange(candidateAuthors(candidate), currentAuthors) ||
 			textChange(candidate.publisher, currentPublisher) ||
 			numberChange(candidate.published_year, currentPublishedYear) ||
+			textChange(candidate.series, currentSeries) ||
+			volumeChange(candidate.volume_number, currentVolumeNumber) ||
 			numberChange(candidate.page_count, currentPageCount) ||
 			languageChange(candidate.language, currentLanguage) ||
 			textChange(candidate.blurb, currentBlurb)
@@ -223,6 +236,30 @@
 				label: $_('book.year'),
 				sourceText: String(year),
 				currentText: currentYear !== null ? String(currentYear) : null
+			});
+		}
+		// Plan 93 D24: these two rows sit between the year and the page count,
+		// the relative order of the edit drawer's metadata grid.
+		if (textChange(candidate.series, currentSeries)) {
+			rows.push({
+				field: 'series',
+				label: $_('book.series'),
+				sourceText: normalizeWhitespace(candidate.series),
+				currentText: normalizeWhitespace(currentSeries) || null
+			});
+		}
+		if (volumeChange(candidate.volume_number, currentVolumeNumber)) {
+			// D8's rule, and the reason the volume row cannot share the year and
+			// page-count comparison: zero is a place in a series here, so `0` is a
+			// value on both sides of the comparison and only an absent number is
+			// "no volume".
+			const volume = nonNegativeInt(candidate.volume_number);
+			const currentVolume = nonNegativeIntFromText(currentVolumeNumber);
+			rows.push({
+				field: 'volume_number',
+				label: $_('book.volume'),
+				sourceText: String(volume),
+				currentText: currentVolume !== null ? String(currentVolume) : null
 			});
 		}
 		if (numberChange(candidate.page_count, currentPageCount)) {
@@ -306,6 +343,8 @@
 			authors: false,
 			publisher: false,
 			published_year: false,
+			series: false,
+			volume_number: false,
 			page_count: false,
 			language: false,
 			blurb: false,
@@ -414,6 +453,10 @@
 			published_year:
 				numberChange(candidate.published_year, currentPublishedYear) &&
 				positiveIntFromText(currentPublishedYear) === null,
+			series: textOffered(textChange(candidate.series, currentSeries), currentSeries),
+			volume_number:
+				volumeChange(candidate.volume_number, currentVolumeNumber) &&
+				nonNegativeIntFromText(currentVolumeNumber) === null,
 			page_count:
 				numberChange(candidate.page_count, currentPageCount) &&
 				positiveIntFromText(currentPageCount) === null,
@@ -453,7 +496,7 @@
 		form: string;
 	}
 
-	/** Snapshot of the nine form values an apply can write, for staleness checks. */
+	/** Snapshot of the form values an apply can write, for staleness checks. */
 	function formFingerprint(): string {
 		return JSON.stringify([
 			currentTitle,
@@ -461,6 +504,8 @@
 			normalizeAuthorList(currentAuthors),
 			currentPublisher,
 			currentPublishedYear,
+			currentSeries,
+			currentVolumeNumber,
 			currentPageCount,
 			currentLanguage,
 			currentBlurb,
@@ -524,6 +569,13 @@
 		const year = positiveInt(candidate.published_year);
 		if (chosen('published_year') && year !== null) {
 			patch.published_year = year;
+		}
+		if (chosen('series') && hasText(candidate.series)) {
+			patch.series = normalizeWhitespace(candidate.series);
+		}
+		const volume = nonNegativeInt(candidate.volume_number);
+		if (chosen('volume_number') && volume !== null) {
+			patch.volume_number = volume;
 		}
 		const pages = positiveInt(candidate.page_count);
 		if (chosen('page_count') && pages !== null) {
@@ -613,7 +665,14 @@
 			if (stage.stage === 'hardcover') return $_('import.sourceHardcoverSkipped');
 			return $_('import.sourceSkipped', { values: { source } });
 		}
-		if ('reason' in stage) return $_('import.sourceBackendError', { values: { source } });
+		if ('reason' in stage) {
+			// The backend reports why a source failed; surface the concrete reason
+			// here too, so a rate limited source does not read as a backend fault.
+			if (stage.reason === 'rate_limited') return $_('import.sourceRateLimited', { values: { source } });
+			if (stage.reason === 'unreachable') return $_('import.sourceUnreachable', { values: { source } });
+			if (stage.reason === 'unexpected_response') return $_('import.sourceUnexpectedResponse', { values: { source } });
+			return $_('import.sourceBackendError', { values: { source } });
+		}
 		return $_('import.resultCount', { values: { source, count: stage.count } });
 	}
 

@@ -80,6 +80,8 @@
 	let medium = $state<Medium | ''>('');
 	let publisher = $state('');
 	let published_year = $state('');
+	let series = $state('');
+	let volume_number = $state('');
 	let page_count = $state('');
 	let language = $state('');
 	let tags = $state('');
@@ -142,6 +144,8 @@
 			medium = book.medium ?? '';
 			publisher = book.publisher ?? '';
 			published_year = book.published_year !== null ? String(book.published_year) : '';
+			series = book.series ?? '';
+			volume_number = String(book.volume_number ?? '');
 			page_count = book.page_count !== null ? String(book.page_count) : '';
 			language = book.language ?? '';
 			tags = book.tags ?? '';
@@ -192,6 +196,8 @@
 			isbn: isbn || null,
 			publisher: publisher || null,
 			published_year: published_year ? parseInt(published_year, 10) : null,
+			series: series || null,
+			volume_number: String(volume_number ?? '').trim() === '' ? null : parseInt(String(volume_number), 10),
 			page_count: parseInt(page_count, 10),
 			language: language || null,
 			tags: tags || null,
@@ -467,6 +473,8 @@
 		if (patch.authors !== undefined) authors = [...patch.authors];
 		if (patch.publisher !== undefined) publisher = patch.publisher;
 		if (patch.published_year !== undefined) published_year = String(patch.published_year);
+		if (patch.series !== undefined) series = patch.series;
+		if (patch.volume_number !== undefined) volume_number = String(patch.volume_number);
 		if (patch.page_count !== undefined) page_count = String(patch.page_count);
 		if (patch.language !== undefined) language = patch.language;
 		if (patch.blurb !== undefined) blurb = patch.blurb;
@@ -553,6 +561,8 @@
 				currentBlurb={blurb}
 				currentPublisher={publisher}
 				currentPublishedYear={published_year}
+				currentSeries={series}
+				currentVolumeNumber={volume_number}
 				currentPageCount={page_count}
 				currentLanguage={language}
 				currentCoverUrl={cover_url}
@@ -574,6 +584,16 @@
 				<label class="flex flex-col gap-1">
 					<span class="label label-text">{$_('book.year')}</span>
 					<input type="number" class="input input-bordered input-sm" name="published_year" bind:value={published_year} max="2100" />
+				</label>
+
+				<label class="flex flex-col gap-1">
+					<span class="label label-text">{$_('book.series')}</span>
+					<input type="text" class="input input-bordered input-sm" name="series" bind:value={series} maxlength="255" />
+				</label>
+
+				<label class="flex flex-col gap-1">
+					<span class="label label-text">{$_('book.volume')}</span>
+					<input type="number" class="input input-bordered input-sm" name="volume_number" bind:value={volume_number} min="0" />
 				</label>
 
 				<label class="flex flex-col gap-1">

@@ -1,9 +1,10 @@
 """Tests for Pydantic/SQLModel schemas."""
 
 import pytest
+from pydantic import ValidationError
 
 from app.models import Book
-from app.schemas import UserSettingsUpdate
+from app.schemas import BookImportCandidate, UserSettingsUpdate
 
 
 def test_book_normalizes_empty_cover_url_to_none() -> None:
@@ -42,3 +43,16 @@ def test_user_settings_update_none_values_accepted() -> None:
     update = UserSettingsUpdate()
     assert update.theme is None
     assert update.custom_theme is None
+
+
+def test_book_import_candidate_rejects_negative_volume_number() -> None:
+    """An import candidate may not carry a negative volume number."""
+    with pytest.raises(ValidationError, match="volume_number"):
+        BookImportCandidate(title="Book", source="open_library", volume_number=-1)
+
+
+def test_book_import_candidate_accepts_zero_and_positive_volume_number() -> None:
+    """Zero stays a legal volume number on a candidate, and so does 5."""
+    for value in (0, 5):
+        candidate = BookImportCandidate(title="Book", source="open_library", volume_number=value)
+        assert candidate.volume_number == value

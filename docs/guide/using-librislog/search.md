@@ -16,6 +16,7 @@ Use `<field>:<value>` to search in a single field. The field prefixes are always
 | `possession` | Possession status | `possession:owned` |
 | `rating` | Star rating | `rating:>=4.5` |
 | `medium` | Book medium | `medium:audiobook` |
+| `series` | Series name | `series:earthsea` |
 | `notes` | Private notes | `notes:"to reread"` |
 | `description` | Blurb / description | `description:"middle earth"` |
 
@@ -63,7 +64,7 @@ Separate terms with spaces. All terms are combined with **AND**.
 
 ## Plain text
 
-An unprefixed phrase searches across title, author, publisher, language, notes, description, and tags. It is matched as a phrase, not as individual words.
+An unprefixed phrase searches title, subtitle, and blurb, and it also matches tag names and author names. Publisher, language, notes, and series are searched only through their own prefixes, so `series:earthsea` is how you look inside a series name. It is matched as a phrase, not as individual words.
 
 - `Marlen Haushofer` — matches the exact phrase across the supported fields
 - `Haushofer -Wand` — matches "Haushofer" but excludes books whose fields contain "Wand"

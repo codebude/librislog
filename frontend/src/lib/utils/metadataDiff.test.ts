@@ -8,10 +8,13 @@ import {
 	languageCode,
 	normalizeAuthorList,
 	normalizeWhitespace,
+	nonNegativeInt,
+	nonNegativeIntFromText,
 	numberChange,
 	positiveInt,
 	positiveIntFromText,
-	textChange
+	textChange,
+	volumeChange
 } from '#lib/utils/metadataDiff.js';
 
 describe('metadataDiff text comparison', () => {
@@ -96,6 +99,51 @@ describe('metadataDiff number comparison', () => {
 	it('is no change when the edition reports no usable number', () => {
 		expect(numberChange(null, '1999')).toBe(false);
 		expect(numberChange(0, '1999')).toBe(false);
+	});
+});
+
+// A volume number is the one number field of the panel where zero is a real
+// value (plan 93 D8: a series may start at zero), so it cannot share the year
+// and page-count rule that reads 0 as "no value".
+describe('metadataDiff volume comparison', () => {
+	it('reads zero as a value and only absence as none', () => {
+		expect(nonNegativeInt(0)).toBe(0);
+		expect(nonNegativeInt(8)).toBe(8);
+		expect(nonNegativeInt(null)).toBeNull();
+		expect(nonNegativeInt(undefined)).toBeNull();
+		expect(nonNegativeInt(-1)).toBeNull();
+	});
+
+	it('reads a form value the same way, empty or junk text aside', () => {
+		expect(nonNegativeIntFromText('0')).toBe(0);
+		expect(nonNegativeIntFromText('8')).toBe(8);
+		expect(nonNegativeIntFromText(0)).toBe(0);
+		expect(nonNegativeIntFromText('')).toBeNull();
+		expect(nonNegativeIntFromText('  ')).toBeNull();
+		expect(nonNegativeIntFromText('-1')).toBeNull();
+		expect(nonNegativeIntFromText('nonsense')).toBeNull();
+	});
+
+	it('offers a zero volume the book does not already hold', () => {
+		expect(volumeChange(0, '')).toBe(true);
+		expect(volumeChange(0, null)).toBe(true);
+		expect(volumeChange(0, '7')).toBe(true);
+	});
+
+	it('is no change when the stored volume is already that zero', () => {
+		expect(volumeChange(0, '0')).toBe(false);
+		expect(volumeChange(0, 0)).toBe(false);
+	});
+
+	it('offers a differing volume over a stored zero', () => {
+		expect(volumeChange(7, '0')).toBe(true);
+		expect(volumeChange(7, 0)).toBe(true);
+	});
+
+	it('is no change when the edition reports no volume at all', () => {
+		expect(volumeChange(null, '7')).toBe(false);
+		expect(volumeChange(null, '0')).toBe(false);
+		expect(volumeChange(undefined, '')).toBe(false);
 	});
 });
 

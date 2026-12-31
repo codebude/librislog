@@ -44,6 +44,8 @@ function candidate(
 		published_year: options.published_year ?? null,
 		page_count: options.page_count ?? null,
 		language: options.language ?? null,
+		series: options.series ?? null,
+		volume_number: options.volume_number ?? null,
 		tags: null,
 		blurb: null,
 		source: options.source ?? 'open_library'
@@ -143,6 +145,67 @@ describe('ImportSearch', () => {
 				expect(screen.getByText('German National Library - 3 results')).toBeInTheDocument();
 				expect(screen.getByText(/Hardcover skipped/)).toBeInTheDocument();
 			});
+		});
+
+		it('renders a distinct message for a rate limited source', async () => {
+			mockSearchStream.mockImplementation(
+				makeStreamWithStages([
+					{ stage: 'bnf', status: 'error', reason: 'rate_limited' }
+				])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('BnF rate limited the search (try again later)')).toBeInTheDocument();
+			});
+		});
+
+		it('renders a distinct message for an unreachable source', async () => {
+			mockSearchStream.mockImplementation(
+				makeStreamWithStages([
+					{ stage: 'bnf', status: 'error', reason: 'unreachable' }
+				])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('BnF could not be reached (connection failed)')).toBeInTheDocument();
+			});
+		});
+
+		it('renders a distinct message for an unexpected source response', async () => {
+			mockSearchStream.mockImplementation(
+				makeStreamWithStages([
+					{ stage: 'bnf', status: 'error', reason: 'unexpected_response' }
+				])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('BnF returned an unexpected response')).toBeInTheDocument();
+			});
+		});
+
+		it('keeps an empty result as a zero count instead of an error', async () => {
+			mockSearchStream.mockImplementation(
+				makeStreamWithStages([
+					{ stage: 'open_library', status: 'done', count: 0 }
+				])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Open Library - 0 results')).toBeInTheDocument();
+			});
+			expect(screen.queryByText(/Open Library.*(?:rate limited|could not be reached|unexpected response)/)).not.toBeInTheDocument();
 		});
 
 		it('shows a searching row for a source before its result arrives', async () => {
@@ -318,6 +381,85 @@ describe('ImportSearch', () => {
 		});
 	});
 
+	describe('series line on a result', () => {
+		it('shows the series name and its volume beside the published year', async () => {
+			mockSearchStream.mockImplementation(
+				makeStreamFinishing([
+					candidate(1, 'The Name of the Wind', {
+						published_year: 2007,
+						series: 'The Kingkiller Chronicle',
+						volume_number: 1
+					})
+				])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('The Name of the Wind')).toBeInTheDocument();
+			});
+			expect(screen.getByText('The Kingkiller Chronicle')).toBeInTheDocument();
+			expect(screen.getByText('Volume 1')).toBeInTheDocument();
+			// The year chip the series line joins is still there.
+			expect(screen.getByText('2007')).toBeInTheDocument();
+		});
+
+		it('shows a volume of zero, which is a place in a series', async () => {
+			// D8 allows volume 0, and the component tests the number against null
+			// and undefined rather than truthiness. This is the pin that keeps a
+			// future tidy-up from swapping in `{#if selected.volume_number}` and
+			// silently hiding the one valid volume that a truthy check rejects.
+			mockSearchStream.mockImplementation(
+				makeStreamFinishing([
+					candidate(1, 'Stage Fright', {
+						series: 'Hannibal Books',
+						volume_number: 0
+					})
+				])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('Stage Fright')).toBeInTheDocument();
+			});
+			expect(screen.getByText('Hannibal Books')).toBeInTheDocument();
+			expect(screen.getByText('Volume 0')).toBeInTheDocument();
+		});
+
+		it('shows a series whose source named no volume', async () => {
+			mockSearchStream.mockImplementation(
+				makeStreamFinishing([candidate(1, 'A Wind Upon the Sky', { series: 'The Kingkiller Chronicle' })])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('The Kingkiller Chronicle')).toBeInTheDocument();
+			});
+			expect(screen.queryByText(/^Volume /)).not.toBeInTheDocument();
+		});
+
+		it('shows no series line when the source reports no series', async () => {
+			mockSearchStream.mockImplementation(
+				makeStreamFinishing([candidate(1, 'A Lone Book', { published_year: 2007 })])
+			);
+
+			render(ImportSearch, {});
+			await typeQueryAndSearch();
+
+			await waitFor(() => {
+				expect(screen.getByText('A Lone Book')).toBeInTheDocument();
+			});
+			expect(screen.queryByText(/^Volume /)).not.toBeInTheDocument();
+			// Nothing shifts the year chip out of the meta row either.
+			expect(screen.getByText('2007')).toBeInTheDocument();
+		});
+	});
+
 	describe('grouped results', () => {
 		it('groups same-ISBN candidates and shows a count badge', async () => {
 			const ol = candidate(1, 'Dune', {
@@ -478,6 +620,8 @@ describe('ImportSearch', () => {
 				cover_url: null,
 				publisher: null,
 				published_year: null,
+				series: null,
+				volume_number: null,
 				page_count: null,
 				language: null,
 				tags: null,
@@ -526,6 +670,8 @@ describe('ImportSearch', () => {
 				cover_url: null,
 				publisher: null,
 				published_year: null,
+				series: null,
+				volume_number: null,
 				page_count: null,
 				language: null,
 				tags: null,
@@ -916,6 +1062,8 @@ describe('ImportSearch', () => {
 				cover_url: null,
 				publisher: null,
 				published_year: null,
+				series: null,
+				volume_number: null,
 				page_count: null,
 				language: null,
 				tags: null,
@@ -1483,6 +1631,8 @@ describe('ImportSearch', () => {
 				cover_url: null,
 				publisher: null,
 				published_year: null,
+				series: null,
+				volume_number: null,
 				page_count: null,
 				language: null,
 				tags: null,
