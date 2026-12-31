@@ -28,6 +28,7 @@ from defusedxml import ElementTree as SafeET
 from defusedxml.common import DefusedXmlException
 
 from app.config import settings
+from app.models import SERIES_MAX_LENGTH
 from app.schemas import BookImportCandidate
 # ``get_with_safe_redirects`` is public precisely because it is the repo's one
 # implementation of hop-by-hop validated redirects; the Google Books cover probe
@@ -93,6 +94,12 @@ query BookMappingsQuery($where: book_mappings_bool_exp!) {
         description
         taggings {
           tag { tag }
+        }
+        book_series {
+          series {
+            name
+          }
+          position
         }
       }
       contributions {
@@ -583,6 +590,207 @@ async def search(
             await client.aclose()
 
 
+# ── Series names and positions ────────────────────────────────────────────────
+
+#: A digit run longer than this states no volume number. Nine characters is far
+#: past any real series position while still refusing the dates and publication
+#: years that drift into a position field.
+_MAX_SERIES_DIGITS: int = 9
+
+#: The largest position that cap allows, as a number rather than a length. The
+#: guards below compare a value against this instead of measuring
+#: ``len(str(value))``, because Python refuses to convert an integer with more
+#: than 4300 digits to a string at all: a length check raises on the very value it
+#: exists to refuse, and these parsers promise never to raise.
+_MAX_SERIES_POSITION: int = 10**_MAX_SERIES_DIGITS - 1
+
+#: The characters that make a digit run something other than a volume number:
+#: hyphen-minus, the en dash (``\u2013``) and em dash (``\u2014``) a reference
+#: sets a range with, and the typographic minus sign (``\u2212``) a catalogue
+#: prints in front of a number. Sources use all four, so a refusal that knows only
+#: the ASCII hyphen lets the others through.
+_MINUS_AND_DASH_CHARACTERS = "-\u2013\u2014\u2212"
+
+#: One of those characters with nothing but spaces between it and the digit run
+#: states a negative position, which no path of this application may store.
+_NEGATION_IN_FRONT_OF_DIGITS = re.compile(rf"[{re.escape(_MINUS_AND_DASH_CHARACTERS)}]\s*$")
+
+#: One of them with another digit behind the run states a range rather than one
+#: volume: the ``1-7`` of a box set, however its dashes are typed.
+_RANGE_BEHIND_DIGITS = re.compile(rf"^\s*[{re.escape(_MINUS_AND_DASH_CHARACTERS)}]\s*\d")
+
+
+def _parse_series_position(value: object) -> Optional[int]:
+    """Return the integer a series position states, or None for anything else.
+
+    Open Library reports positions as free text: ``1``, ``no. 12``, ``t. 3``,
+    ``1 (of 5)``. Never raises: a non-string, a string with no digits, and a
+    digit run longer than nine characters all return None. The length cap
+    refuses dates and a publication year that drifted into the position field
+    without needing an HTTP-visible range check.
+
+    Two shapes are refused with a debug log, both of them a value the source
+    actually states rather than a volume number for this book:
+
+    - A span. ``1-7`` is a box set covering seven volumes, and storing volume 1
+      for it is the wrong-volume guess D8 refuses to make. A span is typed with
+      hyphen-minus, an en dash or an em dash, so the check knows all of them.
+    - A negative. ``-3``, ``tome -3`` and the typographic minus spelling state a
+      position behind the first volume, and no path of this application stores
+      one: the schemas refuse a negative volume outright. Reading the digits and
+      dropping the sign would store the wrong volume for that book.
+    """
+    if not isinstance(value, str):
+        return None
+    match = re.search(r"\d+", value)
+    if match is None or len(match.group()) > _MAX_SERIES_DIGITS:
+        return None
+    if _NEGATION_IN_FRONT_OF_DIGITS.search(value[: match.start()]) or _RANGE_BEHIND_DIGITS.match(
+        value[match.end() :]
+    ):
+        logger.debug("Series position %r states a negative or a span, not one volume: nothing stored", value)
+        return None
+    return int(match.group())
+
+
+def _first_series_name(value: object) -> Optional[str]:
+    """Return the first series name a source reported, or None for anything else.
+
+    Both sources that report a series report it as a list. Open Library's
+    ``series_name`` entries are bare names; a Hardcover ``book_series`` row holds
+    the name one level down, in the ``series`` the row points at, and in the
+    flatter shape as its own ``name``. D10: one book holds one series, so entry 0
+    wins and the caller logs what was discarded. Never raises, and a bare string
+    is never indexed into, because entry 0 of ``"Harry Potter"`` would otherwise
+    be stored as ``"H"``.
+
+    Entry 0 is taken strictly rather than as the first usable entry, and that is
+    deliberate: ``series_name`` and ``series_position`` are two independent lists,
+    so the only pairing this code can vouch for is entry 0 of each. Taking the
+    first usable entry of each list on its own can pair one volume's name with
+    another volume's position, and a book shelved in the wrong series costs more
+    than a book with no series. An empty entry 0 therefore yields no name even
+    when a later entry names one.
+    """
+    if not isinstance(value, list) or not value:
+        return None
+    entry = value[0]
+    name: object = None
+    if isinstance(entry, str):
+        name = entry
+    elif isinstance(entry, dict):
+        name = entry.get("name")
+        if not isinstance(name, str):
+            nested = entry.get("series")
+            if isinstance(nested, dict):
+                name = nested.get("name")
+    if not isinstance(name, str):
+        return None
+    # Trimmed here, where a source's name enters the library, the same way the
+    # schemas trim a name someone types: one series must not become two because
+    # of surrounding spaces.
+    name = name.strip()
+    # The column limit, and refused here rather than at the schema, because a
+    # longer name cannot reach that limit at all: a ``BookImportCandidate``
+    # validates on construction, so a source that reported a name of
+    # ``SERIES_MAX_LENGTH`` plus one characters would raise inside the mapper. In
+    # the Open Library path the mapper runs outside the request handler (see 7.1
+    # of plan 93), so that raise is reported as one source-wide failure and every
+    # candidate of the search is lost. Refusing the name costs one book its series
+    # instead.
+    if not name or len(name) > SERIES_MAX_LENGTH:
+        return None
+    return name
+
+
+def _first_series_position(value: object) -> Optional[int]:
+    """Return the volume number an Open Library ``series_position`` states.
+
+    The measured shape is a one-entry list (``["1"]``, and ``["1-7"]`` for a box
+    set). A value outside a list is refused rather than parsed: a bare string at
+    this key means the payload stopped matching the shape the field is documented
+    with, and guessing from an off-spec value is what D8 rules out.
+    """
+    if not isinstance(value, list) or not value:
+        return None
+    return _parse_series_position(value[0])
+
+
+def _hardcover_series_position(position: object) -> Optional[int]:
+    """Return the volume number a Hardcover ``position`` value states, or None.
+
+    Hardcover stores a position as a number (its own schema calls it "the numeric
+    position of the book in the series"), so the text parser above would refuse
+    every value it really sends; a string position still goes through that
+    parser. Never raises, and answers None for the values that state no single
+    volume: a fraction, which sits between two volumes, a negative, which the
+    schemas refuse outright (D8: a volume number is zero or higher, and a
+    ``BookImportCandidate`` rejects one on construction), and a boolean, which
+    Python would otherwise read as ``0`` or ``1``.
+
+    The size cap is a numeric comparison. Turning the value into a string to
+    measure it would raise on the largest values, because Python refuses to
+    stringify an integer with more than 4300 digits, and this function's promise
+    is that a strange position costs a book its volume and nothing more.
+    """
+    if isinstance(position, bool):
+        return None
+    if isinstance(position, int):
+        if position < 0 or position > _MAX_SERIES_POSITION:
+            return None
+        return position
+    if isinstance(position, float):
+        if position < 0 or not position.is_integer():
+            return None
+        whole = int(position)
+        return whole if whole <= _MAX_SERIES_POSITION else None
+    return _parse_series_position(position)
+
+
+def _first_hardcover_series_position(value: object) -> Optional[int]:
+    """Return the volume number the first ``book_series`` row states, or None."""
+    if not isinstance(value, list) or not value or not isinstance(value[0], dict):
+        return None
+    return _hardcover_series_position(value[0].get("position"))
+
+
+def _hardcover_series_rows(book_node: object) -> object:
+    """The ``book_series`` rows hanging off a Hardcover book node, or None.
+
+    A null node reads as no rows rather than raising. ``edition.get("book", {})``
+    is not enough here: when the payload carries an explicit ``"book": null`` the
+    key is present, so the default never applies and the value is ``None``, and
+    ``None.get("book_series")`` is an ``AttributeError``. ``map_hardcover`` is
+    called bare in its loop and ``_search_hardcover`` swallows the exception into
+    an empty result, so one such edition would discard every Hardcover candidate
+    of the search.
+
+    Scope, stated so nobody reads this helper as finished work on the null path:
+    the taggings read and the description read in ``map_hardcover`` use the
+    unsafe ``edition.get("book", {})`` shape too, and both run before this line.
+    They are a separate two line follow-up with its own evidence, deliberately not
+    folded in here, so a null book node still costs a Hardcover search today (see
+    ``test_map_hardcover_still_crashes_on_the_taggings_read_for_a_null_book``).
+    """
+    if not isinstance(book_node, dict):
+        return None
+    return book_node.get("book_series")
+
+
+def _log_discarded_series_names(value: object, context: str) -> None:
+    """Log the series names that entry 0 did not keep (D10).
+
+    Debug rather than warning: box sets and omnibuses carry several names as a
+    matter of course, so a warning would be noise on every search.
+
+    The slice of the discarded entries is only built when debug logging is on.
+    Without that check every search of every source copies the tail of each
+    multi-series list to hand a list to a logger that is going to drop it.
+    """
+    if isinstance(value, list) and len(value) > 1 and logger.isEnabledFor(logging.DEBUG):
+        logger.debug("Discarded extra series names for %s: %s", context, value[1:])
+
+
 # ── Open Library ──────────────────────────────────────────────────────────────
 
 
@@ -599,13 +807,19 @@ async def _search_open_library(
     if search_type == "isbn":
         params: dict = {
             "q": f"isbn:{query}",
-            "fields": "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,subject,cover_i,language,subtitle",
+            "fields": (
+                "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,"
+                "subject,cover_i,language,subtitle,series_name,series_position"
+            ),
             "limit": 5,
         }
     else:
         params = {
             "q": query,
-            "fields": "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,subject,cover_i,language,subtitle",
+            "fields": (
+                "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,"
+                "subject,cover_i,language,subtitle,series_name,series_position"
+            ),
             "limit": 10,
         }
 
@@ -657,9 +871,18 @@ def map_open_library(doc: dict) -> BookImportCandidate:
     languages: list[str] = doc.get("language") or []
     language = _normalize_language_code(languages[0] if languages else None)
 
+    # Series: measured shape is a list for both keys (``series_name=['Discworld']``,
+    # ``series_position=['8']``). The reads below refuse every other shape, because
+    # this mapper runs outside the request handler of ``_search_open_library`` and
+    # one raise there costs every Open Library candidate of the search (D20).
+    series_names = doc.get("series_name")
+    _log_discarded_series_names(series_names, isbn or doc.get("title") or "unknown")
+
     return BookImportCandidate(
         title=doc["title"],
         subtitle=doc.get("subtitle") or None,
+        series=_first_series_name(series_names),
+        volume_number=_first_series_position(doc.get("series_position")),
         author=author,
         authors=authors,
         isbn=isbn,
@@ -1164,9 +1387,18 @@ def map_hardcover(edition: dict) -> BookImportCandidate | None:
 
     blurb = edition.get("book", {}).get("description") or None
 
+    # Series: a book's series rows hang off the book, not off the edition, and the
+    # name is inside the ``series`` each row points at. Ask for both or the
+    # selection never carries them. The read goes through the helper because it is
+    # the line this feature added, and it has to be the total one.
+    series_rows = _hardcover_series_rows(edition.get("book"))
+    _log_discarded_series_names(series_rows, isbn or title)
+
     return BookImportCandidate(
         title=title,
         subtitle=edition.get("subtitle") or None,
+        series=_first_series_name(series_rows),
+        volume_number=_first_hardcover_series_position(series_rows),
         author=author,
         authors=authors,
         isbn=isbn,

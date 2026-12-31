@@ -1,6 +1,9 @@
 """Unit tests for app.services.book_import module."""
 
+import inspect
 import json
+import re
+import traceback
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -3282,6 +3285,10 @@ OPEN_LIBRARY_REQUESTED_FIELDS: set[str] = {
     "cover_i",
     "language",
     "subtitle",
+    # The two series fields. A field outside this list is never returned, so an
+    # unrequested series is indistinguishable from a book with no series.
+    "series_name",
+    "series_position",
 }
 
 
@@ -3304,10 +3311,15 @@ def _open_library_transport(seen: dict) -> httpx.MockTransport:
     ],
 )
 @pytest.mark.anyio
-async def test_search_open_library_requests_the_subtitle_field(
+async def test_search_open_library_requests_the_subtitle_and_series_fields(
     query: str, search_type: str, expected_limit: str
 ) -> None:
-    """An unrequested field is always empty, whatever the docs would have carried."""
+    """An unrequested field is always empty, whatever the docs would have carried.
+
+    The asserted set is every field ``map_open_library`` reads, subtitle and the
+    ``series_name``/``series_position`` pair included, and it is checked in both
+    query branches, because the two ``fields`` strings are written out separately.
+    """
     seen: dict = {}
 
     async with httpx.AsyncClient(transport=_open_library_transport(seen)) as client:
@@ -3335,6 +3347,484 @@ async def test_search_open_library_requests_the_subtitle_field(
 )
 def test_map_open_library_carries_the_subtitle(doc: dict, expected: str | None) -> None:
     assert bi.map_open_library(doc).subtitle == expected
+
+
+# ── Series and volume from Open Library (plan 93, 7.1) ───────────────────────
+
+#: Every value ``_parse_series_position`` has to survive. D20 makes "never
+#: raises" a requirement rather than a nicety: inside ``_search_open_library``
+#: the mapping runs after the request handler, at
+#: ``backend/app/services/book_import.py``'s list comprehension over the docs,
+#: so one raise there is turned into one source-wide ``backend_error`` event by
+#: the source runner and every Open Library candidate for that search is lost.
+#: The expected column is what the parser answers, not a wish: the plan fixes
+#: the digit-run rule, the nine-character cap, and the span refusal.
+SERIES_POSITION_CASES: list[tuple[str, object, int | None]] = [
+    # D20's junk list.
+    ("none", None, None),
+    ("list", ["1"], None),
+    ("int", 1, None),
+    ("float", 1.0, None),
+    ("bool", True, None),
+    ("empty string", "", None),
+    ("roman numeral only", "Vol. I", None),
+    ("volume with parenthetical", "1 (of 5)", 1),
+    ("french tome", "t. 3", 3),
+    ("twenty digit string", "12345678901234567890", None),
+    # The measured Open Library shapes: a digit run on its own.
+    ("bare digit run", "1", 1),
+    ("numbered prefix", "no. 12", 12),
+    ("trailing punctuation", "7.", 7),
+    ("surrounding spaces", " 7 ", 7),
+    ("zero is a volume", "0", 0),
+    ("nine digits is at the cap", "123456789", 123456789),
+    ("ten digits is past the cap", "1234567890", None),
+    # A span is not a position: storing 1 for a "1-7" box set is the
+    # wrong-volume guess D8 refuses. A span is also written with more than one
+    # kind of dash, so the refusal has to know the whole dash set.
+    ("span", "1-7", None),
+    ("span with spaces", "1 - 7", None),
+    ("span after words", "Book 1-12", None),
+    # The dashes are written as escapes so the file holds no literal dash
+    # characters: U+2013, U+2014 and U+2212 are what catalogues actually print.
+    ("en dash span", "1\u20137", None),
+    ("en dash span with spaces", "1 \u2013 7", None),
+    ("em dash span", "1\u20147", None),
+    ("minus sign span", "1\u22127", None),
+    # A digit run that a dash or minus sign sits in front of states a negative
+    # position, and no path may store one: the schemas refuse a negative volume
+    # outright (D8), so reading "-3" as its own absolute value 3 invents a volume
+    # for a book that says it has none. All four characters are here, because the
+    # set behind the guard is the same set in both roles, and a battery that tried
+    # only two of them in this role would let a guard narrowed to hyphen-minus pass.
+    ("dash before the digits", "tome -3", None),
+    ("leading minus", "-3", None),
+    ("spaced leading minus", " -3", None),
+    ("unicode minus before the digits", "\u22123", None),
+    ("en dash before the digits", "\u20133", None),
+    ("em dash before the digits", "\u20143", None),
+    ("en dash before a spaced digit", "tome \u2013 3", None),
+    ("em dash before a spaced digit", "tome \u2014 3", None),
+    ("dash before a spaced digit", "tome - 3", None),
+    # A dash with no digit behind it ranges nothing, so it stays a position.
+    ("trailing dash", "3-", 3),
+    ("no digits at all", "vol. one", None),
+]
+
+
+@pytest.mark.parametrize(
+    ("label", "value", "expected"),
+    SERIES_POSITION_CASES,
+    ids=[case[0] for case in SERIES_POSITION_CASES],
+)
+def test_parse_series_position_answers_every_input(label: str, value: object, expected: int | None) -> None:
+    """The position parser is total: an answer for every input, a raise for none."""
+    assert bi._parse_series_position(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("doc", "expected_series", "expected_volume"),
+    [
+        # The measured shape: both fields are lists, entry 0 is the value.
+        (
+            {"title": "Stone", "series_name": ["Harry Potter"], "series_position": ["1"]},
+            "Harry Potter",
+            1,
+        ),
+        # Several names is routine for box sets: entry 0 wins (D10).
+        (
+            {"title": "Stone", "series_name": ["Harry Potter", "Harry Potter Collection"],
+             "series_position": ["1", "1"]},
+            "Harry Potter",
+            1,
+        ),
+        # Absent, empty, and unusable entries all mean "this source says nothing".
+        ({"title": "Stone"}, None, None),
+        ({"title": "Stone", "series_name": [], "series_position": []}, None, None),
+        ({"title": "Stone", "series_name": [None], "series_position": [None]}, None, None),
+        ({"title": "Stone", "series_name": ["   "], "series_position": [""]}, None, None),
+        # A bare string is not a list, so it is never indexed into: entry 0 of
+        # "Harry Potter" would otherwise store the letter "H".
+        ({"title": "Stone", "series_name": "Harry Potter"}, None, None),
+        ({"title": "Stone", "series_position": "3"}, None, None),
+        ({"title": "Stone", "series_name": ["Potter"], "series_position": [3]}, "Potter", None),
+        # A span names no single volume.
+        (
+            {"title": "Stone", "series_name": ["Harry Potter"], "series_position": ["1-7"]},
+            "Harry Potter",
+            None,
+        ),
+        # Surrounding spaces go, the way every other path that stores a series
+        # trims it, so one series cannot become two.
+        (
+            {"title": "Stone", "series_name": ["  Discworld  "], "series_position": [" 8 "]},
+            "Discworld",
+            8,
+        ),
+        # A name longer than the 255 characters the column holds cannot be
+        # built into a candidate at all: SQLModel validates on construction, so
+        # passing it through would raise inside the mapper and cost the whole
+        # source its results. Refusing it costs one book its series.
+        ({"title": "Stone", "series_name": ["A" * 256]}, None, None),
+        ({"title": "Stone", "series_name": ["A" * 255]}, "A" * 255, None),
+    ],
+)
+def test_map_open_library_carries_the_series_and_volume(
+    doc: dict, expected_series: str | None, expected_volume: int | None
+) -> None:
+    candidate = bi.map_open_library(doc)
+    assert candidate.series == expected_series
+    assert candidate.volume_number == expected_volume
+
+
+def test_map_open_library_logs_the_discarded_series_names(caplog: pytest.LogCaptureFixture) -> None:
+    """D10: the extra names are logged at debug level, never dropped in silence.
+
+    Asserted as "the discarded names appear", not as one exact rendering: how the
+    list is written is the logging module's business, and a test that restates
+    ``['B', 'C']`` breaks on any unrelated change to the message.
+    """
+    with caplog.at_level("DEBUG", logger="app.services.book_import"):
+        candidate = bi.map_open_library(
+            {"title": "Omnibus", "isbn": ["9781234567897"], "series_name": ["Keeper", "Second Name", "Third Name"]}
+        )
+    assert candidate.series == "Keeper"
+    messages = [record.message for record in caplog.records if "Discarded extra series names" in record.message]
+    assert messages, "the discarded names were dropped without a log line"
+    logged = " ".join(messages)
+    assert "Second Name" in logged
+    assert "Third Name" in logged
+
+
+def test_log_discarded_series_names_copies_nothing_when_debug_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The discarded tail is only sliced when something will read it.
+
+    ``logger.debug`` evaluates its arguments before the level check, so the
+    ``value[1:]`` copy is built per multi-series book per search even though the
+    line is dropped. A list subclass counts the slices, which is the only way to
+    see the copy at all: nothing about the logged text changes either way.
+    """
+    calls: list[int] = []
+
+    class _CountingNames(list):
+        def __getitem__(self, index: object) -> object:
+            if isinstance(index, slice):
+                calls.append(1)
+            return list.__getitem__(self, index)
+
+    monkeypatch.setattr(bi.logger, "isEnabledFor", lambda _level: False)
+    names = _CountingNames(["First", "Second", "Third"])
+    bi._log_discarded_series_names(names, "Omnibus")
+    assert calls == [], "the discarded tail was copied for a logger that drops it"
+
+    monkeypatch.setattr(bi.logger, "isEnabledFor", lambda _level: True)
+    bi._log_discarded_series_names(names, "Omnibus")
+    assert len(calls) == 1, "with debug on, the tail should be built exactly once"
+
+
+def test_map_open_library_logs_a_refused_series_span(caplog: pytest.LogCaptureFixture) -> None:
+    """The span refusal is the one case where a position was there and went unused."""
+    with caplog.at_level("DEBUG", logger="app.services.book_import"):
+        candidate = bi.map_open_library(
+            {"title": "Box", "series_name": ["Discworld"], "series_position": ["1-7"]}
+        )
+    assert candidate.volume_number is None
+    assert any("span" in record.message.lower() for record in caplog.records)
+
+
+# ── Series and volume from Hardcover (plan 93, 7.2) ──────────────────────────
+
+#: The GraphQL selection has to ask for the series or the mapper never sees one,
+#: and the name is one level down: a ``book_series`` row carries ``position`` and
+#: the ``series`` it points at, and only that ``series`` carries ``name``. Asking
+#: for a ``name`` on the row itself is a schema error, which makes Hardcover
+#: answer the whole request with ``errors`` and return nothing at all.
+def test_hardcover_query_selects_the_series_name_and_position() -> None:
+    selection = " ".join(bi.HARDCOVER_BOOK_MAPPINGS_QUERY.split())
+    assert "book_series {" in selection
+    assert re.search(r"book_series \{ [^}]*series \{ name \}[^}]*position[^}]*\}", selection)
+
+
+#: Entry shapes the two sources have been seen to hand over. ``_first_series_name``
+#: is shared, because Open Library reports ``series_name`` as a list of bare
+#: strings while Hardcover reports ``book_series`` rows, so the one reader has to
+#: answer both without ever indexing into a string.
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        # Hardcover's real row: the name sits inside the ``series`` the row points at.
+        ([{"position": 8.0, "series": {"name": "Discworld"}}], "Discworld"),
+        # A row that names itself, the flatter shape the plan allows for.
+        ([{"name": "Discworld", "position": 8}], "Discworld"),
+        # Open Library reports the name directly.
+        (["Harry Potter"], "Harry Potter"),
+        # Several names: entry 0 wins, the rest are logged by the mapper (D10).
+        (["A", "B"], "A"),
+        ([{"name": "A"}, {"name": "B"}], "A"),
+        # Surrounding spaces go, the way every other path that stores a series
+        # trims it, so one series cannot become two by accident.
+        (["  Discworld  "], "Discworld"),
+        # Nothing usable, in all the ways a payload can be unusable.
+        (None, None),
+        ([], None),
+        ("Discworld", None),
+        ([None], None),
+        ([1], None),
+        (["   "], None),
+        ([{"position": 1}], None),
+        ([{"name": None}], None),
+        ([{"name": 7}], None),
+        ([{"series": None}], None),
+        ([{"series": "Discworld"}], None),
+        ([{"series": {}}], None),
+        # A name longer than the 255 characters the column holds cannot be built
+        # into a candidate at all: SQLModel validates on construction, so handing
+        # it on would raise inside the mapper and cost the whole source its
+        # results. Refusing it costs one book its series.
+        (["A" * 255], "A" * 255),
+        (["A" * 256], None),
+    ],
+)
+def test_first_series_name_reads_every_entry(value: object, expected: str | None) -> None:
+    assert bi._first_series_name(value) == expected
+
+
+def test_first_series_name_keeps_strict_entry_zero_by_design() -> None:
+    """An empty entry 0 costs the name even when a later entry holds one.
+
+    This is the intended behaviour, not a bug to fix, and it is the cost of a
+    deliberate ruling. ``series_name`` and ``series_position`` arrive as two
+    independent lists, so the only pairing that can be trusted is entry 0 of each.
+    Picking the first *usable* entry of each list independently can join one
+    volume's name to another volume's position, and a book in the wrong series is
+    a worse outcome than a book with no series. ``["", "Discworld"]`` therefore
+    stores no name, and the discarded entries are logged.
+    """
+    assert bi._first_series_name(["", "Discworld"]) is None
+    assert bi._first_series_position(["", "3"]) is None
+
+
+#: The same for the position of a Hardcover row, whose values are numbers rather
+#: than the free text Open Library reports.
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ([{"position": 8.0, "series": {"name": "S"}}], 8),
+        ([{"position": 8, "series": {"name": "S"}}], 8),
+        ([{"position": "3", "series": {"name": "S"}}], 3),
+        ([{"position": "no. 12"}], 12),
+        ([{"position": 0}], 0),
+        ([{"position": -1}], None),
+        ([{"position": 0.5}], None),
+        ([{"position": 2.5}], None),
+        ([{"position": "1-7"}], None),
+        ([{"position": True}], None),
+        ([{"position": None}], None),
+        ([{}], None),
+        (["1"], None),
+        ([None], None),
+        ([], None),
+        (None, None),
+        ("3", None),
+    ],
+)
+def test_first_hardcover_series_position_reads_entry_zero(value: object, expected: int | None) -> None:
+    assert bi._first_hardcover_series_position(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("position", "expected"),
+    [
+        (1, 1),
+        (8.0, 8),
+        ("3", 3),
+        ("no. 12", 12),
+        (0, 0),
+        (True, None),
+        (False, None),
+        (None, None),
+        (-1, None),
+        (-0.5, None),
+        (0.5, None),
+        (2.5, None),
+        ("1-7", None),
+        ("Vol. I", None),
+        (["1"], None),
+        ({"position": 1}, None),
+        (1234567890, None),
+        # The cap is a numeric bound, not a string length: Python 3.14 refuses to
+        # turn an int with more than 4300 digits into a string at all, so a length
+        # check would raise on the very value the guard exists to refuse. These
+        # carry an explicit id because pytest would otherwise stringify them.
+        pytest.param(10**10, None, id="ten billion is past the cap"),
+        pytest.param(10**5000, None, id="five thousand digit int"),
+        pytest.param(-(10**5000), None, id="negative five thousand digit int"),
+        (1e30, None),
+        # The float specials the helper's "never raises" promise covers. nan and
+        # the infinities fail the whole-number test rather than the range test;
+        # negative zero is zero, and zero is a volume (D8), so it is kept.
+        (float("inf"), None),
+        pytest.param(float("-inf"), None, id="negative infinity"),
+        (float("nan"), None),
+        pytest.param(-0.0, 0, id="negative zero is zero and zero is a volume"),
+        (123456789, 123456789),
+        (123456789.0, 123456789),
+    ],
+)
+def test_hardcover_position_is_also_total(position: object, expected: int | None) -> None:
+    """A surprise in a Hardcover position costs the volume, never the source."""
+    assert bi._hardcover_series_position(position) == expected
+
+
+def test_map_hardcover_carries_the_series_and_volume() -> None:
+    edition = {
+        "title": "Mort",
+        "book": {
+            "book_series": [{"position": 8.0, "series": {"name": "Discworld"}}],
+        },
+    }
+    candidate = bi.map_hardcover(edition)
+    assert candidate is not None
+    assert candidate.series == "Discworld"
+    assert candidate.volume_number == 8
+
+
+def test_map_hardcover_without_a_series_block_still_maps() -> None:
+    """An edition that reports no book block maps with both fields unset."""
+    candidate = bi.map_hardcover({"title": "Book"})
+    assert candidate is not None
+    assert candidate.series is None
+    assert candidate.volume_number is None
+
+
+#: The series rows one Hardcover book carries, in the shape its API reports them:
+#: the name sits one level down, inside the ``series`` each row points at.
+_DISCWORLD_ROWS: list[dict] = [{"position": 8, "series": {"name": "Discworld"}}]
+
+
+@pytest.mark.parametrize(
+    ("book_node", "expected"),
+    [
+        # An explicit "book": null keeps the key, so a ``.get("book", {})`` default
+        # does not apply and the value is None: the shape this helper exists for.
+        (None, None),
+        ("Discworld", None),
+        ([{"position": 1}], None),
+        ({}, None),
+        ({"book_series": None}, None),
+        # A key spelled almost right is not the key, and a node whose rows hang off
+        # some other key has no series here. This row is what the previous revision
+        # of the positive case could not see: its input and its expectation were the
+        # same literal, so it passed for any implementation that handed the value
+        # back untouched, including one reading the wrong key off a dict.
+        ({"bookSeries": _DISCWORLD_ROWS}, None),
+        # The one row that expects a value. The node carries sibling keys, so an
+        # implementation returning what it was handed fails this row rather than
+        # passing it: what it was handed is the node, and the node is not the rows.
+        ({"id": "OL3418893M", "title": "Mort", "book_series": _DISCWORLD_ROWS}, _DISCWORLD_ROWS),
+    ],
+)
+def test_hardcover_series_rows_reads_a_book_node_without_raising(
+    book_node: object, expected: object
+) -> None:
+    """The series read this feature added is total for any book node.
+
+    Two things are pinned here, and they are different. Nothing may raise, whatever
+    the node holds, because a null book node has to cost a candidate its series and
+    nothing more: ``map_hardcover`` runs bare in its loop and ``_search_hardcover``
+    turns any exception into an empty result, so one odd edition would otherwise
+    discard the whole Hardcover search. And the rows do arrive when they are there,
+    under that key and not a near miss, which is the half an all-``None`` table
+    cannot show.
+
+    Scope note: the taggings and description reads in ``map_hardcover`` have the
+    same shape and run before this one. They are tracked as a separate follow-up,
+    and the next test pins what that leaves broken, so this passing test is not
+    evidence that the null path is finished work.
+    """
+    assert bi._hardcover_series_rows(book_node) == expected
+
+
+def test_map_hardcover_still_crashes_on_the_taggings_read_for_a_null_book() -> None:
+    """The tracked follow-up, pinned so its blast radius stays visible.
+
+    A null book node still raises, and the raise is the pre-existing taggings
+    read, which runs first. That line and the description read next to it are the
+    two line fix this round deliberately left out of the feature commit; the
+    series read above no longer needs it. When those lines are hardened, this test
+    is the one to delete, and the candidate it mentions should then map with both
+    series fields unset.
+    """
+    source_lines, start_line = inspect.getsourcelines(bi.map_hardcover)
+    taggings_offset = next(
+        index
+        for index, line in enumerate(source_lines)
+        if line.strip().startswith("taggings = edition.get(")
+    )
+    _TAGGINGS_READ_LINE = start_line + taggings_offset
+
+    with pytest.raises(AttributeError) as exc_info:
+        bi.map_hardcover({"title": "Stone", "book": None, "publishers": [], "editions": []})
+    frames = traceback.extract_tb(exc_info.value.__traceback__)
+    assert frames[-1].lineno == _TAGGINGS_READ_LINE, (
+        "the null book crash moved off the taggings read; harden that read and "
+        "the description read next to it, then delete this test"
+    )
+
+
+def test_map_hardcover_reads_series_rows_through_the_total_helper() -> None:
+    """The series line goes through the total helper, not the unsafe inline shape.
+
+    The null book path cannot be observed through ``map_hardcover`` at all, because
+    the taggings read in the test above raises first. So the line this plan added is
+    pinned by its shape: the ``book_series`` key is read through
+    ``_hardcover_series_rows``, and the two unsafe ``edition.get("book", {})`` reads
+    that remain are exactly the tracked pair, with nothing this plan added among
+    them.
+    """
+    source = inspect.getsource(bi.map_hardcover)
+    helper_calls = [line.strip() for line in source.splitlines() if "_hardcover_series_rows(" in line]
+    assert len(helper_calls) == 1, helper_calls
+    assert '.get("book_series")' not in source, (
+        "the inline book_series read is back, and it is the shape that turns an "
+        "explicit null book node into an AttributeError that costs the whole search"
+    )
+    unsafe_read_targets = sorted(
+        line.strip().split("=")[0].strip()
+        for line in source.splitlines()
+        if 'edition.get("book", {}).get' in line
+    )
+    assert unsafe_read_targets == ["blurb", "taggings"], unsafe_read_targets
+
+
+def test_map_hardcover_ignores_a_series_on_the_edition_level() -> None:
+    """The series hangs off the book, so a stray key beside it is not read."""
+    candidate = bi.map_hardcover({"title": "Book", "book_series": [{"name": "Nope"}]})
+    assert candidate is not None
+    assert candidate.series is None
+
+
+def test_map_hardcover_logs_the_discarded_series_names(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("DEBUG", logger="app.services.book_import"):
+        candidate = bi.map_hardcover(
+            {
+                "title": "Omnibus",
+                "isbn_13": "9781234567897",
+                "book": {
+                    "book_series": [
+                        {"name": "A", "position": 1},
+                        {"name": "B", "position": 1},
+                    ]
+                },
+            }
+        )
+    assert candidate is not None
+    assert candidate.series == "A"
+    assert any(
+        "Discarded extra series names" in record.message for record in caplog.records
+    )
 
 
 # ── Per-source request timeouts ────────────────────────────────────────────────
