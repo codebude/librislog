@@ -45,11 +45,11 @@ Each book card shows:
 
 Clicking a book opens the detail dialog/drawer showing:
 - Full cover image
-- Complete metadata (title, subtitle, author, ISBN, publisher, year, pages, series, volume, language, medium)
+- Complete metadata (title, subtitle, author, ISBN, publisher, year, pages, and language, plus the medium, the series name and its volume where the book has them)
 - Reading status badge
 - Star rating (clickable and draggable to change, in 0.1 steps from 1.0 to 5.0; arrow keys fine-tune by 0.1, Shift+arrow by 0.5)
 - Reading progress slider (for books with page count)
-- Tags
+- Tags (only where the book has any)
 - Notes
 - Review (your own write-up, see [Review](#review))
 - Blurb/description with expand/collapse

@@ -322,6 +322,21 @@ describe('BookDetailDialog', () => {
 		return { grid: label.closest('div.grid'), value: cell.lastElementChild?.textContent ?? null };
 	}
 
+	/**
+	 * The same read for a cell the dialog may leave out of the grid entirely,
+	 * which is how an unset series or volume now renders: it returns null when
+	 * the label is nowhere in the dialog. Kept apart from `detailsCell` so a
+	 * missing cell still fails loudly in the tests that require one.
+	 */
+	function detailsCellOrNull(
+		labelText: string
+	): { grid: Element | null; value: string | null } | null {
+		const label = screen.queryByText(labelText);
+		if (!label) return null;
+		const cell = label.parentElement as HTMLElement;
+		return { grid: label.closest('div.grid'), value: cell.lastElementChild?.textContent ?? null };
+	}
+
 	it('shows series and volume as cells of the details grid (D16)', () => {
 		const book = { ...mockBook, series: 'Earthsea', volume_number: 3 };
 		render(BookDetailDialog, { props: { book, open: true } });
@@ -338,23 +353,73 @@ describe('BookDetailDialog', () => {
 		expect(volume.grid).toBe(publisherGrid);
 	});
 
-	it('shows an unset series and volume as the empty marker, like the other optional cells', () => {
+	it('shows no series and no volume cell when the book carries neither value', () => {
 		render(BookDetailDialog, { props: { book: mockBook, open: true } });
-		// mockBook carries no series and no volume number.
-		expect(detailsCell('Series').value).toBe('-');
-		expect(detailsCell('Volume').value).toBe('-');
+		// mockBook carries no series and no volume number. An unset value of
+		// either gets no cell at all, the way an unset medium already does, so the
+		// label is absent rather than a cell full of a dash. The rest of the grid
+		// keeps the fields that do have a value.
+		expect(detailsCellOrNull('Series')).toBeNull();
+		expect(detailsCellOrNull('Volume')).toBeNull();
+		expect(screen.queryByText('Test Publisher')).not.toBeNull();
 	});
 
-	it('shows a series with no volume number as the empty marker', () => {
+	it('shows a series with no volume number as one cell and no volume cell', () => {
 		const book = { ...mockBook, series: 'Earthsea', volume_number: null };
 		render(BookDetailDialog, { props: { book, open: true } });
-		expect(detailsCell('Series').value).toBe('Earthsea');
-		expect(detailsCell('Volume').value).toBe('-');
+		// The two fields are independent: a name is worth showing on its own.
+		expect(detailsCellOrNull('Series')?.value).toBe('Earthsea');
+		expect(detailsCellOrNull('Volume')).toBeNull();
+	});
+
+	it('shows a volume number of zero as 0 beside its series', () => {
+		const book = { ...mockBook, series: 'Earthsea', volume_number: 0 };
+		render(BookDetailDialog, { props: { book, open: true } });
+		// Zero is a real position in a series (plan 93 D8), so it renders. The
+		// cell condition has to be a null check for this to survive.
+		expect(detailsCellOrNull('Volume')?.value).toBe('0');
+		expect(detailsCellOrNull('Series')?.value).toBe('Earthsea');
+	});
+
+	it('shows no series cell for a series that is only whitespace', () => {
+		const book = { ...mockBook, series: '   ', volume_number: 2 };
+		render(BookDetailDialog, { props: { book, open: true } });
+		// The backend trims a name and stores NULL for a blank one, so this should
+		// not arrive from the API. The cell does not depend on that promise.
+		expect(detailsCellOrNull('Series')).toBeNull();
+		expect(detailsCellOrNull('Volume')?.value).toBe('2');
 	});
 
 	it('shows dates', () => {
 		render(BookDetailDialog, { props: { book: mockBook, open: true } });
 		expect(screen.getByText('2024-02-01')).toBeInTheDocument();
+	});
+
+	it('shows no tags cell and no bare dash for a book with no tags', () => {
+		const book = { ...mockBook, tags: null };
+		render(BookDetailDialog, { props: { book, open: true } });
+		// The whole cell goes, label included, the way the medium cell beside it
+		// already goes. What is left in the grid is exactly the seven cells that
+		// always render, and that list is also the proof that no dash-only cell
+		// stands where the tags value used to print one.
+		expect(detailsCellOrNull('Tags')).toBeNull();
+		const grid = screen.getByText('Possession').closest('div.grid') as HTMLElement;
+		const labels = Array.from(grid.querySelectorAll(':scope > div > div:first-child')).map((line) =>
+			(line.textContent ?? '').trim()
+		);
+		expect(labels).toEqual([
+			'Language',
+			'Publisher',
+			'Year',
+			'Pages',
+			'Date started',
+			'Date finished',
+			'Possession'
+		]);
+		const valueOnlyDashes = Array.from(grid.querySelectorAll(':scope > div')).filter(
+			(cell) => (cell.textContent ?? '').trim() === '-'
+		);
+		expect(valueOnlyDashes).toHaveLength(0);
 	});
 
 	it('shows tags', () => {
