@@ -222,6 +222,9 @@ test.describe('Series and volume fields', () => {
 
 		await page.getByRole('button', { name: '+ Add Book' }).click();
 		const modal = page.locator('.modal-box');
+		// The dialog now opens on Search & Import; this case drives the
+		// manual form, so pick its tab.
+		await modal.getByRole('tab', { name: /Manual|Manuell/ }).click();
 		const series = modal.getByLabel('Series', { exact: true });
 		const volume = modal.getByLabel('Volume', { exact: true });
 		await expect(series).toBeVisible();

@@ -85,6 +85,9 @@ test.describe('Library Browsing', () => {
 
 		await page.getByRole('button', { name: '+ Add Book' }).click();
 		const modal = page.locator('.modal-box');
+		// The dialog now opens on Search & Import; this case drives the
+		// manual form, so pick its tab.
+		await modal.getByRole('tab', { name: /Manual|Manuell/ }).click();
 		const availability = modal.getByRole('combobox', { name: /Possession/ });
 		// A fresh browser context has no remembered pair, so the dialog
 		// preselects Owned instead of starting blank.
@@ -468,6 +471,10 @@ test.describe('Library Browsing', () => {
 		try {
 			await page.getByRole('button', { name: '+ Add Book' }).click();
 			const modal = page.locator('.modal-box');
+			// The dialog now opens on Search & Import; this case drives the
+			// manual form, so pick its tab (its Possession and Medium selects
+			// carry the same state as the import tab's pair).
+			await modal.getByRole('tab', { name: /Manual|Manuell/ }).click();
 			const possession = modal.getByRole('combobox', { name: /Possession/ });
 			const medium = modal.getByRole('combobox', { name: /Medium/ });
 			await possession.selectOption('borrowed');
