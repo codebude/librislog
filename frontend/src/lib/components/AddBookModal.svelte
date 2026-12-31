@@ -32,7 +32,7 @@
 		onAdded?: (book: Book) => void;
 	} = $props();
 
-	let activeTab = $state<'manual' | 'import' | 'basket'>('manual');
+	let activeTab = $state<'manual' | 'import' | 'basket'>('import');
 	let submitting = $state(false);
 	let scannerOpen = $state(false);
 	let scannedIsbn = $state<string | null>(null);
@@ -100,6 +100,29 @@
 		return () => window.removeEventListener('keydown', onKey);
 	});
 
+	// The dialog opens on the search and import tab every time, not only on
+	// its first mount: the library page and the layout keep this component
+	// mounted across opens and only toggle `open`, so the initial state
+	// alone would leave a tab the user clicked last time in place. No
+	// last-tab memory: every open lands here.
+	// The else branch drops a barcode scan nobody consumed: the manual
+	// form's scanner writes scannedIsbn, and only the import panel's
+	// onScannedHandled clears it while the dialog is open. Without this a
+	// scan taken on the manual form, never carried to a search, survives
+	// the dismiss and, because the dialog now opens on import, fires a
+	// search and a toast unasked on the next open. The effect reads only
+	// `open`, so this never fires on a tab switch or any other change.
+	// Every close path runs through `open` turning false: the close button
+	// and the Escape handler both assign it, the library page and the
+	// layout bind it, and importBasket and submitManual set it themselves.
+	$effect(() => {
+		if (open) {
+			activeTab = 'import';
+		} else {
+			scannedIsbn = null;
+		}
+	});
+
 	function reset() {
 		title = '';
 		subtitle = '';
@@ -121,7 +144,14 @@
 		acquisitionStatus = loadAddBookAcquisitionStatus();
 		medium = loadAddBookMedium();
 		cover_url = null;
-		activeTab = 'manual';
+		// A scan this dialog never turned into a search must not outlive a
+		// reset either; the open effect above clears it on dismiss, this
+		// covers the paths that reset without leaving the dialog (Clear
+		// Form) and the ones that close and reset together.
+		scannedIsbn = null;
+		// The tab is deliberately not reset here. Clear Form sits on the
+		// manual form and must not move the user off it; the tab a dialog
+		// shows is decided when it opens (see the open effect above).
 		basket = [];
 		searchSessionIds = [1];
 		nextSearchSessionId = 2;
