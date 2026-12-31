@@ -59,7 +59,7 @@ Clicking a book opens the detail dialog/drawer showing:
 
 ### Manual Entry
 
-Use the "Add Book" button to manually enter book details. Fill in title, author, and optional fields like ISBN, publisher, page count, and medium. The medium can be left unset.
+Use the "Add Book" button and pick the **Manual** tab to enter book details by hand; the dialog itself opens on the **Search & Import** tab. Fill in title, author, and optional fields like ISBN, publisher, page count, and medium. The medium can be left unset.
 
 The **Possession** and **Medium** selects come preselected with the values you last picked in the add-book dialog, including picks from a dialog you closed without adding anything, and on first use **Possession** starts at **Owned** while **Medium** stays empty. The preference is kept in the browser, per browser rather than per account, so in this multi-user app accounts that share a browser share it. Choosing a value for one book updates what the next dialog starts with, and setting **Medium** back to empty is remembered as no medium.
 
