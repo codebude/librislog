@@ -45,7 +45,7 @@ Each book card shows:
 
 Clicking a book opens the detail dialog/drawer showing:
 - Full cover image
-- Complete metadata (title, subtitle, author, ISBN, publisher, year, pages, language, medium)
+- Complete metadata (title, subtitle, author, ISBN, publisher, year, pages, series, volume, language, medium)
 - Reading status badge
 - Star rating (clickable and draggable to change, in 0.1 steps from 1.0 to 5.0; arrow keys fine-tune by 0.1, Shift+arrow by 0.5)
 - Reading progress slider (for books with page count)
@@ -77,6 +77,8 @@ Search external sources for book metadata:
 - **Google Books** — Requires API key, off in `.env.example` by default, fallback only
 
 All enabled sources are queried **in parallel** for both title and ISBN searches. Inventaire is the exception: it has no title-search route, so on a title search it is reported as skipped. Google Books is only used as a **fallback** when the other sources return no results, or on demand via the **Search Google Books too** button, which adds Google Books results to the current results.
+
+A result line shows the source, the publication year, and, when the source reports one, the series name with its volume. **Open Library** and **Hardcover** are the only sources that report a series, and Open Library carries one for a minority of the docs it returns (its French coverage is the weakest), so a result without a series line says nothing about the book itself. Importing a result that does carry one stores the series and the volume on the new book. [Editing books](#editing-books) covers typing the two values yourself, and the Mass Tag Editor's **Series** action sets one name across a selection.
 
 Each source can be switched off individually. Hardcover and Google Books are set to `false` in `.env.example`, because neither can answer without credentials: add the key or token and set the matching `*_IMPORT_SEARCH_ENABLED` to `true`. A source that is on but has no credential is listed as skipped and is never contacted. See [Configuration](/guide/configuration) for the settings and for the rule that at least one source must stay usable.
 
