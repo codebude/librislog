@@ -499,6 +499,14 @@
 								<span>·</span>
 								<span>{selected.published_year}</span>
 							{/if}
+							{#if selected.series}
+								<span>·</span>
+								<span>{selected.series}</span>
+							{/if}
+							{#if selected.volume_number !== null && selected.volume_number !== undefined}
+								<span>·</span>
+								<span>{$_('book.volume')} {selected.volume_number}</span>
+							{/if}
 							{#if selected.language}
 								<span>·</span>
 								<span class="badge badge-ghost badge-xs">{selected.language}</span>

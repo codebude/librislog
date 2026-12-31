@@ -311,6 +311,47 @@ describe('BookDetailDialog', () => {
 		expect(screen.getByText('300')).toBeInTheDocument();
 	});
 
+	/**
+	 * Reads one cell of the details grid: the dialog writes each cell as a small
+	 * label line above a value line, both inside one div, and every cell of the
+	 * grid lives in the same `div.grid` container.
+	 */
+	function detailsCell(labelText: string): { grid: Element | null; value: string | null } {
+		const label = screen.getByText(labelText);
+		const cell = label.parentElement as HTMLElement;
+		return { grid: label.closest('div.grid'), value: cell.lastElementChild?.textContent ?? null };
+	}
+
+	it('shows series and volume as cells of the details grid (D16)', () => {
+		const book = { ...mockBook, series: 'Earthsea', volume_number: 3 };
+		render(BookDetailDialog, { props: { book, open: true } });
+		const series = detailsCell('Series');
+		const volume = detailsCell('Volume');
+		expect(series.value).toBe('Earthsea');
+		expect(volume.value).toBe('3');
+		// No new section and no new heading: they sit in the very grid that holds
+		// publisher, year and pages, so a reader finds the two fields where the
+		// other book facts already are.
+		const publisherGrid = screen.getByText('Test Publisher').closest('div.grid');
+		expect(publisherGrid).not.toBeNull();
+		expect(series.grid).toBe(publisherGrid);
+		expect(volume.grid).toBe(publisherGrid);
+	});
+
+	it('shows an unset series and volume as the empty marker, like the other optional cells', () => {
+		render(BookDetailDialog, { props: { book: mockBook, open: true } });
+		// mockBook carries no series and no volume number.
+		expect(detailsCell('Series').value).toBe('-');
+		expect(detailsCell('Volume').value).toBe('-');
+	});
+
+	it('shows a series with no volume number as the empty marker', () => {
+		const book = { ...mockBook, series: 'Earthsea', volume_number: null };
+		render(BookDetailDialog, { props: { book, open: true } });
+		expect(detailsCell('Series').value).toBe('Earthsea');
+		expect(detailsCell('Volume').value).toBe('-');
+	});
+
 	it('shows dates', () => {
 		render(BookDetailDialog, { props: { book: mockBook, open: true } });
 		expect(screen.getByText('2024-02-01')).toBeInTheDocument();

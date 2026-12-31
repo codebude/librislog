@@ -54,12 +54,13 @@ export interface BookImportCandidate {
 	title: string;
 	subtitle: string | null;
 	/**
-	 * Series name the source reports, when it reports one. Optional because no
-	 * source mapper fills it yet: a candidate that carries nothing offers
+	 * Series name the source reports, when it reports one: Open Library answers
+	 * `series_name` and Hardcover `book_series` (7.1 and 7.2). Optional because
+	 * most docs carry neither, and a candidate that carries nothing offers
 	 * nothing, which the metadata panel reads as "no row".
 	 */
 	series?: string | null;
-	/** Position in a series. Same caveat as `series`. */
+	/** Position in a series, from `series_position` or a `book_series` position. */
 	volume_number?: number | null;
 	author: string | null;
 	authors: string[] | null;

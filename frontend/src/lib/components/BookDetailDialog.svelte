@@ -781,6 +781,14 @@
 					<div>{book.page_count ?? '-'}</div>
 				</div>
 				<div>
+					<div class="text-xs text-base-content/60">{$_('book.series')}</div>
+					<div>{book.series ?? '-'}</div>
+				</div>
+				<div>
+					<div class="text-xs text-base-content/60">{$_('book.volume')}</div>
+					<div>{book.volume_number ?? '-'}</div>
+				</div>
+				<div>
 					<div class="text-xs text-base-content/60">{$_('book.dateStarted')}</div>
 					<div>{book.date_started ? formatDate(book.date_started, tz) : '-'}</div>
 				</div>
