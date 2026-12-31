@@ -283,6 +283,8 @@
     "quickMarkReadPartial": "Marked \"{title}\" as read, but its progress could not be set to 100%.",
     "quickMarkReadConflict": "\"{title}\" already has a finish date. Open details to finish marking it as read.",
     "quickMarkReadDetails": "Details",
+    "quickMarkCurrentlyReading": "Mark as currently reading",
+    "quickMarkCurrentlyReadingDone": "Marked \"{title}\" as currently reading",
     "authorsPlaceholder": "Type an author and press Enter",
     "authorsLabel": "Author(s)",
     "authorsHint": "Press Enter to add authors. Backspace removes the last author.",

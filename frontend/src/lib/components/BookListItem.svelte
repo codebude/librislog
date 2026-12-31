@@ -11,12 +11,14 @@
 		onClick,
 		currentPage = 0,
 		onMarkRead,
+		onMarkCurrentlyReading,
 		markReadPending = false
 	}: {
 		book: Book;
 		onClick: (book: Book) => void;
 		currentPage?: number;
 		onMarkRead?: (book: Book) => void;
+		onMarkCurrentlyReading?: (book: Book) => void;
 		markReadPending?: boolean;
 	} = $props();
 
@@ -97,7 +99,13 @@
 	</button>
 	{#if onMarkRead && (book.reading_status === 'want_to_read' || book.reading_status === 'currently_reading')}
 		<div class="shrink-0 self-start">
-			<BookCardMenu {book} pending={markReadPending} {onMarkRead} align="end" />
+			<BookCardMenu
+				{book}
+				pending={markReadPending}
+				{onMarkRead}
+				{onMarkCurrentlyReading}
+				align="end"
+			/>
 		</div>
 	{/if}
 </div>

@@ -1,8 +1,10 @@
 	<script lang="ts">
-	import type { AcquisitionStatus, Book, Medium, ReadingStatus, LibraryStats, SortField, SortOrder } from '#lib/types.js';
+	import type { AcquisitionStatus, Book, DateConflict, Medium, ReadingStatus, StatusTransitionRequest, LibraryStats, SortField, SortOrder } from '#lib/types.js';
 	import { api } from '#lib/api.js';
 	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 	import { _ } from '#lib/i18n/index.js';
+	import { formatDate } from '#lib/date.js';
+	import { getTimezone } from '#lib/stores/timezone.js';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { onMount, onDestroy, tick } from 'svelte';
@@ -12,6 +14,7 @@
 	import BookListItem from '#lib/components/BookListItem.svelte';
 	import BookDetailDialog from '#lib/components/BookDetailDialog.svelte';
 	import BookDrawer from '#lib/components/BookDrawer.svelte';
+	import DateConflictDialog from '#lib/components/DateConflictDialog.svelte';
 	import AddBookModal from '#lib/components/AddBookModal.svelte';
 	import SearchBar from '#lib/components/SearchBar.svelte';
 	import SearchHelp from '#lib/components/SearchHelp.svelte';
@@ -512,6 +515,151 @@
 		}
 	}
 
+	// Quick "mark as currently reading" (Library menu, want_to_read books
+	// only). The behaviour mirrors the edit drawer's status transition:
+	// same endpoint, same payloads, and on a date_conflict the same shared
+	// DateConflictDialog with the same keep/use-suggested resolutions.
+	type CurrentlyReadingResolution = {
+		forceDateStarted?: string;
+		skipAutoDateStarted?: boolean;
+		clearDateStarted?: boolean;
+	};
+
+	let quickConflictOpen = $state(false);
+	let quickConflictField = $state<DateConflict['field']>('date_started');
+	let quickConflictExisting = $state<string | null>(null);
+	let quickConflictSuggested = $state<string | null>(null);
+	// Settles the in-flight handler with the user's dialog decision
+	// (null = cancel). Set when the dialog opens, cleared when it closes.
+	let quickConflictResolve: ((resolution: CurrentlyReadingResolution | null) => void) | null =
+		null;
+
+	function requestCurrentlyReading(
+		book: Book,
+		resolution: CurrentlyReadingResolution = {}
+	): Promise<Awaited<ReturnType<typeof api.books.transitionStatus>>> {
+		const body: StatusTransitionRequest = { new_status: 'currently_reading' };
+		if (resolution.forceDateStarted !== undefined) {
+			body.force_date_started = resolution.forceDateStarted;
+		}
+		if (resolution.skipAutoDateStarted) {
+			body.skip_auto_date_started = true;
+		}
+		if (resolution.clearDateStarted) {
+			body.clear_date_started = true;
+		}
+		return api.books.transitionStatus(book.id, body);
+	}
+
+	// Opens the shared conflict dialog for a conflict reported by a quick
+	// currently-reading transition and waits for the decision. While it is
+	// open the acting card stays pending, the page-level single flight in
+	// handleQuickMarkCurrentlyReading holds off every other quick
+	// currently-reading action, and the server has mutated nothing.
+	function awaitQuickConflictResolution(conflict: DateConflict): Promise<CurrentlyReadingResolution | null> {
+		quickConflictField = conflict.field;
+		quickConflictExisting = conflict.existing_date;
+		quickConflictSuggested = conflict.suggested_date;
+		quickConflictOpen = true;
+		return new Promise((resolve) => {
+			quickConflictResolve = (resolution) => {
+				quickConflictResolve = null;
+				quickConflictOpen = false;
+				quickConflictExisting = null;
+				quickConflictSuggested = null;
+				resolve(resolution);
+			};
+		});
+	}
+
+	function resolveQuickConflict(resolution: CurrentlyReadingResolution | null) {
+		quickConflictResolve?.(resolution);
+	}
+
+	// Page-level single flight for the quick currently-reading action. The
+	// dialog and its resolver slot are shared page state, so two books'
+	// actions must never be in flight at once: the second would overwrite
+	// (orphan) the first book's resolver and leave its card pending until
+	// reload. This flag is set synchronously on entry, before the first
+	// await, because the dangerous window is the first request still being
+	// in flight, when quickConflictResolve is still null; guarding on
+	// quickConflictResolve alone would not cover it. A refused second
+	// action starts nothing (no pending, no request), so the second card
+	// is left completely untouched and the action can simply be retried
+	// once the dialog closes. Quick mark-read needs no such guard: its
+	// conflict branch never opens a shared dialog or awaits the user, it
+	// routes to the detail view or a toast and returns.
+	let quickConflictInFlight = false;
+
+	async function handleQuickMarkCurrentlyReading(book: Book) {
+		if (quickConflictInFlight || markingReadIds.has(book.id)) return;
+		let actionFailed = false;
+		let cancelled = false;
+		try {
+			// Check (above) and set stay adjacent and synchronous, before
+			// the first await, so no second action can slip through the
+			// guard. The assignment sits inside the try so that every
+			// statement that follows it is covered by the finally clearing
+			// the flag: a synchronous throw before the first await (for
+			// example in the focus-candidate computation below) cannot
+			// strand the flag and disable the action for every card.
+			quickConflictInFlight = true;
+			const eligibleIds = books
+				.filter(
+					(b) => b.reading_status === 'want_to_read' || b.reading_status === 'currently_reading'
+				)
+				.map((b) => b.id);
+			const actedIndex = eligibleIds.indexOf(book.id);
+			const focusCandidates =
+				actedIndex >= 0
+					? [
+							...eligibleIds.slice(actedIndex + 1),
+							...eligibleIds.slice(0, actedIndex).reverse()
+						]
+					: eligibleIds;
+			setMarkingReadPending(book.id, true);
+			let transition = await requestCurrentlyReading(book);
+			while (transition.date_conflict) {
+				// Nothing was mutated server-side; mirror the drawer's
+				// dialog resolutions until one succeeds or the user
+				// cancels. A resolution re-issuing the transition can
+				// report another conflict, which reopens the dialog with
+				// the new dates (as BookDrawer.applyPendingTransition does).
+				const resolution = await awaitQuickConflictResolution(transition.date_conflict);
+				if (!resolution) {
+					cancelled = true;
+					return;
+				}
+				transition = await requestCurrentlyReading(book, resolution);
+			}
+
+			const updated = transition.book;
+			applyBookUpdateToList(updated);
+			// Same detail-dialog refresh rule as quick mark-read: never
+			// re-target another book's dialog, never touch an open drawer.
+			if (detailOpen && !drawerOpen && selectedBook?.id === updated.id) {
+				selectedBook = updated;
+			}
+			await moveFocusAfterQuickMarkRead(book.id, focusCandidates);
+			toasts.add(
+				$_('book.quickMarkCurrentlyReadingDone', { values: { title: book.title } }),
+				'success',
+				6000
+			);
+		} catch (e: unknown) {
+			actionFailed = true;
+			const message =
+				e instanceof Error ? e.message : $_('common.actionFailed', { values: { action: $_('common.save') } });
+			if (shouldShowActionToast(message)) {
+				toasts.add(message, 'error');
+			}
+		} finally {
+			quickConflictInFlight = false;
+			setMarkingReadPending(book.id, false);
+			if (actionFailed || cancelled) await restoreFocusToActedTrigger(book.id);
+		}
+	}
+
 	function handleDelete(id: number) {
 		detailOpen = false;
 		drawerOpen = false;
@@ -557,6 +705,9 @@
 			toasts.remove(toastId);
 		}
 		stickyConflictToastIds.clear();
+		// A quick currently-reading action waiting on its conflict dialog
+		// must not hang on a destroyed page: settle it as a cancel.
+		resolveQuickConflict(null);
 	});
 
 	$effect(() => {
@@ -723,6 +874,7 @@
 					onClick={openDetailView}
 					currentPage={progressMap[book.id] ?? 0}
 					onMarkRead={handleQuickMarkRead}
+					onMarkCurrentlyReading={handleQuickMarkCurrentlyReading}
 					markReadPending={markingReadIds.has(book.id)}
 				/>
 			{/each}
@@ -746,6 +898,7 @@
 					currentPage={progressMap[book.id] ?? 0}
 					compact={viewMode === 'small'}
 					onMarkRead={handleQuickMarkRead}
+					onMarkCurrentlyReading={handleQuickMarkCurrentlyReading}
 					markReadPending={markingReadIds.has(book.id)}
 				/>
 			{/each}
@@ -772,6 +925,36 @@
 	bind:book={selectedBook}
 	bind:open={drawerOpen}
 	onSave={handleSave}
+/>
+
+<!-- Conflict dialog for the quick "mark as currently reading" action, the
+     same shared prop-driven component the edit drawer mounts. The keep and
+     use-suggested payloads replicate BookDrawer's onKeep/onUseSuggested for
+     this transition. rereadAvailable is false on purpose: the backend
+     read-again endpoint (backend/app/routers/sessions.py, read_again)
+     rejects books whose status is not read or did_not_finish with a 422,
+     and a quick-conflicted book here is always want_to_read, so that
+     button could only ever fail. Do not "fix" this to mirror the drawer's
+     read_count gate. -->
+<DateConflictDialog
+	open={quickConflictOpen}
+	field={quickConflictField}
+	existingDate={formatDate(quickConflictExisting, getTimezone())}
+	suggestedDate={formatDate(quickConflictSuggested, getTimezone())}
+	rereadAvailable={false}
+	onCancel={() => resolveQuickConflict(null)}
+	onKeep={() =>
+		resolveQuickConflict(
+			quickConflictField === 'started_after_finished'
+				? { skipAutoDateStarted: true, clearDateStarted: true }
+				: { forceDateStarted: quickConflictExisting ?? undefined }
+		)}
+	onUseSuggested={() =>
+		resolveQuickConflict(
+			quickConflictField === 'started_after_finished'
+				? { forceDateStarted: quickConflictSuggested ?? undefined, skipAutoDateStarted: true }
+				: { forceDateStarted: quickConflictSuggested ?? undefined }
+		)}
 />
 
 <AddBookModal
