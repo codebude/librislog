@@ -131,6 +131,131 @@ describe('AddBookModal', () => {
 		expect(manualTab).toHaveClass('tab-active');
 	});
 
+	// Accessibility wiring for the tab bar. Assistive tech reads the
+	// selected tab from aria-selected, not from the tab-active class, and
+	// the tab/panel association from aria-controls plus aria-labelledby.
+	// The dialog opens on Search & Import, so that is the tab reporting
+	// itself selected here.
+	it('marks the Search & Import tab as the selected tab on open', () => {
+		render(AddBookModal, { props: { open: true } });
+		expect(screen.getByRole('tab', { name: 'Search & Import' })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		);
+		// "the selected tab" means the only one: on open the other two
+		// tabs must report false, or a wiring that reports every tab
+		// selected would pass this test on the positive assertion alone.
+		expect(screen.getByRole('tab', { name: 'Manual' })).toHaveAttribute('aria-selected', 'false');
+		expect(screen.getByRole('tab', { name: /Basket/ })).toHaveAttribute('aria-selected', 'false');
+	});
+
+	// The selected state must follow activeTab, not sit pinned on any
+	// button: after clicking Manual, Manual reports true and the tab that
+	// was selected on open reports false.
+	it('moves aria-selected to the Manual tab when Manual is clicked', async () => {
+		render(AddBookModal, { props: { open: true } });
+		await fireEvent.click(screen.getByRole('tab', { name: 'Manual' }));
+		expect(screen.getByRole('tab', { name: 'Manual' })).toHaveAttribute('aria-selected', 'true');
+		expect(screen.getByRole('tab', { name: 'Search & Import' })).toHaveAttribute(
+			'aria-selected',
+			'false'
+		);
+	});
+
+	// The tab block is an {#if} chain, so exactly one panel is in the DOM
+	// at a time and only the selected tab carries aria-controls (pointing
+	// at an unrendered panel would be a dangling reference). The honest
+	// pairing is therefore asserted from the visible panel outward: its
+	// aria-labelledby names a real tab, that tab reports itself selected,
+	// and its aria-controls names the panel back.
+	it('pairs the visible tab panel with the tab reporting itself selected', () => {
+		render(AddBookModal, { props: { open: true } });
+		const panel = document.querySelector('[role="tabpanel"]');
+		expect(panel).not.toBeNull();
+		const labelledBy = panel!.getAttribute('aria-labelledby');
+		const labelledTab = screen
+			.getAllByRole('tab')
+			.find((tab) => tab.id === labelledBy);
+		expect(labelledTab).toBeDefined();
+		expect(labelledTab!.getAttribute('aria-selected')).toBe('true');
+		expect(labelledTab!.getAttribute('aria-controls')).toBe(panel!.id);
+	});
+
+	// The tab block comment in AddBookModal.svelte claims that an
+	// aria-controls on an unselected tab would point at a panel that is not
+	// in the DOM, so the component sets the attribute only on the selected
+	// tab. That claim is a one-ternary deletion away from being false, so
+	// pin the invariant itself rather than one instance of it: at every tab
+	// state, each aria-controls value present on a tab in the tablist
+	// resolves to an element that exists in the document, and no tab
+	// reporting aria-selected="false" carries an aria-controls at all. The
+	// dialog opens on Search & Import and the clicks walk it through Manual
+	// and Basket, so all three tabs are checked in both roles.
+	it('keeps every aria-controls on a tab resolving to a real panel in all tab states', async () => {
+		render(AddBookModal, { props: { open: true } });
+
+		function expectHonestAriaControls() {
+			const tabs = screen.getAllByRole('tab');
+			expect(tabs).toHaveLength(3);
+			for (const tab of tabs) {
+				const controls = tab.getAttribute('aria-controls');
+				if (tab.getAttribute('aria-selected') === 'false') {
+					expect(controls).toBeNull();
+				}
+				if (controls !== null) {
+					expect(document.getElementById(controls)).not.toBeNull();
+				}
+			}
+		}
+
+		// The three panels hand-type their id and aria-labelledby at three
+		// separate places in the template, so the pairing itself is pinned
+		// here as well, in both directions and in every tab state: exactly
+		// one tab reports itself selected, its aria-controls names a
+		// tabpanel in the DOM, and that panel's aria-labelledby names the
+		// selected tab back. expectHonestAriaControls alone would survive a
+		// panel that exists but labels itself under the wrong tab.
+		function expectSelectedPanelPairing(state: string) {
+			const selected = screen
+				.getAllByRole('tab')
+				.filter((tab) => tab.getAttribute('aria-selected') === 'true');
+			expect(selected, `${state}: exactly one tab reports itself selected`).toHaveLength(1);
+			const tab = selected[0];
+			const panelId = tab.getAttribute('aria-controls');
+			expect(
+				panelId,
+				`${state}: the selected tab must carry an aria-controls`
+			).not.toBeNull();
+			const panel = panelId === null ? null : document.getElementById(panelId);
+			expect(
+				panel,
+				`${state}: the selected tab's aria-controls must name a panel in the DOM`
+			).not.toBeNull();
+			expect(
+				panel!.getAttribute('role'),
+				`${state}: the panel the selected tab controls is a tabpanel`
+			).toBe('tabpanel');
+			expect(
+				panel!.getAttribute('aria-labelledby'),
+				`${state}: the live panel's aria-labelledby must name the tab reporting itself selected`
+			).toBe(tab.id);
+		}
+
+		// Opening state: Search & Import selected.
+		expectHonestAriaControls();
+		expectSelectedPanelPairing('Search & Import state');
+
+		// Manual selected.
+		await fireEvent.click(screen.getByRole('tab', { name: 'Manual' }));
+		expectHonestAriaControls();
+		expectSelectedPanelPairing('Manual state');
+
+		// Basket selected.
+		await fireEvent.click(screen.getByRole('tab', { name: /Basket/ }));
+		expectHonestAriaControls();
+		expectSelectedPanelPairing('Basket state');
+	});
+
 	// This exists for the open effect in AddBookModal.svelte that resets
 	// activeTab to 'import' whenever `open` turns true. The library page and
 	// the layout keep the component mounted across opens and only toggle
@@ -465,6 +590,46 @@ describe('AddBookModal', () => {
 		await waitFor(() => expect(document.activeElement).toBe(screen.getAllByPlaceholderText(/Search by title or author/)[0]));
 	});
 
+	// The Remove search control is the only caller of removeSearchSession,
+	// and it renders only while a second panel exists, so the user-visible
+	// rule "you can never delete your last search panel" is enforced by
+	// that conditional header, not by the defensive length check inside
+	// removeSearchSession. That check is unreachable from the DOM: a click
+	// on the torn-down button of the panel that is not the last one does
+	// not fire either, because Svelte removes the button's listener when
+	// it destroys the button (measured: deleting the length check leaves
+	// this file's tests green). So pin the observable at the point where
+	// it is actually enforced: one panel means nothing to remove, and the
+	// panel that is left is searchable.
+	it('never offers a way to delete the last search panel', async () => {
+		mockSearchStream.mockImplementation(async function* () {
+			yield { stage: 'complete', results: [] } as SearchStage;
+		});
+		render(AddBookModal, { props: { open: true } });
+
+		// Opened on the import tab with its single panel: no remove control.
+		expect(screen.queryByRole('button', { name: 'Remove search' })).not.toBeInTheDocument();
+		expect(screen.getAllByPlaceholderText(/Search by title or author/)).toHaveLength(1);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'New parallel search' }));
+		expect(screen.getAllByRole('button', { name: 'Remove search' })).toHaveLength(2);
+
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Remove search' })[0]);
+
+		// Back to one panel: its header is gone with the multi-panel
+		// header, so there is no control left that could empty the tab.
+		await waitFor(() =>
+			expect(screen.queryByRole('button', { name: 'Remove search' })).not.toBeInTheDocument()
+		);
+		const inputs = screen.getAllByPlaceholderText(/Search by title or author/);
+		expect(inputs).toHaveLength(1);
+		await fireEvent.input(inputs[0], { target: { value: 'Dune' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		await waitFor(() =>
+			expect(mockSearchStream.mock.calls.map((call) => call[0])).toEqual(['Dune'])
+		);
+	});
+
 	it('starts searches in separate panels without waiting for each other', async () => {
 		mockSearchStream.mockImplementation(async function* (query: string) {
 			yield { stage: 'complete', results: [] } as SearchStage;
@@ -489,6 +654,34 @@ describe('AddBookModal', () => {
 		const closeBtn = screen.getByRole('button', { name: /close/i });
 		await fireEvent.click(closeBtn);
 		expect(screen.queryByRole('heading', { name: 'Add Book' })).not.toBeInTheDocument();
+	});
+
+	// Hygiene pin, not a user-visible bug: with the dialog closed the
+	// keydown handler's only action would be assigning false to an already
+	// false `open`, so the guard's whole value is that a dismissed dialog
+	// holds no window keydown listener. That matters because the library
+	// page and the layout keep this component mounted at all times and
+	// only toggle `open`, so an unguarded listener would sit on the window
+	// for the whole page life, twice over. The observable is listener
+	// registration itself.
+	it('registers its window keydown listener only while the dialog is open', async () => {
+		const addSpy = vi.spyOn(window, 'addEventListener');
+		try {
+			const { rerender } = render(AddBookModal, { props: { open: false } });
+			// Mounted and dismissed: nothing of this dialog is in the DOM
+			// and no keydown listener may name the window on its behalf.
+			expect(addSpy.mock.calls.filter(([type]) => type === 'keydown')).toHaveLength(0);
+
+			await rerender({ open: true });
+			// Open: Escape must be reachable, so the listener is registered.
+			// Without this half the test would also pass on a component
+			// that never listens at all.
+			expect(addSpy.mock.calls.filter(([type]) => type === 'keydown').length).toBeGreaterThan(
+				0
+			);
+		} finally {
+			addSpy.mockRestore();
+		}
 	});
 
 	it('renders form fields on manual tab', async () => {
