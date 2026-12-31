@@ -5,10 +5,12 @@ import { SEED_USER, SEED_BOOKS } from '../fixtures/seed-data';
 import { LibraryPage } from '../fixtures/pages/library.page';
 
 /**
- * Series and volume across the three surfaces that show them (plan 93 8.3,
- * 8.4 and 8.5): the two cells of the book edit drawer, the pair in the manual
- * add book form, and the bulk Series control of the Mass Tag Editor, plus the
- * Series sort of the library.
+ * Series and volume across the surfaces that show or write them (plan 93 7.1,
+ * 7.2, 8.3 to 8.5, and D16): the two cells of the book edit drawer, the pair in
+ * the manual add book form, the bulk Series control of the Mass Tag Editor, the
+ * Series sort of the library, the two cells of the book detail view, and the
+ * series line of an add-book search result including what an import stores from
+ * it.
  */
 
 /** Writes a named screenshot of the page so a surface can be inspected. */
@@ -16,13 +18,17 @@ async function shoot(page: Page, name: string): Promise<void> {
 	await page.screenshot({ path: `test-results/e2e-series/${name}.png`, fullPage: true });
 }
 
-async function createBook(page: Page, book: { title: string; series?: string; volume_number?: number }): Promise<void> {
+async function createBook(
+	page: Page,
+	book: { title: string; series?: string; volume_number?: number; publisher?: string }
+): Promise<void> {
 	const csrf = await page.request.get('/api/auth/csrf');
 	const { csrf_token } = await csrf.json();
 	const resp = await page.request.post('/api/books', {
 		data: {
 			title: book.title,
 			author: 'E2E Author',
+			publisher: book.publisher ?? null,
 			page_count: 200,
 			reading_status: 'want_to_read',
 			series: book.series ?? null,
@@ -75,6 +81,96 @@ function shareOneGrid(page: Page, scope: string, names: string[]): Promise<boole
 /** The confirmation dialog of the Mass Tag Editor batch action bar. */
 const confirmDialogTitle = (page: Page) => page.locator('dialog.modal .modal-box h3');
 const confirmDialogBody = (page: Page) => page.locator('dialog.modal .modal-box p').first();
+
+/**
+ * A search result as a source returns it. `series` and `volume_number` are the
+ * two fields plan 93 7.1 and 7.2 added to the Open Library and Hardcover
+ * readers, and the stream below is mocked, so no provider is contacted.
+ */
+interface CandidatePayload {
+	title: string;
+	subtitle: string | null;
+	series: string | null;
+	volume_number: number | null;
+	author: string | null;
+	authors: string[];
+	isbn: string | null;
+	cover_url: string | null;
+	publisher: string | null;
+	published_year: number;
+	page_count: number;
+	language: string | null;
+	tags: string | null;
+	blurb: string | null;
+	source: string;
+}
+
+function searchCandidate(
+	isbn: string,
+	published_year: number,
+	extra: Partial<CandidatePayload> = {}
+): CandidatePayload {
+	return {
+		title: `E2E Searched Volume ${published_year}`,
+		subtitle: null,
+		series: null,
+		volume_number: null,
+		author: 'E2E Searched Author',
+		authors: ['E2E Searched Author'],
+		isbn,
+		cover_url: null,
+		publisher: null,
+		published_year,
+		page_count: 300,
+		language: null,
+		tags: null,
+		blurb: null,
+		source: 'open_library',
+		...extra
+	};
+}
+
+async function mockSearchStream(page: Page, results: CandidatePayload[]): Promise<void> {
+	const body = `data: ${JSON.stringify({ stage: 'complete', results })}\n\n`;
+	await page.route('**/api/import/search/stream**', (route) =>
+		route.fulfill({
+			status: 200,
+			headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
+			body
+		})
+	);
+}
+
+/**
+ * Opens the add-book dialog on its Search & Import tab and picks a possession.
+ * The library is navigated to here rather than in `beforeEach`, unlike the
+ * import spec of the same dialog, because the other tests of this file each
+ * choose their own page and the route mock above has to be installed first.
+ */
+async function openSearchTab(page: Page): Promise<void> {
+	const dialog = page.locator('.modal-box');
+	await page.goto('/library');
+	await page.getByRole('button').filter({ hasText: /add book|buch hinzufügen/i }).first().click();
+	await expect(dialog).toBeVisible();
+	await dialog.getByRole('tab', { name: /Search & Import|Suchen & Importieren/ }).click();
+	await dialog.locator('select[name="import-acquisition-status"]').selectOption('owned');
+}
+
+async function runImportSearch(page: Page): Promise<void> {
+	const dialog = page.locator('.modal-box');
+	await dialog
+		.getByPlaceholder(/Search by title or author|Nach Titel oder Autor/)
+		.fill('e2e searched volume');
+	await dialog.getByRole('button', { name: /^(Search|Suchen)$/ }).click();
+}
+
+/** One mocked result row, found by the publication year its fixture carries. */
+function importRow(page: Page, year: number) {
+	return page.locator('.modal-box li').filter({ has: page.getByText(String(year), { exact: true }) });
+}
+
+/** English and German spellings of the volume chip: the suite shares one account. */
+const VOLUME_CHIP = /^(Volume|Band) \d+$/;
 
 test.describe('Series and volume fields', () => {
 	test.beforeEach(async ({ page }) => {
@@ -228,5 +324,114 @@ test.describe('Series and volume fields', () => {
 			'E2E Sort Volume Two',
 			'E2E Sort No Series'
 		]);
+	});
+
+	test('19.5 the detail view shows both values as cells of its metadata grid', async ({ page }) => {
+		await createBook(page, {
+			title: 'E2E Detail Grid Book',
+			publisher: 'E2E Detail Publisher',
+			series: 'E2E Detail Series',
+			volume_number: 7
+		});
+
+		const library = new LibraryPage(page);
+		await library.goto();
+		await library.openBookDetail('E2E Detail Grid Book');
+
+		const dialog = page.locator('[role="dialog"][aria-label="E2E Detail Grid Book"]');
+		await expect(dialog).toBeVisible();
+		await expect(dialog.getByText('E2E Detail Publisher')).toBeVisible();
+		await expect(dialog.getByText('E2E Detail Series')).toBeVisible();
+		await expect(dialog.getByText('7', { exact: true })).toBeVisible();
+		await shoot(page, '19-5-detail-view-series-volume-cells');
+
+		// D16 says these are ordinary cells of the grid that already holds
+		// publisher, year, pages, and language, each under its own label, and not a
+		// section of their own. Moving either cell out of that grid, or dropping a
+		// label, breaks the identity and label checks below rather than passing on
+		// a text match alone.
+		const placement = await page.evaluate(() => {
+			const grids = Array.from(document.querySelectorAll('[role="dialog"] .grid.grid-cols-2'));
+			const gridOf = (value: string) =>
+				grids.find((grid) =>
+					Array.from(grid.querySelectorAll(':scope > div > div')).some(
+						(line) => (line.textContent ?? '').trim() === value
+					)
+				) ?? null;
+			const labelOf = (value: string) => {
+				const cell = Array.from(
+					document.querySelectorAll('[role="dialog"] .grid.grid-cols-2 > div')
+				).find((candidate) =>
+					Array.from(candidate.querySelectorAll(':scope > div')).some(
+						(line) => (line.textContent ?? '').trim() === value
+					)
+				);
+				return cell ? (cell.querySelector(':scope > div')?.textContent ?? '').trim() : null;
+			};
+			return {
+				gridCount: grids.length,
+				publisherGridFound: gridOf('E2E Detail Publisher') !== null,
+				sameGrid:
+					gridOf('E2E Detail Publisher') !== null &&
+					gridOf('E2E Detail Publisher') === gridOf('E2E Detail Series') &&
+					gridOf('E2E Detail Publisher') === gridOf('7'),
+				seriesLabel: labelOf('E2E Detail Series'),
+				volumeLabel: labelOf('7')
+			};
+		});
+		expect(placement.publisherGridFound, 'the publisher cell was found at all').toBe(true);
+		expect(placement.sameGrid, 'series and volume share the details grid with publisher').toBe(true);
+		expect(placement.seriesLabel).toMatch(/^(Series|Serie)$/);
+		expect(placement.volumeLabel).toMatch(/^(Volume|Band)$/);
+	});
+
+	test('19.6 an import result carries the series line its source reported', async ({ page }) => {
+		await mockSearchStream(page, [
+			searchCandidate('9780356507028', 2007, { series: 'E2E Searched Series', volume_number: 1 }),
+			searchCandidate('9781857235806', 1991, { series: 'E2E Searched Series' }),
+			searchCandidate('9781857236698', 1994)
+		]);
+		await openSearchTab(page);
+		await runImportSearch(page);
+
+		// Both fields present: the name and the volume sit beside the year chip.
+		const both = importRow(page, 2007);
+		await expect(both.getByText('E2E Searched Series', { exact: true })).toBeVisible();
+		await expect(both.getByText('Volume 1', { exact: true })).toBeVisible();
+		await shoot(page, '19-6-import-result-series-and-volume-line');
+
+		// A name with no volume gets the name alone, with no stray volume chip.
+		const nameOnly = importRow(page, 1991);
+		await expect(nameOnly.getByText('E2E Searched Series', { exact: true })).toBeVisible();
+		await expect(nameOnly.getByText(VOLUME_CHIP)).toHaveCount(0);
+
+		// And a source that says nothing about a series adds nothing to the row.
+		const silent = importRow(page, 1994);
+		await expect(silent.getByText('E2E Searched Series', { exact: true })).toHaveCount(0);
+		await expect(silent.getByText(VOLUME_CHIP)).toHaveCount(0);
+	});
+
+	test('19.7 importing a result that carries a series stores both values', async ({ page }) => {
+		await mockSearchStream(page, [
+			searchCandidate('9780356507028', 2007, {
+				title: 'E2E Imported From Search',
+				series: 'E2E Imported Series',
+				volume_number: 3
+			})
+		]);
+		await openSearchTab(page);
+		const dialog = page.locator('.modal-box');
+		await dialog
+			.getByPlaceholder(/Search by title or author|Nach Titel oder Autor/)
+			.fill('e2e imported from search');
+		await dialog.getByRole('button', { name: /^(Search|Suchen)$/ }).click();
+		const row = importRow(page, 2007);
+		await expect(row.getByText('E2E Imported From Search')).toBeVisible();
+
+		await row.getByRole('button', { name: 'Add', exact: true }).click();
+		await expect.poll(() => storedPair(page, 'E2E Imported From Search')).toEqual({
+			series: 'E2E Imported Series',
+			volume_number: 3
+		});
 	});
 });

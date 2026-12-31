@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { loginViaUi } from '../fixtures/auth.fixture';
 import { deleteAllBooks } from '../fixtures/seed.api';
+import { zipTextEntry } from '../fixtures/backup-zip';
 import { SEED_USER } from '../fixtures/seed-data';
 
 test.describe('Data Import', () => {
@@ -429,5 +430,110 @@ async function mapCoverColumns(page: import('@playwright/test').Page): Promise<v
 			expect(metrics.widestChildRight).toBeLessThanOrEqual(metrics.limit);
 			expect(metrics.panelScrollWidth).toBeLessThanOrEqual(metrics.panelClientWidth);
 		});
+	});
+
+	test('9.11 a backup file restores series and volume through the import page', async ({ page }) => {
+		await deleteAllBooks(page);
+
+		// The file is the one an export of these same two books produces, series
+		// columns included, so the pair is carried out of the library and back in
+		// through the field mapping the import page offers.
+		const csrf = await page.request.get('/api/auth/csrf');
+		const { csrf_token } = (await csrf.json()) as { csrf_token: string };
+		for (const [title, volume] of [
+			['E2E Restored Volume One', 1],
+			['E2E Restored Volume Two', 2]
+		] as [string, number][]) {
+			const created = await page.request.post('/api/books', {
+				data: {
+					title,
+					author: 'E2E Restore Author',
+					isbn: `97800000000${volume}1`,
+					page_count: 300 + volume,
+					reading_status: 'want_to_read',
+					acquisition_status: 'owned',
+					series: 'E2E Restored Series',
+					volume_number: volume
+				},
+				headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf_token }
+			});
+			expect(created.ok()).toBeTruthy();
+		}
+
+		const exported = await page.request.post('/api/data/export', {
+			data: { datasets: ['books'], format: 'csv' },
+			// A session request that changes nothing still has to carry the token:
+			// the shared auth dependency requires it for every POST.
+			headers: { 'X-CSRF-Token': csrf_token }
+		});
+		expect(exported.status(), 'the export endpoint answered').toBe(200);
+		const booksCsv = zipTextEntry(Buffer.from(await exported.body()), 'books.csv');
+		expect(booksCsv, 'the export archive holds books.csv').not.toBeNull();
+		expect(booksCsv).toContain('E2E Restored Series');
+
+		// Wipe the library so the books below can only come from the file.
+		await deleteAllBooks(page);
+
+		await page.goto('/data?tab=import');
+		await page.waitForTimeout(1000);
+		await page.locator('input[type="file"]').setInputFiles({
+			name: 'books.csv',
+			mimeType: 'text/csv',
+			buffer: Buffer.from(booksCsv!),
+		});
+		await page.locator('button').filter({ hasText: 'Parse file' }).click();
+		await page.waitForTimeout(2000);
+		await expect(page.locator('select[name="mapping-target-title"]')).toBeVisible({ timeout: 10000 });
+
+		// The two series columns are offered as mapping targets like any other
+		// field, which is what an unregistered field would silently not be.
+		await expect(page.locator('select[name="mapping-target-series"]')).toBeVisible();
+		await expect(page.locator('select[name="mapping-target-volume_number"]')).toBeVisible();
+
+		for (const [target, source] of [
+			['title', 'title'],
+			['authors', 'author'],
+			['isbn', 'isbn'],
+			['page_count', 'page_count'],
+			['reading_status', 'reading_status'],
+			['acquisition_status', 'acquisition_status'],
+			['series', 'series'],
+			['volume_number', 'volume_number']
+		]) {
+			await page.locator(`select[name="mapping-target-${target}"]`).selectOption(source);
+		}
+
+		// The preview first, as the other import tests do: the page only offers
+		// the run once a mapping has been generated from these choices.
+		await page.locator('button').filter({ hasText: 'Generate' }).click();
+		await page.waitForTimeout(2000);
+
+		await page.locator('button').filter({ hasText: 'Simulate' }).click();
+		await expect(page.locator('body')).toContainText('Validation passed.', { timeout: 15000 });
+
+		await page.locator('button.btn-secondary.btn-sm').filter({ hasText: 'Import now' }).click();
+		await page
+			.locator('dialog.modal-open .btn-secondary')
+			.filter({ hasText: 'Import now' })
+			.waitFor({ state: 'visible', timeout: 5000 });
+		await page.locator('dialog.modal-open .btn-secondary').filter({ hasText: 'Import now' }).click();
+		await expect(page.locator('body')).toContainText(/Import complete/i, { timeout: 30000 });
+
+		// Both halves of a place in a series came back through the file.
+		const listed = await page.request.get('/api/books?limit=200');
+		const stored: Record<string, { series: unknown; volume_number: unknown }> = {};
+		for (const book of (await listed.json()).books) {
+			stored[book.title] = { series: book.series, volume_number: book.volume_number };
+		}
+		expect(stored['E2E Restored Volume One']).toEqual({
+			series: 'E2E Restored Series',
+			volume_number: 1
+		});
+		expect(stored['E2E Restored Volume Two']).toEqual({
+			series: 'E2E Restored Series',
+			volume_number: 2
+		});
+
+		await deleteAllBooks(page);
 	});
 });
