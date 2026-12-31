@@ -1296,9 +1296,10 @@ describe('MetadataLookupPanel', () => {
 
 	// --- Series and volume number rows (plan 93 D12, D13, D24) --------------
 	//
-	// No source mapper fills a candidate `series` or `volume_number` yet, so
-	// these cases feed the values by fixture: what is under test is the wiring
-	// from a candidate that carries them to a ticked row and into the patch.
+	// Open Library and Hardcover fill a candidate `series` and `volume_number`,
+	// but most docs carry neither, so these cases feed the values by fixture:
+	// what is under test is the wiring from a candidate that carries them to a
+	// ticked row and into the patch, not what a source returns.
 
 	/** Props that leave every existing panel field equal to `candidate()`. */
 	const EQUAL_FORM = {
@@ -1449,17 +1450,78 @@ describe('MetadataLookupPanel', () => {
 		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ language: 'EN' });
 	});
 
-	it('refuses a volume number that is not a positive number, through numberChange', async () => {
+	it('offers no volume row for a candidate volume that is not a number at all', async () => {
 		const onApply = vi.fn();
-		mockSearchStream.mockImplementation(streamWith([candidate({ volume_number: 0 })]));
+		// A negative is not a volume number: the backend refuses one on every
+		// write path, so the panel must not offer to store one either. (Zero, by
+		// contrast, is a value, and the next test in this file pins that.)
+		mockSearchStream.mockImplementation(streamWith([candidate({ volume_number: -1 })]));
 		await openSearch(props({ onApply, ...EQUAL_FORM, currentLanguage: '' }));
 		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
 		await fireEvent.click(screen.getByRole('radio'));
 
-		// Same rule as year and page count: no row, no patch member, no clamp.
 		expect(screen.queryByRole('checkbox', { name: /Volume/ })).not.toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
 		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ language: 'EN' });
+	});
+
+	it('offers a zero volume number as a value, and puts it in the patch', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate({ volume_number: 0 })]));
+		await openSearch(props({ onApply, ...EQUAL_FORM, currentLanguage: 'EN' }));
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// D8: a volume number is zero or higher, so zero is a place in a series.
+		// Reading it as "no value" here would hide a real volume from the panel
+		// and drop it from the apply.
+		const box = screen.getByRole('checkbox', { name: /Volume/ });
+		expect(box).toBeChecked();
+		expect(box.closest('label')?.textContent).toContain('0');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ volume_number: 0 });
+	});
+
+	it('offers a differing volume over a stored zero rather than treating it as empty', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate({ volume_number: 7 })]));
+		await openSearch(
+			props({ onApply, ...EQUAL_FORM, currentLanguage: 'EN', currentVolumeNumber: '0' })
+		);
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		// The stored 0 is a value, so it is shown as the current one and the row
+		// is not pre-ticked: the book does have a volume, just a different one.
+		const box = screen.getByRole('checkbox', { name: /Volume/ });
+		expect(box).not.toBeChecked();
+		expect(box.closest('label')?.textContent).toContain('0');
+
+		await fireEvent.click(box);
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ volume_number: 7 });
+	});
+
+	it('offers no volume row when the book already holds zero and so does the edition', async () => {
+		const onApply = vi.fn();
+		mockSearchStream.mockImplementation(streamWith([candidate({ volume_number: 0 })]));
+		// The language is the one field left differing, so the edition still has a
+		// row: an edition with nothing at all to offer is collapsed instead.
+		await openSearch(
+			props({ onApply, ...EQUAL_FORM, currentLanguage: '', currentVolumeNumber: '0' })
+		);
+		await waitFor(() => expect(screen.getAllByRole('radio')).toHaveLength(1));
+		await fireEvent.click(screen.getByRole('radio'));
+
+		expect(screen.queryByRole('checkbox', { name: /Volume/ })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply selected fields' }));
+		await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+		// No volume member: applying the language must not rewrite the stored 0,
+		// and must not clear it either.
 		expect(onApply.mock.calls[0][0] as BookMetadataPatch).toEqual({ language: 'EN' });
 	});
 

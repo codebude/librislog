@@ -19,10 +19,13 @@
 		languageCode,
 		normalizeAuthorList,
 		normalizeWhitespace,
+		nonNegativeInt,
+		nonNegativeIntFromText,
 		numberChange,
 		positiveInt,
 		positiveIntFromText,
-		textChange
+		textChange,
+		volumeChange
 	} from '#lib/utils/metadataDiff.js';
 	import { ChevronDown, ChevronRight, Sparkles } from '@lucide/svelte';
 
@@ -162,7 +165,7 @@
 			textChange(candidate.publisher, currentPublisher) ||
 			numberChange(candidate.published_year, currentPublishedYear) ||
 			textChange(candidate.series, currentSeries) ||
-			numberChange(candidate.volume_number, currentVolumeNumber) ||
+			volumeChange(candidate.volume_number, currentVolumeNumber) ||
 			numberChange(candidate.page_count, currentPageCount) ||
 			languageChange(candidate.language, currentLanguage) ||
 			textChange(candidate.blurb, currentBlurb)
@@ -245,9 +248,13 @@
 				currentText: normalizeWhitespace(currentSeries) || null
 			});
 		}
-		if (numberChange(candidate.volume_number, currentVolumeNumber)) {
-			const volume = positiveInt(candidate.volume_number);
-			const currentVolume = positiveIntFromText(currentVolumeNumber);
+		if (volumeChange(candidate.volume_number, currentVolumeNumber)) {
+			// D8's rule, and the reason the volume row cannot share the year and
+			// page-count comparison: zero is a place in a series here, so `0` is a
+			// value on both sides of the comparison and only an absent number is
+			// "no volume".
+			const volume = nonNegativeInt(candidate.volume_number);
+			const currentVolume = nonNegativeIntFromText(currentVolumeNumber);
 			rows.push({
 				field: 'volume_number',
 				label: $_('book.volume'),
@@ -448,8 +455,8 @@
 				positiveIntFromText(currentPublishedYear) === null,
 			series: textOffered(textChange(candidate.series, currentSeries), currentSeries),
 			volume_number:
-				numberChange(candidate.volume_number, currentVolumeNumber) &&
-				positiveIntFromText(currentVolumeNumber) === null,
+				volumeChange(candidate.volume_number, currentVolumeNumber) &&
+				nonNegativeIntFromText(currentVolumeNumber) === null,
 			page_count:
 				numberChange(candidate.page_count, currentPageCount) &&
 				positiveIntFromText(currentPageCount) === null,
@@ -566,7 +573,7 @@
 		if (chosen('series') && hasText(candidate.series)) {
 			patch.series = normalizeWhitespace(candidate.series);
 		}
-		const volume = positiveInt(candidate.volume_number);
+		const volume = nonNegativeInt(candidate.volume_number);
 		if (chosen('volume_number') && volume !== null) {
 			patch.volume_number = volume;
 		}
