@@ -11,7 +11,7 @@ import pydantic
 from sqlmodel import Field, SQLModel
 from sqlmodel._compat import SQLModelConfig
 
-from app.models import AcquisitionStatus, AvatarSource, Medium, ReadingStatus, PublicProfileAudience, UserRole, normalize_rating
+from app.models import AcquisitionStatus, AvatarSource, Medium, ReadingStatus, PublicProfileAudience, SERIES_MAX_LENGTH, UserRole, normalize_rating
 
 
 class ReadingProgressCreate(SQLModel):
@@ -147,7 +147,7 @@ class BookCreate(SQLModel):
 
     title: str
     subtitle: Optional[str] = None
-    series: Optional[str] = Field(default=None, max_length=255)
+    series: Optional[str] = Field(default=None, max_length=SERIES_MAX_LENGTH)
     volume_number: Optional[int] = Field(default=None, ge=0)
     author: Optional[str] = pydantic.Field(default=None, deprecated=True)
     authors: Optional[list[str]] = None
@@ -190,12 +190,24 @@ class BookCreate(SQLModel):
             return None
         return normalize_rating(value)
 
+    @field_validator("volume_number", mode="before")
+    @classmethod
+    def reject_bool_volume_number(cls, value: object) -> object:
+        # Reject booleans before Pydantic coerces True -> 1 and False -> 0, the
+        # same rule the rating above follows and the one an import file hits: a
+        # volume number is a place in a series, and no file that means volume 1
+        # writes true. data_import.py and the Hardcover reader refuse a boolean
+        # outright, so the API must not be the one path that quietly accepts one.
+        if isinstance(value, bool):
+            raise ValueError("volume_number must be a whole number of zero or higher")
+        return value
+
 
 class BookUpdate(SQLModel):
     """Request body to partially update a book."""
     title: Optional[str] = None
     subtitle: Optional[str] = None
-    series: Optional[str] = Field(default=None, max_length=255)
+    series: Optional[str] = Field(default=None, max_length=SERIES_MAX_LENGTH)
     volume_number: Optional[int] = Field(default=None, ge=0)
     author: Optional[str] = pydantic.Field(default=None, deprecated=True)
     authors: Optional[list[str]] = None
@@ -238,12 +250,21 @@ class BookUpdate(SQLModel):
             return None
         return normalize_rating(value)
 
+    @field_validator("volume_number", mode="before")
+    @classmethod
+    def reject_bool_volume_number(cls, value: object) -> object:
+        # See BookCreate: a boolean is not a volume number, and an update body is
+        # the other place a client can send one.
+        if isinstance(value, bool):
+            raise ValueError("volume_number must be a whole number of zero or higher")
+        return value
+
 
 class BookImportCandidate(SQLModel):
     """A book result from an external API, not yet persisted locally."""
     title: str
     subtitle: Optional[str] = None
-    series: Optional[str] = Field(default=None, max_length=255)
+    series: Optional[str] = Field(default=None, max_length=SERIES_MAX_LENGTH)
     volume_number: Optional[int] = Field(default=None, ge=0)
     author: Optional[str] = pydantic.Field(default=None, deprecated=True)
     authors: Optional[list[str]] = None
@@ -256,6 +277,27 @@ class BookImportCandidate(SQLModel):
     tags: Optional[str] = None
     blurb: Optional[str] = None
     source: str  # "open_library" | "google_books" | "hardcover" | "bnf" | "inventaire" | "library_of_congress" | "dnb"
+
+    @field_validator("series", mode="before")
+    @classmethod
+    def normalize_series(cls, value: object) -> object:
+        # The same rule BookCreate and BookUpdate apply, and it has to run before
+        # max_length: a name is stored trimmed everywhere else, so a source or a
+        # client that padded one with spaces must not be refused for a padding
+        # that would have been removed on the way in, nor stored with it.
+        if not isinstance(value, str):
+            return value
+        return value.strip() or None
+
+    @field_validator("volume_number", mode="before")
+    @classmethod
+    def reject_bool_volume_number(cls, value: object) -> object:
+        # See BookCreate. This is the path that made a boolean reachable at all:
+        # POST /api/import takes a candidate as JSON, and without this a body
+        # saying "volume_number": true was stored as volume 1.
+        if isinstance(value, bool):
+            raise ValueError("volume_number must be a whole number of zero or higher")
+        return value
 
 
 class CoverCandidate(SQLModel):

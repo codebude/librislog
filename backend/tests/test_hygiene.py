@@ -1,12 +1,13 @@
 """Tests for the data hygiene endpoints."""
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 from sqlalchemy import text
 from sqlmodel import Session, col, select
 
-from app.models import Author, Book, BookAuthor, Medium, ReadingStatus, User
+from app.models import Author, Book, BookAuthor, Medium, ReadingStatus, SERIES_MAX_LENGTH, User
 from app.routers import hygiene as hygiene_router
 from app.schemas import HygieneAttribute
 from app.services.authors import normalize_author_list
@@ -1208,3 +1209,20 @@ class TestBulkMetadata:
         assert resp.json() == {"updated": 1, "skipped": 0, "skipped_ids": []}
         session.refresh(book)
         assert book.series is None
+
+
+@pytest.mark.anyio
+async def test_bulk_series_cap_and_refusal_message_name_the_shared_constant() -> None:
+    """The bulk set refuses at the column's limit and says that number out loud.
+
+    Plan 93 fix round item 8: the cap and the sentence that explains it used to be
+    two hand-written 255s in the same function, so one could be raised without the
+    other following and leave a refusal that names a limit it does not enforce.
+    """
+    exact = "x" * SERIES_MAX_LENGTH
+    assert await hygiene_router._validate_series(exact, None) == exact
+
+    with pytest.raises(HTTPException) as exc_info:
+        await hygiene_router._validate_series("x" * (SERIES_MAX_LENGTH + 1), None)
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.detail == f"series must be at most {SERIES_MAX_LENGTH} characters"

@@ -12,7 +12,7 @@ from sqlmodel import Session, col, func, select, update as sqlmodel_update
 from app.auth import require_user
 from app.config import settings
 from app.database import get_session
-from app.models import Book, BookAuthor, Medium, User
+from app.models import Book, BookAuthor, Medium, SERIES_MAX_LENGTH, User
 from app.routers._integrity import raise_integrity_conflict
 from app.schemas import (
     BulkMetadataField,
@@ -324,10 +324,10 @@ async def _validate_series(value: str | int | None, current_user: User) -> str |
     stripped = value.strip()
     if not stripped:
         raise HTTPException(status_code=422, detail="series must not be empty")
-    if len(stripped) > 255:
+    if len(stripped) > SERIES_MAX_LENGTH:
         raise HTTPException(
             status_code=422,
-            detail="series must be at most 255 characters",
+            detail=f"series must be at most {SERIES_MAX_LENGTH} characters",
         )
     return stripped
 

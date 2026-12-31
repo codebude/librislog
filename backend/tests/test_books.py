@@ -10,8 +10,9 @@ from sqlalchemy.exc import IntegrityError as SQLAIntegrityError
 from sqlmodel import Session, col
 
 from app.config import settings
-from app.models import Book, User
+from app.models import Book, SERIES_MAX_LENGTH, User
 import app.routers.books as books_router
+from app.schemas import BookCreate, BookImportCandidate, BookUpdate
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -175,6 +176,58 @@ def test_update_book_rejects_negative_volume_number(client: TestClient) -> None:
     assert any(item["loc"] == ["body", "volume_number"] for item in response.json()["detail"])
     # The rejected write must not have touched the stored value.
     assert client.get(f"/api/books/{created['id']}").json()["volume_number"] == 3
+
+
+def test_create_book_rejects_boolean_volume_number(client: TestClient) -> None:
+    """``True`` is not volume 1: a boolean never reaches the column (D8)."""
+    response = client.post(
+        "/api/books",
+        json={"title": "Invalid", "author": "Author", "page_count": 100, "volume_number": True},
+    )
+    assert response.status_code == 422
+    assert any(item["loc"] == ["body", "volume_number"] for item in response.json()["detail"])
+
+
+def test_update_book_rejects_boolean_volume_number(client: TestClient) -> None:
+    """Both booleans are refused, and neither clears nor sets the stored volume."""
+    created = _create_book(client, volume_number=3)
+    for boolean in (True, False):
+        response = client.patch(f"/api/books/{created['id']}", json={"volume_number": boolean})
+        assert response.status_code == 422, boolean
+        assert any(item["loc"] == ["body", "volume_number"] for item in response.json()["detail"]), boolean
+    assert client.get(f"/api/books/{created['id']}").json()["volume_number"] == 3
+
+
+def test_series_length_limit_is_one_number_shared_with_the_column() -> None:
+    """The limit every request model enforces is the limit the column has.
+
+    Plan 93 fix round item 8: the 255 used to be written in six places, so raising
+    one of them quietly would let a value through that the next one truncates or
+    refuses. Every site now imports ``SERIES_MAX_LENGTH``, and this pins that the
+    shared number, the column length, and each request model's cap are one value.
+    """
+    assert SERIES_MAX_LENGTH == 255
+    assert Book.__table__.c.series.type.length == SERIES_MAX_LENGTH
+    for model in (BookCreate, BookUpdate, BookImportCandidate):
+        metadata = model.model_fields["series"].metadata
+        caps = [rule.max_length for rule in metadata if hasattr(rule, "max_length")]
+        assert caps == [SERIES_MAX_LENGTH], model.__name__
+
+
+def test_book_model_stores_a_series_of_exactly_the_shared_limit(client: TestClient) -> None:
+    """A name of exactly the limit round trips, one character more is refused."""
+    exact = _create_book(client, series="x" * SERIES_MAX_LENGTH)
+    assert exact["series"] == "x" * SERIES_MAX_LENGTH
+    response = client.post(
+        "/api/books",
+        json={
+            "title": "Too Long",
+            "author": "Author",
+            "page_count": 100,
+            "series": "x" * (SERIES_MAX_LENGTH + 1),
+        },
+    )
+    assert response.status_code == 422
 
 
 @pytest.mark.parametrize("volume_number", [0, 5])
