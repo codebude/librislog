@@ -152,6 +152,8 @@ async def import_book(
     book = Book(
         title=c.title,
         subtitle=c.subtitle,
+        series=c.series,
+        volume_number=c.volume_number,
         isbn=c.isbn,
         cover_url=cover_url,
         publisher=c.publisher,

@@ -20,6 +20,8 @@ from app.services.tags import tags_list_for_book
 BOOK_CSV_FIELDS: list[str] = [
     "title",
     "subtitle",
+    "series",
+    "volume_number",
     "author",
     "authors",
     "isbn",
@@ -74,6 +76,8 @@ def _book_to_dict(session: Session, book: Book, export_format: str) -> dict:
     return {
         "title": book.title,
         "subtitle": book.subtitle,
+        "series": book.series,
+        "volume_number": book.volume_number,
         "author": author_value,
         "authors": authors_value,
         "isbn": book.isbn,

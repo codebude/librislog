@@ -14,11 +14,13 @@ import pytest
 import httpx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from pytest import MonkeyPatch
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.models import SERIES_MAX_LENGTH
 from app.routers import import_ as import_router
 from app.schemas import BookImportCandidate
 from app.services import book_import
@@ -590,6 +592,11 @@ def test_import_book_creates_entry(client: TestClient) -> None:
             "page_count": 412,
             "language": "EN",
             "tags": "Science Fiction",
+            # The two series fields are the pair a source mapper can now fill, so
+            # this is the round trip that proves an imported candidate's series
+            # and volume reach the book instead of stopping at the candidate.
+            "series": "Earthsea",
+            "volume_number": 1,
             "source": "open_library",
         },
         "reading_status": "want_to_read",
@@ -601,8 +608,97 @@ def test_import_book_creates_entry(client: TestClient) -> None:
     assert data["subtitle"] == "A Novel"
     assert data["isbn"] == "9780441013593"
     assert data["language"] == "EN"
+    assert data["series"] == "Earthsea"
+    assert data["volume_number"] == 1
     assert data["reading_status"] == "want_to_read"
     assert data["id"] is not None
+
+
+def test_import_candidate_series_is_trimmed_before_the_length_cap() -> None:
+    """A candidate's series follows the same rule as a typed one (plan 93 D12).
+
+    Trimming runs before ``max_length``, so a padded name is stored trimmed and a
+    name that only exceeds the limit because of its padding is accepted. A
+    whitespace-only name is no name at all, and a name over the limit still is
+    refused.
+    """
+    assert BookImportCandidate(title="T", source="open_library", series="  Dune  ").series == "Dune"
+    assert BookImportCandidate(title="T", source="open_library", series=" \t ").series is None
+    padded = "  " + "x" * SERIES_MAX_LENGTH + "  "
+    candidate = BookImportCandidate(title="T", source="open_library", series=padded)
+    assert candidate.series == "x" * SERIES_MAX_LENGTH
+    with pytest.raises(ValidationError):
+        BookImportCandidate(title="T", source="open_library", series="x" * (SERIES_MAX_LENGTH + 1))
+
+
+def test_import_candidate_refuses_boolean_volume_number() -> None:
+    """``True`` is not volume 1: the candidate refuses a boolean outright."""
+    for boolean in (True, False):
+        with pytest.raises(ValidationError):
+            BookImportCandidate(title="T", source="open_library", volume_number=boolean)
+
+
+def test_import_book_stores_trimmed_series(client: TestClient) -> None:
+    """The padding a source or a client sent is gone before the book is written."""
+    payload = {
+        "candidate": {
+            "title": "Padded Series",
+            "author": "Author",
+            "page_count": 100,
+            "series": "  The Padded Saga  ",
+            "volume_number": 2,
+            "source": "open_library",
+        },
+        "reading_status": "want_to_read",
+    }
+    resp = client.post("/api/import", json=payload)
+    assert resp.status_code == 201
+    assert resp.json()["series"] == "The Padded Saga"
+    assert resp.json()["volume_number"] == 2
+
+
+def test_import_book_stores_volume_number_zero(client: TestClient) -> None:
+    """Volume 0 is a value (D8), so an import that carries one stores 0, not null.
+
+    The guard this pins is any ``... or None`` style collapse on the way from the
+    candidate to the book: a falsy-but-real volume disappearing there leaves a book
+    with no place in its series, which is indistinguishable from never having had
+    one.
+    """
+    payload = {
+        "candidate": {
+            "title": "Volume Zero",
+            "author": "Author",
+            "page_count": 100,
+            "series": "Starts at Zero",
+            "volume_number": 0,
+            "source": "open_library",
+        },
+        "reading_status": "want_to_read",
+    }
+    resp = client.post("/api/import", json=payload)
+    assert resp.status_code == 201
+    assert resp.json()["volume_number"] == 0
+    fetched = client.get(f"/api/books/{resp.json()['id']}")
+    assert fetched.json()["volume_number"] == 0
+    assert fetched.json()["series"] == "Starts at Zero"
+
+
+def test_import_book_rejects_boolean_volume_number_with_422(client: TestClient) -> None:
+    """The route that made a boolean reachable answers 422 rather than storing 1."""
+    payload = {
+        "candidate": {
+            "title": "Boolean Volume",
+            "author": "Author",
+            "page_count": 100,
+            "volume_number": True,
+            "source": "open_library",
+        },
+        "reading_status": "want_to_read",
+    }
+    resp = client.post("/api/import", json=payload)
+    assert resp.status_code == 422
+    assert any("volume_number" in str(item.get("loc", "")) for item in resp.json()["detail"])
 
 
 def test_import_book_duplicate_isbn_returns_409(client: TestClient) -> None:
