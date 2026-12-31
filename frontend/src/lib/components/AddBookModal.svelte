@@ -22,6 +22,9 @@
 	import StarRating from './StarRating.svelte';
 	import { ScanBarcode, ShoppingBasket, X } from '@lucide/svelte';
 
+	// `uid` makes every tab and panel id unique per instance: the library
+	// page and the layout each keep an AddBookModal mounted, so static ids
+	// would collide and aria references could cross instances.
 	let {
 		open = $bindable(false),
 		defaultStatus = 'want_to_read' as ReadingStatus,
@@ -31,6 +34,7 @@
 		defaultStatus?: ReadingStatus;
 		onAdded?: (book: Book) => void;
 	} = $props();
+	const uid = $props.id();
 
 	let activeTab = $state<'manual' | 'import' | 'basket'>('import');
 	let submitting = $state(false);
@@ -162,6 +166,7 @@
 	}
 
 	function removeSearchSession(id: number) {
+		// Unreachable from today's UI (see AddBookModal.test.ts), kept as an invariant for future callers.
 		if (searchSessionIds.length === 1) return;
 		searchSessionIds = searchSessionIds.filter((sessionId) => sessionId !== id);
 	}
@@ -285,20 +290,37 @@
 
 			<div class="p-6">
 
-			<!-- Tabs -->
+			<!-- Tabs. aria-selected follows the same activeTab state that
+				drives the tab-active class, never a per-button constant.
+				aria-controls is set only on the selected tab: the {#if} chain
+				below keeps exactly one panel in the DOM, so an aria-controls
+				on an unselected tab would point at a panel that does not
+				exist, which is a lie assistive tech could act on. Each panel
+				points back at its button with aria-labelledby, and that
+				button is always present. Arrow-key navigation between tabs is
+				deliberately not part of this wiring. -->
 			<div role="tablist" class="tabs tabs-boxed mb-4">
 				<button
+					id={`${uid}-tab-manual`}
 					role="tab"
+					aria-selected={activeTab === 'manual'}
+					aria-controls={activeTab === 'manual' ? `${uid}-panel-manual` : undefined}
 					class="tab {activeTab === 'manual' ? 'tab-active' : ''}"
 					onclick={() => (activeTab = 'manual')}
 				>{$_('addModal.manual')}</button>
 				<button
+					id={`${uid}-tab-import`}
 					role="tab"
+					aria-selected={activeTab === 'import'}
+					aria-controls={activeTab === 'import' ? `${uid}-panel-import` : undefined}
 					class="tab {activeTab === 'import' ? 'tab-active' : ''}"
 					onclick={() => (activeTab = 'import')}
 				>{$_('addModal.searchImport')}</button>
 				<button
+					id={`${uid}-tab-basket`}
 					role="tab"
+					aria-selected={activeTab === 'basket'}
+					aria-controls={activeTab === 'basket' ? `${uid}-panel-basket` : undefined}
 					class="tab {activeTab === 'basket' ? 'tab-active' : ''}"
 					onclick={() => (activeTab = 'basket')}
 				>
@@ -313,6 +335,9 @@
 			</div>
 
 			{#if activeTab === 'manual'}
+				<!-- The panel role sits on a wrapper div: Svelte refuses
+					role="tabpanel" on the form element itself (a11y warning). -->
+				<div id={`${uid}-panel-manual`} role="tabpanel" aria-labelledby={`${uid}-tab-manual`}>
 				<form onsubmit={(e) => { e.preventDefault(); submitManual(); }} class="flex flex-col gap-4">
 					<label class="flex flex-col gap-1">
 						<span class="label label-text">{$_('book.title')} <span class="text-error">*</span></span>
@@ -432,7 +457,9 @@
 					</button>
 				</div>
 				</form>
+				</div>
 		{:else if activeTab === 'import'}
+			<div id={`${uid}-panel-import`} role="tabpanel" aria-labelledby={`${uid}-tab-import`}>
 			<div class="flex items-center justify-between gap-3 mb-3 rounded-lg bg-base-200/60 p-3">
 				<p class="text-sm text-base-content/70">{$_('import.parallelSearchDescription')}</p>
 				<button class="btn btn-outline btn-sm shrink-0" type="button" onclick={addSearchSession}>
@@ -500,13 +527,16 @@
 			<div class="mt-3 text-center">
 				<a href="/data?tab=import" class="link link-primary text-sm">{$_('addModal.importFromFile')}</a>
 			</div>
+			</div>
 		{:else}
+			<div id={`${uid}-panel-basket`} role="tabpanel" aria-labelledby={`${uid}-tab-basket`}>
 			<BasketPanel
 				basket={basket}
 				importing={basketImporting}
 				onRemove={removeFromBasket}
 				onImport={importBasket}
 			/>
+			</div>
 		{/if}
 			</div>
 		</div>
