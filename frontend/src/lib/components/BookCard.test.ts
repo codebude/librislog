@@ -397,7 +397,7 @@ describe('BookCard quick mark-read menu', () => {
 				book: mockBook({ reading_status: 'want_to_read' }),
 				onClick: vi.fn(),
 				onMarkRead: vi.fn(),
-				markReadPending: true
+				quickActionPending: true
 			}
 		});
 		expect(screen.getByLabelText(/Actions for The Test Book/)).toBeDisabled();

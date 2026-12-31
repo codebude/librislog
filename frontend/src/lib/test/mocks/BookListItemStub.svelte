@@ -7,14 +7,14 @@
 		currentPage = 0,
 		onMarkRead,
 		onMarkCurrentlyReading,
-		markReadPending = false
+		quickActionPending = false
 	}: {
 		book: Book;
 		onClick: (book: Book) => void;
 		currentPage?: number;
 		onMarkRead?: (book: Book) => void;
 		onMarkCurrentlyReading?: (book: Book) => void;
-		markReadPending?: boolean;
+		quickActionPending?: boolean;
 	} = $props();
 </script>
 
@@ -27,7 +27,7 @@
 			type="button"
 			data-testid={`quick-mark-read-${book.id}`}
 			data-overflow-trigger={book.id}
-			disabled={markReadPending}
+			disabled={quickActionPending}
 			onclick={() => onMarkRead(book)}
 		>
 			Mark as read
@@ -40,7 +40,7 @@
 		<button
 			type="button"
 			data-testid={`quick-mark-reading-${book.id}`}
-			disabled={markReadPending}
+			disabled={quickActionPending}
 			onclick={() => onMarkCurrentlyReading(book)}
 		>
 			Mark as currently reading

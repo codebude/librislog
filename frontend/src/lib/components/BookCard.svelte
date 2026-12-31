@@ -13,7 +13,7 @@
 		compact = false,
 		onMarkRead,
 		onMarkCurrentlyReading,
-		markReadPending = false
+		quickActionPending = false
 	}: {
 		book: Book;
 		onClick: (book: Book) => void;
@@ -21,7 +21,7 @@
 		compact?: boolean;
 		onMarkRead?: (book: Book) => void;
 		onMarkCurrentlyReading?: (book: Book) => void;
-		markReadPending?: boolean;
+		quickActionPending?: boolean;
 	} = $props();
 
 	const STATUS_LABEL_KEYS: Record<string, string> = {
@@ -124,7 +124,7 @@
 		<div class="absolute top-2 left-2 z-30">
 			<BookCardMenu
 				{book}
-				pending={markReadPending}
+				pending={quickActionPending}
 				{onMarkRead}
 				{onMarkCurrentlyReading}
 			/>

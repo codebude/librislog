@@ -54,7 +54,7 @@
 
 	let books = $state<Book[]>([]);
 	let progressMap = $state<Record<number, number>>({});
-	let markingReadIds = $state<Set<number>>(new Set());
+	let quickActionBookIds = $state<Set<number>>(new Set());
 	// Sticky conflict toasts created by this page, keyed by book id so a
 	// repeat conflict for the same book replaces rather than stacks. Their
 	// Details actions capture Library-local state (openDetailView), so they
@@ -307,14 +307,14 @@
 		progressMap = { ...progressMap, [bookId]: currentPage };
 	}
 
-	function setMarkingReadPending(bookId: number, pending: boolean) {
-		const next = new Set(markingReadIds);
+	function setQuickActionPending(bookId: number, pending: boolean) {
+		const next = new Set(quickActionBookIds);
 		if (pending) {
 			next.add(bookId);
 		} else {
 			next.delete(bookId);
 		}
-		markingReadIds = next;
+		quickActionBookIds = next;
 	}
 
 	// After a quick mark-read, the acted-on card either leaves the filtered
@@ -337,7 +337,7 @@
 		);
 	}
 
-	async function moveFocusAfterQuickMarkRead(actedBookId: number, candidateIds: number[]) {
+	async function moveFocusAfterQuickAction(actedBookId: number, candidateIds: number[]) {
 		await tick();
 		if (!libraryRootEl) return;
 		const actedTrigger = libraryRootEl.querySelector(
@@ -375,7 +375,7 @@
 	}
 
 	async function handleQuickMarkRead(book: Book) {
-		if (markingReadIds.has(book.id)) return;
+		if (quickActionBookIds.has(book.id)) return;
 		const eligibleIds = books
 			.filter(
 				(b) => b.reading_status === 'want_to_read' || b.reading_status === 'currently_reading'
@@ -389,7 +389,7 @@
 						...eligibleIds.slice(0, actedIndex).reverse()
 					]
 				: eligibleIds;
-		setMarkingReadPending(book.id, true);
+		setQuickActionPending(book.id, true);
 		let actionFailed = false;
 		try {
 			// Always resolve real progress before mutating anything when the
@@ -474,7 +474,7 @@
 				selectedBook = updated;
 			}
 			if (progressRecorded) handleProgressChange(book.id, updated.page_count!);
-			await moveFocusAfterQuickMarkRead(book.id, focusCandidates);
+			await moveFocusAfterQuickAction(book.id, focusCandidates);
 
 			const detailsAction = {
 				label: $_('book.quickMarkReadDetails'),
@@ -510,7 +510,7 @@
 				toasts.add(message, 'error');
 			}
 		} finally {
-			setMarkingReadPending(book.id, false);
+			setQuickActionPending(book.id, false);
 			if (actionFailed) await restoreFocusToActedTrigger(book.id);
 		}
 	}
@@ -592,7 +592,7 @@
 	let quickConflictInFlight = false;
 
 	async function handleQuickMarkCurrentlyReading(book: Book) {
-		if (quickConflictInFlight || markingReadIds.has(book.id)) return;
+		if (quickConflictInFlight || quickActionBookIds.has(book.id)) return;
 		let actionFailed = false;
 		let cancelled = false;
 		try {
@@ -617,7 +617,7 @@
 							...eligibleIds.slice(0, actedIndex).reverse()
 						]
 					: eligibleIds;
-			setMarkingReadPending(book.id, true);
+			setQuickActionPending(book.id, true);
 			let transition = await requestCurrentlyReading(book);
 			while (transition.date_conflict) {
 				// Nothing was mutated server-side; mirror the drawer's
@@ -640,7 +640,7 @@
 			if (detailOpen && !drawerOpen && selectedBook?.id === updated.id) {
 				selectedBook = updated;
 			}
-			await moveFocusAfterQuickMarkRead(book.id, focusCandidates);
+			await moveFocusAfterQuickAction(book.id, focusCandidates);
 			toasts.add(
 				$_('book.quickMarkCurrentlyReadingDone', { values: { title: book.title } }),
 				'success',
@@ -655,7 +655,7 @@
 			}
 		} finally {
 			quickConflictInFlight = false;
-			setMarkingReadPending(book.id, false);
+			setQuickActionPending(book.id, false);
 			if (actionFailed || cancelled) await restoreFocusToActedTrigger(book.id);
 		}
 	}
@@ -875,7 +875,7 @@
 					currentPage={progressMap[book.id] ?? 0}
 					onMarkRead={handleQuickMarkRead}
 					onMarkCurrentlyReading={handleQuickMarkCurrentlyReading}
-					markReadPending={markingReadIds.has(book.id)}
+					quickActionPending={quickActionBookIds.has(book.id)}
 				/>
 			{/each}
 		</div>
@@ -899,7 +899,7 @@
 					compact={viewMode === 'small'}
 					onMarkRead={handleQuickMarkRead}
 					onMarkCurrentlyReading={handleQuickMarkCurrentlyReading}
-					markReadPending={markingReadIds.has(book.id)}
+					quickActionPending={quickActionBookIds.has(book.id)}
 				/>
 			{/each}
 		</div>

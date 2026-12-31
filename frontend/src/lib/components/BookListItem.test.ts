@@ -149,7 +149,7 @@ describe('BookListItem quick mark-read menu', () => {
 				book: mockBook(),
 				onClick: vi.fn(),
 				onMarkRead: vi.fn(),
-				markReadPending: true
+				quickActionPending: true
 			}
 		});
 		expect(screen.getByLabelText(/Actions for The Test Book/)).toBeDisabled();
