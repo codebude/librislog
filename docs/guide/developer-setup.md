@@ -56,7 +56,7 @@ docker compose -f docker-compose.dev.yml up -d --build
 
 Requirements:
 - Python 3.14+ (latest stable — install via [pyenv](https://github.com/pyenv/pyenv) if not available)
-- `uv` package manager
+- `uv` package manager, version 0.14 or newer, the workspace `uv.lock` is written by uv 0.14 and an older uv refuses it
 
 Steps:
 
