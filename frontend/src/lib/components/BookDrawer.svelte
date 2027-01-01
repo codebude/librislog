@@ -1,8 +1,10 @@
 	<script lang="ts">
 	import { onMount } from 'svelte';
-	import type { AcquisitionStatus, Book, Medium, ReadingStatus } from '#lib/types.js';
+	import type { AcquisitionStatus, Book, BookMetadataPatch, Medium, ReadingStatus } from '#lib/types.js';
 	import { api } from '#lib/api.js';
+	import { localizeError } from '#lib/errors.js';
 	import { _ } from '#lib/i18n/index.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 	import { toasts } from '#lib/toasts.js';
 	import { formatDate, fromDateInputValue, toDateInputValue, today as tzToday } from '#lib/date.js';
 	import { getTimezone } from '#lib/stores/timezone.js';
@@ -16,6 +18,7 @@
 	import DateConflictDialog from './DateConflictDialog.svelte';
 	import AutoSearchCoverModal from './AutoSearchCoverModal.svelte';
 	import BarcodeScanner from './BarcodeScanner.svelte';
+	import MetadataLookupPanel from './MetadataLookupPanel.svelte';
 	import { ScanBarcode, X } from '@lucide/svelte';
 
 	let {
@@ -37,7 +40,24 @@
 	let conflictSuggestedDate = $state('');
 	let pendingStatus = $state<ReadingStatus | null>(null);
 	let pendingPayload = $state<Partial<Book> | null>(null);
+	// The book behind the open completion-progress prompt. Load-bearing
+	// invariant: the guards around this prompt compare it by object
+	// identity (see progressPromptSavingFor and the prompt buttons), so
+	// every value assigned here must stay the very object the API
+	// returned, never a spread, clone, or rebuild of it. A clone silently
+	// turns those identity comparisons into value equality, which a second
+	// prompt for the same book passes, reopening the duplicate-tap and
+	// stuck-button cases the identity mechanism exists to close.
 	let pendingProgressBook = $state<Book | null>(null);
+	// The prompt book object whose completion-prompt entry request is
+	// running, held by object identity rather than book id so the flag
+	// belongs to the one prompt that set it. Book ids repeat across
+	// prompts reopened for the same book: an id-keyed flag lets the first
+	// prompt's late settle clear the flag guarding a newer prompt's own
+	// request, re-enabling its live button mid-save. Identity also keeps
+	// the cross-book property: a save for a different book neither holds
+	// this button nor gets acted on through a prompt the user moved past.
+	let progressPromptSavingFor = $state<Book | null>(null);
 	let startDatePromptOpen = $state(false);
 	let promptedStartDate = $state(tzToday(tz));
 	let autoSearchOpen = $state(false);
@@ -77,6 +97,8 @@
 	let medium = $state<Medium | ''>('');
 	let publisher = $state('');
 	let published_year = $state('');
+	let series = $state('');
+	let volume_number = $state('');
 	let page_count = $state('');
 	let language = $state('');
 	let tags = $state('');
@@ -87,6 +109,11 @@
 	let dateStartedHasInput = $state(false);
 	let dateFinishedHasInput = $state(false);
 	let cover_url = $state<string | null>(null);
+	// The metadata panel reports these two: whether its panel is open, and whether
+	// an apply is still writing. Both keep Save and Escape from acting underneath
+	// a running apply or in front of a panel the user is still reading.
+	let metadataApplying = $state(false);
+	let metadataPanelOpen = $state(false);
 
 	const hasReadingSessions = $derived((book?.session_count ?? 0) > 0);
 
@@ -97,8 +124,18 @@
 		if (open) {
 			history.pushState(null, '');
 			_popClosed = false;
+			metadataApplying = false;
+			metadataPanelOpen = false;
 
 			const onPop = () => {
+				if (metadataApplying) {
+					// An apply that is still writing must not be cut short, so back behaves
+					// like Escape, the close button, and Cancel: it does nothing here. The
+					// press consumed the drawer's own history entry, so an identical one goes
+					// back to keep the next press from navigating away and discarding the form.
+					history.pushState(null, '');
+					return;
+				}
 				_popClosed = true;
 				open = false;
 			};
@@ -124,6 +161,8 @@
 			medium = book.medium ?? '';
 			publisher = book.publisher ?? '';
 			published_year = book.published_year !== null ? String(book.published_year) : '';
+			series = book.series ?? '';
+			volume_number = String(book.volume_number ?? '');
 			page_count = book.page_count !== null ? String(book.page_count) : '';
 			language = book.language ?? '';
 			tags = book.tags ?? '';
@@ -150,7 +189,24 @@
 				return;
 			}
 			if (pendingProgressBook) {
+				// Dismissing the prompt releases the saving flag of this
+				// prompt, or a later prompt for the same book opens with its
+				// button disabled and
+				// nothing left to clear the flag but the hung request itself.
+				// The clear stays conditional on the flag holding this very
+				// prompt object, so a late settle for another prompt of this
+				// book, or of any other book, cannot clear this flag either.
+				if (progressPromptSavingFor === pendingProgressBook) {
+					progressPromptSavingFor = null;
+				}
 				pendingProgressBook = null;
+				return;
+			}
+			// An apply that is still writing must not be cut short: the drawer would
+			// close and its result would be thrown away.
+			if (metadataApplying) return;
+			if (metadataPanelOpen) {
+				metadataPanelOpen = false;
 				return;
 			}
 			open = false;
@@ -167,6 +223,8 @@
 			isbn: isbn || null,
 			publisher: publisher || null,
 			published_year: published_year ? parseInt(published_year, 10) : null,
+			series: series || null,
+			volume_number: String(volume_number ?? '').trim() === '' ? null : parseInt(String(volume_number), 10),
 			page_count: parseInt(page_count, 10),
 			language: language || null,
 			tags: tags || null,
@@ -260,6 +318,10 @@
 
 	async function save({ skipAutoDateStarted = false } = {}) {
 		if (!book) return;
+		// Every path into a save comes through here, the implicit form submission of
+		// Enter in a text field included, so the busy check lives in the function and
+		// not only in the disabled attributes of the footer buttons.
+		if (saving || metadataApplying) return;
 		if (authors.length === 0) {
 			toasts.add($_('error.authorRequired'), 'error');
 			return;
@@ -367,20 +429,8 @@
 			onSave?.(updated);
 			open = false;
 		} catch (e: unknown) {
-			const message =
-				e instanceof Error && e.message === 'error.isbnAlreadyExists'
-					? $_('error.isbnAlreadyExists')
-					: e instanceof Error && e.message === 'error.dateInFuture'
-						? $_('error.dateInFuture')
-					: e instanceof Error && e.message === 'error.dateStartedAfterFinished'
-						? $_('error.dateStartedAfterFinished')
-					: e instanceof Error && e.message === 'error.dateFinishedRequiredForRead'
-						? $_('error.dateFinishedRequiredForRead')
-					: e instanceof Error
-						? e.message
-						: $_('common.actionFailed', { values: { action: $_('common.save') } });
 			toasts.add(
-				message,
+				localizeError(e, $_, $_('common.actionFailed', { values: { action: $_('common.save') } })),
 				'error'
 			);
 		} finally {
@@ -393,20 +443,6 @@
 		{ value: 'currently_reading', label: 'status.currently_reading' },
 		{ value: 'read', label: 'status.read' },
 		{ value: 'did_not_finish', label: 'status.did_not_finish' }
-	];
-	const ACQUISITION_OPTIONS: { value: AcquisitionStatus; label: string }[] = [
-		{ value: 'owned', label: 'acquisition.owned' },
-		{ value: 'borrowed', label: 'acquisition.borrowed' },
-		{ value: 'digital_access', label: 'acquisition.digital_access' },
-		{ value: 'to_acquire', label: 'acquisition.to_acquire' },
-		{ value: 'not_owned_anymore', label: 'acquisition.not_owned_anymore' }
-	];
-	const MEDIUM_OPTIONS: { value: Medium; label: string }[] = [
-		{ value: 'Print', label: 'medium.print' },
-		{ value: 'eBook', label: 'medium.ebook' },
-		{ value: 'Audiobook', label: 'medium.audiobook' },
-		{ value: 'Comic / Graphic Novel', label: 'medium.comic_graphic_novel' },
-		{ value: 'Magazine / Newspaper', label: 'medium.magazine_newspaper' }
 	];
 
 	const coverSearchUrl = $derived.by(() => {
@@ -445,7 +481,7 @@
 	}
 
 	async function importAutoSearchCandidate(candidate: CoverCandidate) {
-		if (saving) return;
+		if (saving || metadataApplying) return;
 		saving = true;
 		try {
 			cover_url = await api.covers.importFromUrl(candidate.url);
@@ -456,6 +492,20 @@
 		} finally {
 			saving = false;
 		}
+	}
+
+	function applyMetadataPatch(patch: BookMetadataPatch) {
+		if (patch.title !== undefined) title = patch.title;
+		if (patch.subtitle !== undefined) subtitle = patch.subtitle;
+		if (patch.authors !== undefined) authors = [...patch.authors];
+		if (patch.publisher !== undefined) publisher = patch.publisher;
+		if (patch.published_year !== undefined) published_year = String(patch.published_year);
+		if (patch.series !== undefined) series = patch.series;
+		if (patch.volume_number !== undefined) volume_number = String(patch.volume_number);
+		if (patch.page_count !== undefined) page_count = String(patch.page_count);
+		if (patch.language !== undefined) language = patch.language;
+		if (patch.blurb !== undefined) blurb = patch.blurb;
+		if (patch.cover_url !== undefined) cover_url = patch.cover_url;
 	}
 
 	async function startNewReadFromConflict() {
@@ -489,6 +539,7 @@
 			<button
 				class="btn btn-ghost btn-sm btn-circle"
 				onclick={() => (open = false)}
+				disabled={saving || metadataApplying}
 				aria-label={$_('common.close')}
 			><X class="w-4 h-4" /></button>
 		</div>
@@ -529,6 +580,25 @@
 				</div>
 			</label>
 
+			<MetadataLookupPanel
+				isbn={isbn}
+				currentTitle={title}
+				currentSubtitle={subtitle}
+				currentAuthors={authors}
+				currentBlurb={blurb}
+				currentPublisher={publisher}
+				currentPublishedYear={published_year}
+				currentSeries={series}
+				currentVolumeNumber={volume_number}
+				currentPageCount={page_count}
+				currentLanguage={language}
+				currentCoverUrl={cover_url}
+				disabled={saving}
+				bind:applying={metadataApplying}
+				bind:open={metadataPanelOpen}
+				onApply={applyMetadataPatch}
+			/>
+
 			<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
 				<SuggestionInput
 					bind:value={publisher}
@@ -541,6 +611,16 @@
 				<label class="flex flex-col gap-1">
 					<span class="label label-text">{$_('book.year')}</span>
 					<input type="number" class="input input-bordered input-sm" name="published_year" bind:value={published_year} max="2100" />
+				</label>
+
+				<label class="flex flex-col gap-1">
+					<span class="label label-text">{$_('book.series')}</span>
+					<input type="text" class="input input-bordered input-sm" name="series" bind:value={series} maxlength="255" />
+				</label>
+
+				<label class="flex flex-col gap-1">
+					<span class="label label-text">{$_('book.volume')}</span>
+					<input type="number" class="input input-bordered input-sm" name="volume_number" bind:value={volume_number} min="0" />
 				</label>
 
 				<label class="flex flex-col gap-1">
@@ -575,7 +655,7 @@
 				<span class="label label-text">{$_('book.acquisitionStatus')}</span>
 				<select class="select select-bordered select-sm" name="acquisition_status" bind:value={acquisition_status}>
 					{#each ACQUISITION_OPTIONS as opt}
-						<option value={opt.value}>{$_(opt.label)}</option>
+						<option value={opt.value}>{$_(opt.labelKey)}</option>
 					{/each}
 				</select>
 			</label>
@@ -584,7 +664,7 @@
 				<select class="select select-bordered select-sm" name="medium" bind:value={medium}>
 					<option value="">{$_('book.selectMedium')}</option>
 					{#each MEDIUM_OPTIONS as opt}
-						<option value={opt.value}>{$_(opt.label)}</option>
+						<option value={opt.value}>{$_(opt.labelKey)}</option>
 					{/each}
 				</select>
 			</label>
@@ -639,7 +719,10 @@
 				<textarea class="textarea textarea-bordered text-sm" name="blurb" rows="4" bind:value={blurb}></textarea>
 			</label>
 
-			<CoverPicker bind:value={cover_url} disabled={saving} />
+			<!-- The cover controls stay out of the way while the panel is still writing
+			     its chosen cover, because the pending patch owns cover_url. The text
+			     fields stay editable on purpose: there the last write simply wins. -->
+			<CoverPicker bind:value={cover_url} disabled={saving || metadataApplying} />
 			<div class="-mt-1">
 				<div class="flex flex-wrap gap-2">
 					<a href={coverSearchUrl} target="_blank" rel="noreferrer" class="btn btn-outline btn-xs">
@@ -648,7 +731,7 @@
 					<button
 						type="button"
 						class="btn btn-outline btn-xs"
-						disabled={!isIsbnFilled || saving}
+						disabled={!isIsbnFilled || saving || metadataApplying}
 						onclick={openAutoSearchModal}
 					>
 						{$_('book.autoSearchCovers')}
@@ -666,10 +749,21 @@
 			/>
 
 			<div class="sticky bottom-0 bg-base-100 py-3 border-t border-base-200 flex gap-2">
-				<button type="button" class="btn btn-ghost btn-sm" onclick={() => (open = false)} disabled={saving}>
+				<button
+					type="button"
+					class="btn btn-ghost btn-sm"
+					onclick={() => (open = false)}
+					disabled={saving || metadataApplying}
+				>
 					{$_('common.cancel')}
 				</button>
-				<button type="submit" class="btn btn-primary btn-sm flex-1" disabled={saving}>
+				<!-- Saving while a cover import is still running would persist the form as
+				     it looked before Apply, so Save waits for the apply to settle. -->
+				<button
+					type="submit"
+					class="btn btn-primary btn-sm flex-1"
+					disabled={saving || metadataApplying}
+				>
 					{saving ? $_('common.saving') : $_('common.save')}
 				</button>
 			</div>
@@ -761,6 +855,10 @@
 						type="button"
 						class="btn btn-ghost btn-sm"
 						onclick={() => {
+							// Same release as the Escape path: a dismissed
+							// prompt never leaves its flag behind for a
+							// future prompt of this book to choke on.
+							if (progressPromptSavingFor === pbook) progressPromptSavingFor = null;
 							onSave?.(pbook);
 							open = false;
 							pendingProgressBook = null;
@@ -771,12 +869,32 @@
 					<button
 						type="button"
 						class="btn btn-primary btn-sm"
+						disabled={progressPromptSavingFor === pbook}
 						onclick={async () => {
+							// The prompt clears only once the entry is stored, so a second tap
+							// during that request sends the same page twice to a log that keeps
+							// both. Disabling the button refuses the repeat tap visibly. The
+							// flag belongs to this prompt object: a save from another prompt,
+							// of this book or any other, neither disables this button nor is
+							// refused by it, and this request's settle clears only its own flag.
+							if (progressPromptSavingFor === pbook) return;
+							progressPromptSavingFor = pbook;
 							try {
 								await api.books.progress.create(pbook.id, pbook.page_count!);
 							} catch {
 								// silent — convenience feature
+							} finally {
+								if (progressPromptSavingFor === pbook) progressPromptSavingFor = null;
 							}
+							// The user may have dismissed this prompt, or
+							// reopened a prompt for the same book, while the
+							// request ran. This continuation belongs only to
+							// the very prompt object it was clicked from: the
+							// book id alone cannot tell an old prompt from a
+							// fresher one of the same book, and acting through
+							// the id would close the newer prompt and report
+							// the stale book object.
+							if (pendingProgressBook !== pbook) return;
 							onSave?.(pbook);
 							open = false;
 							pendingProgressBook = null;

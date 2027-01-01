@@ -3,7 +3,8 @@
 	import { onMount } from 'svelte';
 	import { _, locale } from '#lib/i18n/index.js';
 	import { api } from '#lib/api.js';
-	import type { Book, DailyPagesResponse, StatisticsRange, StatisticsResponse } from '#lib/types.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
+	import type { AcquisitionStatus, Book, DailyPagesResponse, StatisticsRange, StatisticsResponse } from '#lib/types.js';
 	import { toasts } from '#lib/toasts.js';
 	import { formatLanguageCode } from '#lib/utils/language.js';
 	import BarChart from '#lib/components/BarChart.svelte';
@@ -203,24 +204,29 @@
 		].filter((item) => item.value > 0);
 	});
 
+	// Chart colors are a statistics-page concern; labels come from the
+	// shared possession option table.
+	const ACQUISITION_CHART_CLASS: Record<AcquisitionStatus, string> = {
+		owned: 'bg-primary',
+		borrowed: 'bg-secondary',
+		digital_access: 'bg-info',
+		to_acquire: 'bg-warning',
+		not_owned_anymore: 'bg-neutral'
+	};
+
 	const acquisitionSegments = $derived.by<Segment[]>(() => {
 		if (!stats) return [];
-		return [
-			{ label: $_('acquisition.owned'), value: stats.acquisition_status_distribution.owned, className: 'bg-primary' },
-			{ label: $_('acquisition.borrowed'), value: stats.acquisition_status_distribution.borrowed, className: 'bg-secondary' },
-			{ label: $_('acquisition.digital_access'), value: stats.acquisition_status_distribution.digital_access, className: 'bg-info' },
-			{ label: $_('acquisition.to_acquire'), value: stats.acquisition_status_distribution.to_acquire, className: 'bg-warning' },
-			{ label: $_('acquisition.not_owned_anymore'), value: stats.acquisition_status_distribution.not_owned_anymore, className: 'bg-neutral' }
-		].filter((item) => item.value > 0);
+		const distribution = stats.acquisition_status_distribution;
+		return ACQUISITION_OPTIONS.map((opt) => ({
+			label: $_(opt.labelKey),
+			value: distribution[opt.value],
+			className: ACQUISITION_CHART_CLASS[opt.value]
+		})).filter((item) => item.value > 0);
 	});
 
-	const mediumLabelKeys: Record<string, string> = {
-		Print: 'medium.print',
-		eBook: 'medium.ebook',
-		Audiobook: 'medium.audiobook',
-		'Comic / Graphic Novel': 'medium.comic_graphic_novel',
-		'Magazine / Newspaper': 'medium.magazine_newspaper'
-	};
+	const mediumLabelKeys: Record<string, string> = Object.fromEntries(
+		MEDIUM_OPTIONS.map((opt) => [opt.value, opt.labelKey])
+	);
 
 	const mediumSegments = $derived.by<Segment[]>(() => {
 		if (!stats) return [];

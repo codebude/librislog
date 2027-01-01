@@ -14,10 +14,11 @@ from app.auth import require_user
 from app.config import settings
 from app.database import get_session
 from app.models import Book, User
+from app.routers._integrity import raise_integrity_conflict
 from app.schemas import BookImportCandidate, BookImportRequest, BookRead
 from app.services import book_import
 from app.services.authors import resolve_authors_payload, sync_book_authors
-from app.services.cover_import import is_safe_cover_import_url
+from app.services.cover_import import SafeRedirectClient, is_safe_cover_import_url
 from app.services.cover_storage import download_cover
 from app.services.reading_sessions import create_initial_session
 from app.services.tags import build_book_read, sync_book_tags
@@ -25,14 +26,6 @@ from app.services.tags import build_book_read, sync_book_tags
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/import", tags=["import"])
-
-
-def _raise_integrity_conflict(exc: IntegrityError) -> None:
-    """Convert ISBN unique-constraint violations to HTTP 409."""
-    message = str(exc.orig).lower() if exc.orig else str(exc).lower()
-    if ("book.isbn" in message or "uq_book_user_id_isbn" in message) and "unique" in message:
-        raise HTTPException(status_code=409, detail="This ISBN is already used by another book.") from exc
-    raise
 
 
 def _normalize_language(language: str | None) -> str | None:
@@ -141,8 +134,15 @@ async def import_book(
         logger.warning("Rejecting cover URL for unsafe address: %s", cover_url)
         cover_url = None
     if cover_url:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            filename = await download_cover(cover_url, settings.covers_dir, client, current_user.id)
+        # Redirects are re-validated per hop: a public host must not be able to
+        # send the server to a loopback, private, or metadata address.
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            filename = await download_cover(
+                cover_url,
+                settings.covers_dir,
+                SafeRedirectClient(client),
+                current_user.id,
+            )
         if filename:
             cover_url = f"/api/covers/{filename}"
         else:
@@ -152,6 +152,8 @@ async def import_book(
     book = Book(
         title=c.title,
         subtitle=c.subtitle,
+        series=c.series,
+        volume_number=c.volume_number,
         isbn=c.isbn,
         cover_url=cover_url,
         publisher=c.publisher,
@@ -169,7 +171,7 @@ async def import_book(
         session.flush()
     except IntegrityError as exc:
         session.rollback()
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     create_initial_session(session, book)
     sync_book_tags(session, current_user.id, book.id or 0, c.tags)
     names = resolve_authors_payload(c.author, c.authors) or []
@@ -178,7 +180,7 @@ async def import_book(
         session.commit()
     except IntegrityError as exc:
         session.rollback()
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     session.refresh(book)
     logger.info("Imported book: %r (isbn=%s id=%s)", book.title, book.isbn, book.id)
     return build_book_read(session, book)

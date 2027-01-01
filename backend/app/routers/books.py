@@ -13,6 +13,7 @@ from app.auth import require_user
 from app.config import settings
 from app.database import get_session
 from app.models import AcquisitionStatus, Author, Book, BookAuthor, BookReview, BookTag, Medium, ReadingProgress, ReadingSession, ReadingStatus, Tag, User, UserSettings
+from app.routers._integrity import raise_integrity_conflict
 from app.schemas import (
     BookCreate,
     BookIdListResponse,
@@ -153,14 +154,6 @@ def _normalize_language(language: str | None) -> str | None:
     return normalized
 
 
-def _raise_integrity_conflict(exc: IntegrityError) -> None:
-    """Convert ISBN unique-constraint violations to HTTP 409."""
-    message = str(exc.orig).lower() if exc.orig else str(exc).lower()
-    if ("book.isbn" in message or "uq_book_user_id_isbn" in message) and "unique" in message:
-        raise HTTPException(status_code=409, detail="This ISBN is already used by another book.") from exc
-    raise
-
-
 def _build_book_read_with_tags(book: Book, tags_text: str | None, authors: list[str] | None = None) -> BookRead:
     """Build a BookRead from a Book model with pre-resolved tags and authors."""
     payload = book.model_dump()
@@ -227,7 +220,7 @@ def list_books(
         default=None,
         description=(
             "Search phrase. Use <field>:<value> to restrict a term to a single field "
-            "(author, publisher, title, tag, language, possession, medium, rating, notes, description). "
+            "(author, publisher, title, series, tag, language, possession, medium, rating, notes, description). "
             "The rating: prefix accepts exact values and comparisons (e.g. rating:>=4.5). "
             "Wrap multi-word values in double quotes (e.g. author:\"Marlen Haushofer\") and "
             "prefix any term with - to negate it (e.g. tag:cars -tag:audi)."
@@ -236,7 +229,7 @@ def list_books(
     has_cover: Optional[bool] = Query(default=None),
     tag: Optional[str] = Query(default=None, max_length=100, description="Only books carrying this exact tag"),
     exclude_tag: Optional[str] = Query(default=None, max_length=100, description="Only books without this exact tag"),
-    sort: Literal["title", "date_added", "date_started", "date_finished", "rating"] = Query(
+    sort: Literal["title", "date_added", "date_started", "date_finished", "rating", "series"] = Query(
         default="date_added"
     ),
     order: Literal["asc", "desc"] = Query(default="desc"),
@@ -274,9 +267,18 @@ def list_books(
         select(func.count()).select_from(base_statement.subquery())
     ).one()
 
+    series_sort_applied = False
     if smart_sort and status is not None:
         sort_col = STATUS_DEFAULT_SORT_COLUMN[status]
         sort_order = "desc"
+    elif sort == "series":
+        series_sort_applied = True
+        primary = col(Book.series).desc() if order == "desc" else col(Book.series).asc()
+        statement = base_statement.order_by(
+            primary.nullslast(),
+            col(Book.volume_number).asc().nullslast(),
+            col(Book.id).asc(),
+        ).offset(offset)
     elif sort == "rating":
         sort_col = Book.rating
         sort_order = order
@@ -293,11 +295,12 @@ def list_books(
         sort_col = Book.date_added
         sort_order = order
 
-    sort_expression = col(sort_col).desc() if sort_order == "desc" else col(sort_col).asc()
-    if sort_col in (Book.date_started, Book.date_finished):
-        sort_expression = sort_expression.nullslast()
+    if not series_sort_applied:
+        sort_expression = col(sort_col).desc() if sort_order == "desc" else col(sort_col).asc()
+        if sort_col in (Book.date_started, Book.date_finished):
+            sort_expression = sort_expression.nullslast()
 
-    statement = base_statement.order_by(sort_expression).offset(offset)
+        statement = base_statement.order_by(sort_expression).offset(offset)
     if limit is not None:
         statement = statement.limit(limit)
 
@@ -566,7 +569,7 @@ async def create_book(
         session.flush()
     except IntegrityError as exc:
         session.rollback()
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     sync_book_tags(session, current_user.id, book.id or 0, book_in.tags)
     names = resolve_authors_payload(book_in.author, book_in.authors) or []
     sync_book_authors(session, current_user.id, book.id or 0, names)
@@ -574,7 +577,7 @@ async def create_book(
         session.commit()
     except IntegrityError as exc:
         session.rollback()
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     session.refresh(book)
     create_initial_session(session, book)
     session.commit()
@@ -744,7 +747,7 @@ def upsert_book_review(
     except IntegrityError as exc:
         # Only reachable on a concurrent first write for the same book; the
         # unique constraint on (book_id, user_id) is what keeps it at one row.
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     session.refresh(review)
     return BookReviewRead.model_validate(review, from_attributes=True)
 
@@ -846,7 +849,7 @@ async def update_book(
         session.flush()
     except IntegrityError as exc:
         session.rollback()
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     reconcile_book_sessions(session, book)
     if tags_provided:
         assert book.id is not None
@@ -860,7 +863,7 @@ async def update_book(
         session.commit()
     except IntegrityError as exc:
         session.rollback()
-        _raise_integrity_conflict(exc)
+        raise_integrity_conflict(exc)
     session.refresh(book)
     logger.info("Updated book: %r (id=%s) — changed %s", book.title, book.id, list(update_data))
     return build_book_read(session, book)

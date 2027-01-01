@@ -8,14 +8,15 @@ You can also browse the [GitHub Releases](https://github.com/codebude/librislog/
 
 ## Latest Release
 
-::: tip ⭐ v1.14.0 - Reviews, Decimal Ratings, OIDC Provisioning & Fixes
-LibrisLog v1.14.0 adds a Markdown review per book with spoiler controls and an optional **Reviews** section on shared profiles, decimal star ratings in 0.1 steps with partial star fill, a "Not owned anymore" possession state, and a quick "Mark as read" action on library cards. Single sign-on gains opt-in user provisioning, configurable claim names, and group-based role mapping, plus sign-in badges in the admin user list and unlink lockout protection. Notable fixes make account deletion remove every row the account owned and sign out all browser sessions after a backup restore. Three database migrations run automatically on startup.
+::: tip ⭐ v1.15.0 - Series & Volume Fields, Missing Metadata Lookup, Automatic Date Input & Security Fixes
+LibrisLog v1.15.0 adds a series name and volume number per book, with a **Series** sort, `series:` prefix, Mass Tag Editor bulk assignment, and fills from metadata sources, file imports, and backups. A **Find missing metadata** action looks up the book's ISBN and fills the fields your chosen edition changes. An optional date input mode, **Advance to the next segment automatically**, types dates without per-segment selection. Add-book search hard-blocks only ISBN duplicates, so series volumes with their own ISBN import again. Fixes harden cover and avatar downloads against server-side request forgery, validate and repair Data Hygiene batch edits, stop duplicate reading-progress entries, and pluralize counted labels in five languages. Three database migrations run automatically on startup.
 :::
 
 ### All releases
 
 | Version | Date | Type |
 |---|---|---|
+| [v1.15.0](#v1-15-0-series-volume-fields-missing-metadata-lookup-automatic-date-input-security-fixes) | 2027-01-01 | Feature release |
 | [v1.14.0](#v1-14-0-reviews-decimal-ratings-oidc-provisioning-fixes) | 2026-12-21 | Feature release |
 | [v1.13.0](#v1-13-0-catppuccin-themes-picker-and-collapsible-sidebar) | 2026-11-05 | Feature release |
 | [v1.12.1](#v1-12-1-dst-chart-timezone-fixes) | 2026-11-03 | Maintenance |
@@ -38,6 +39,45 @@ LibrisLog v1.14.0 adds a Markdown review per book with spoiler controls and an o
 | [v1.1.1](#v1-1-1-maintenance) | 2026-06-01 | Maintenance |
 | [v1.1.0](#v1-1-0-polish-missing-covers) | 2026-05-31 | Feature release |
 | [v1.0.0](#v1-0-0-initial-release) | 2026-05-28 | Initial release |
+
+---
+
+## v1.15.0: Series & Volume Fields, Missing Metadata Lookup, Automatic Date Input & Security Fixes
+
+<Badge type="tip" text="Feature release" /> <Badge type="info" text="2027-01-01" />
+
+**Summary:** Adds a series name and volume number per book (**Series** sort, `series:` search prefix, Mass Tag Editor bulk assignment) plus **Find missing metadata**, filling the fields a chosen edition changes. An optional date input mode advances day, month, and year segments automatically. The add-book search now only blocks exact ISBN duplicates. Fixes harden cover and avatar downloads against server-side request forgery, validate and repair Data Hygiene batch edits, stop duplicate progress entries, and pluralize counts in all five languages.
+
+**Features**
+- 📅 **Optional automatic date input advancement.** Enable **Advance to the next segment automatically** in the merged **Date Settings** profile card to type dates without selecting day, month, and year separately; manual segment navigation stays the default.
+- 🗂️ **Fill missing metadata for a book you already own.** **Find missing metadata** under the **ISBN** field in the edit drawer looks up that ISBN's editions; tick the fields the edition changes (title, subtitle, authors, publisher, publication year, series, volume number, page count, language, description, cover), and **Apply selected fields** fills them into the form without saving.
+- 📚 **Series and volume number per book.** Books now hold a series name and a volume number: a **Series** sort (volumes ascending within each series), a `series:` search prefix, drawer and add-book form editing, bulk assignment in the Mass Tag Editor, and fill from Open Library, Hardcover, file imports, and backups.
+- 🧷 **Add-book dialog improvements.** The dialog opens on **Search & Import**, preselects your last possession and medium picks (per browser, **Owned** by default), and announces the selected tab to screen readers.
+- 📖 **Mark as currently reading from the card menu.** The overflow menu on a **Want to Read** card gains **Mark as currently reading**: the edit drawer's status transition, date conflict dialog included.
+
+**Fixes**
+- 🔒 **Cover and avatar downloads validate redirect hops.** Cover imports, book and data imports, the Google Books cover probe, and OIDC avatar fetches now revalidate each redirect (up to 3 hops) and refuse non-public targets (an OIDC provider's own host stays allowed), closing SSRF paths. Covers on Tailscale or carrier-grade NAT ranges (`100.64.0.0/10`) are now refused; `AVATAR_FETCH_MAX_BYTES` budgets one whole download.
+- 👁️ **Data imports report skipped covers.** Results gain a **Covers skipped** list (value and reason per row, up to 50 entries), and **Simulate** warns about private or unresolvable cover URLs before fetching.
+- 🧹 **Settings cache cleared on sign-out.** Signing out from any tab and failed OIDC link callbacks clear the shared user-settings cache, and request tokens stop stale responses from repopulating it.
+- 🩹 **Restores keep logging and run repairs.** A backup restore no longer leaves application logging off until restart, and restoring a backup with no schema version row now runs the automatic data repairs, such as clearing unreadable `book.medium` values.
+- 🛡️ **Invalid values are refused early.** Bulk medium updates reject unknown formats (a migration clears poisoned `book.medium`), the seven enum columns refuse unreadable values, the bulk endpoint validates every field, and Data Hygiene counts, filters, and badges share one definition of missing (whitespace; `0` for numbers).
+- 🔢 **Batch page count and year updates now apply.** Data Hygiene's **Apply to selected** saves page count and year values (a `0` year stores, empty clears), and a bulk duplicate ISBN returns "This ISBN is already used by another book." and rolls back.
+- 🌐 **Counts and import conflicts speak your language.** Counts became ICU plural messages, correct in all five languages (search counts, page-count unit, Data Hygiene, per-source lines), and duplicate-ISBN and date validation errors on import or save are translated instead of raw English.
+- 🔎 **Series volumes with their own ISBN import again.** Only an exact ISBN match hard-blocks an add-book result (ISBN-10 and ISBN-13 count as equal); a title-and-author match is now a **Possibly already imported** warning with enabled buttons, and the check refreshes per search.
+- 🌍 **More reliable import sources.** BnF and DNB retry 429 and 5xx responses with backoff and obey `Retry-After` up to 20 seconds, failed sources report as rate limited, unreachable, or unexpected, BnF gets a 15 second budget, and Open Library candidates carry their subtitle.
+- 💾 **A dismissed page number is logged once.** Typing a page and closing the detail view logged it twice; the dialog runs one save per book and queues a page typed mid-save. The progress log is unchanged.
+- 🧾 **Detail view and card menu polish.** Empty **Series**, **Volume**, and **Tags** cells now leave the detail metadata grid (volume `0` is a value), and the card overflow menu grows from a fixed 208 pixels to a minimum, keeping long labels inside.
+
+**Development**
+- 🧯 **Alembic accepts an explicit database.** `alembic -x url=...` or `ALEMBIC_DATABASE_URL` outranks the configured database for one migration run, and test fixtures pin `DATABASE_URL` to a throwaway file.
+- 🧭 **One table behind the medium and possession option lists.** All medium and possession selects, filters, badges, and charts now read one shared table in `frontend/src/lib/constants.ts`, and a basket badge shows an unknown medium's raw value instead of Print.
+
+**Dependencies**
+- ⬆️ **Dependencies updated within declared ranges.** Notable movers: FastAPI, SQLModel, Authlib, Typer (the bundled `llc` tool), SvelteKit, Vite, chart.js, marked, and dompurify. Everything moved inside the declared version ranges, so no manifest required a change. The only dependency that crossed a major version is transitive, `is-promise` 2.2.2 to 4.0.0, inside `memoizee`'s own refreshed range on the `svelte-i18n` path.
+
+**Breaking changes:** None for upgrading, three automatic migrations run. The first adds `usersettings.date_input_auto_advance` (default false), removed by downgrading. The second nulls `book.medium` values the application could not read back; downgrading cannot restore them. The third adds the nullable columns `book.series` (length 255) and `book.volume_number` (integer) plus the `ix_book_series` index, with no default and no backfill; downgrading drops the index and both columns, deleting every series name and volume number stored since upgrading. `ALEMBIC_DATABASE_URL` is developer tooling and must never be set in a deployed server environment, every in-process alembic run reads it. For clients: `volume_number` must now be a whole number of zero or higher on book create, book update, and candidate confirm, so sending `"volume_number": true` gets a `422` instead of storing volume 1, and Data Import `Series` and `Volume` columns (aliases `Volume number` and `Tome`) now map and validate, so a series over 255 characters or a negative volume fails that row where the same file imported with the column dropped. FastAPI 0.170: `HEAD` on `GET` routes now returns `200`, not `405`.
+
+[Compare with v1.14.0](https://github.com/codebude/librislog/compare/v1.14.0...v1.15.0)
 
 ---
 
@@ -235,7 +275,7 @@ LibrisLog v1.14.0 adds a Markdown review per book with spoiler controls and an o
 - 📷 **Secure context detection in the barcode scanner**: if LibrisLog is served outside a secure context (plain HTTP on a remote host), the scan button is hidden and the scanner explains why the camera cannot start, instead of showing a black box. See the [Library guide](/guide/using-librislog/library#isbn-barcode-scan) for details
 - 🎥 **Active camera name in the scanner**: the barcode scanner now shows the name of the active camera in a badge next to the switch button, so you always know which lens is being used
 - 🔗 **Heimdall dashboard integration**: new documentation for the LibrisLog enhanced app, which shows your reading statistics directly on [Heimdall](https://github.com/linuxserver/Heimdall) tiles
-- 🔗 **Shareable public profile pages**: create named, read-only profile URLs from the Profile page. Configure each link independently for public or logged-in-only access, selected profile sections and statistics, language, and an optional expiration date. Shared pages include responsive book cards, a mobile-safe reading timeline with incremental loading and hidden-book hints, full-library search with incremental loading, selectable 12-month/3-year/all-time trend ranges with value tooltips, distribution and rating panels, and the owner's generated avatar. Existing links can be copied, opened, edited, or revoked. The full URL token is only revealed on demand and is shown once after creation. See the [Profile guide](/guide/using-librislog/profile#urlprofile-sharing) for setup and security details
+- 🔗 **Shareable public profile pages**: create named, read-only profile URLs from the Profile page. Configure each link independently for public or logged-in-only access, selected profile sections and statistics, language, and an optional expiration date. Shared pages include responsive book cards, a mobile-safe reading timeline with incremental loading and hidden-book hints, full-library search with incremental loading, selectable 12-month/3-year/all-time trend ranges with value tooltips, distribution and rating panels, and the owner's generated avatar. Existing links can be copied, opened, edited, or revoked. The full URL token is only revealed on demand and is shown once after creation. See the [Profile guide](/guide/using-librislog/profile#url-profile-sharing) for setup and security details
 - 🧺 **Import basket**: search results now offer an **Add to Basket** action next to the existing **Add** button. Collected books appear in a new **Basket** tab with a live count badge, where you can review them, remove individual entries, and import everything in one go. Each entry remembers the reading status, possession status, and medium that were selected when it was added. If some books fail during a basket import, the successful ones are imported and the failed ones stay in the basket so you can retry or remove them. The same book cannot be added twice
 - 🔎 **Parallel import searches**: open multiple independent search panels in the Add Book dialog and run different queries concurrently. Each panel keeps its own results and can add selected books to the shared import basket
 - 📅 **Configurable reading-date automation**: choose independently whether moving a book to Currently Reading, Read, or Did Not Finish should fill a missing start or finish date automatically. Existing dates are preserved, and disabling automation allows intentionally unknown dates without additional transition popups. See the [Profile guide](/guide/using-librislog/profile#reading-date-automation)

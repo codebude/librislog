@@ -6,6 +6,8 @@ import os
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -40,6 +42,82 @@ def _remove_wal_files(db_path: str) -> None:
             os.remove(path)
 
 
+#: Loggers that ``backend/alembic.ini`` reconfigures, besides the root logger.
+_ALEMBIC_INI_LOGGERS: tuple[str, ...] = ("alembic", "sqlalchemy.engine")
+
+#: A logger name plus its handlers, level, disabled flag and propagate flag.
+_LoggerState = dict[str, Any]
+
+
+def _snapshot_logging() -> dict[str, _LoggerState]:
+    """Capture the logging state an in-process alembic run is about to overwrite.
+
+    Scoped to what ``logging.config.fileConfig`` actually touches for this
+    project: the root logger (key ``""``), whose existing handlers it clears,
+    closes and replaces with the ini console handler, the whole ``app`` subtree,
+    which is the application's own console logging, and the two loggers named in
+    the ini. Handlers, level, ``disabled`` and ``propagate`` are recorded per
+    logger, which is the complete picture of what the restore puts back.
+    """
+    state: dict[str, _LoggerState] = {}
+    names = ["", "app", *_ALEMBIC_INI_LOGGERS]
+    names += [name for name in logging.Logger.manager.loggerDict if name.startswith("app.")]
+    for name in names:
+        # logging.getLogger only creates a name that does not exist yet, and a
+        # freshly created logger snapshots to "no handlers, NOTSET, enabled,
+        # propagating", which the restore puts back as a no-op.
+        logger = logging.getLogger(name)
+        state[name] = {
+            "handlers": list(logger.handlers),
+            "level": logger.level,
+            "disabled": logger.disabled,
+            "propagate": logger.propagate,
+        }
+    return state
+
+
+def _restore_logging(state: dict[str, _LoggerState]) -> None:
+    """Put every snapshotted logger back the way it was found.
+
+    Handlers alembic installed in the meantime are closed rather than left
+    attached, so a repeated restore does not accumulate console handlers.
+    """
+    for name, saved in state.items():
+        logger = logging.getLogger(name)
+        for handler in list(logger.handlers):
+            if handler not in saved["handlers"]:
+                handler.close()
+        logger.handlers = list(saved["handlers"])
+        logger.setLevel(saved["level"])
+        logger.disabled = saved["disabled"]
+        logger.propagate = saved["propagate"]
+
+
+@contextmanager
+def _keeping_app_logging() -> Iterator[None]:
+    """Let alembic configure logging for itself, then hand the server's setup back.
+
+    Both alembic calls below run inside the long-lived server process, because a
+    backup restore upgrades or stamps the schema in place. ``alembic/env.py``
+    passes ``alembic.ini`` to ``logging.config.fileConfig``, which unconditionally
+    clears and closes the root logger's handlers, attaches the ini console handler
+    and sets root to WARNING. The application's own handler sits on the ``app``
+    logger with ``propagate`` left at its default True, so from that moment every
+    application record is written twice: once in the app format and once in the
+    migration tool's format. Before the ``disable_existing_loggers=False`` argument
+    in ``alembic/env.py`` the same rewrite silenced the app loggers completely.
+
+    Snapshot first, let alembic have its own logging while it runs, and restore in
+    a ``finally`` so a failing migration cannot leave the server with the migration
+    tool's root handlers either.
+    """
+    state = _snapshot_logging()
+    try:
+        yield
+    finally:
+        _restore_logging(state)
+
+
 def _run_alembic_migrations() -> None:
     """Run all pending alembic migrations to bring the database schema up to date.
 
@@ -50,10 +128,11 @@ def _run_alembic_migrations() -> None:
     from alembic.command import upgrade
 
     alembic_cfg = Config(os.path.join(os.path.dirname(__file__), "..", "..", "alembic.ini"))
-    upgrade(alembic_cfg, "head")
+    with _keeping_app_logging():
+        upgrade(alembic_cfg, "head")
 
 
-def _stamp_alembic_head_if_fresh() -> None:
+def _stamp_alembic_head_if_fresh(database_url: str | None = None) -> None:
     """Stamp alembic_version at the current head when the version table is absent
     or empty.
 
@@ -64,6 +143,16 @@ def _stamp_alembic_head_if_fresh() -> None:
     When ``alembic_version`` already has a row (e.g. an old backup was restored),
     stamping is skipped so that ``alembic upgrade head`` can apply pending
     migrations on top of whatever revision the backup was at.
+
+    ``database_url`` is the database the caller is working on. The version check
+    and the data repairs below both bind it, so the database that is judged fresh
+    and the database that is healed are the one the caller named rather than
+    whatever the settings singleton happens to say. Left as ``None`` the
+    configured ``settings.database_url`` is used, which is what the callers that
+    have no URL of their own mean. Note the one part of this function that cannot
+    follow the argument: the in-process ``command.stamp`` resolves its URL through
+    ``alembic/env.py`` and therefore through ``settings.database_url``, which is
+    env.py's design and stays as it is.
     """
     from alembic.config import Config
     from alembic import command
@@ -71,7 +160,8 @@ def _stamp_alembic_head_if_fresh() -> None:
 
     import sqlite3
 
-    db_path = _extract_db_path(settings.database_url)
+    target_url = database_url or settings.database_url
+    db_path = _extract_db_path(target_url)
     conn = sqlite3.connect(db_path)
     try:
         cursor = conn.execute(
@@ -88,11 +178,36 @@ def _stamp_alembic_head_if_fresh() -> None:
     alembic_cfg = Config(os.path.join(os.path.dirname(__file__), "..", "..", "alembic.ini"))
     script = ScriptDirectory.from_config(alembic_cfg)
     head = script.get_current_head()
-    if head:
+    if not head:
+        return
+    with _keeping_app_logging():
         command.stamp(alembic_cfg, head)
 
+    # Stamping is where a legacy backup stops being migratable: with
+    # alembic_version at head, the ``_run_alembic_migrations`` call that follows
+    # has nothing left to apply, so a repair that lives only in a revision is
+    # skipped on exactly the database that needs it. The idempotent repairs
+    # therefore run here as well, from the same implementation the revisions
+    # call, so a stamped database is healed without a migration. The engine is
+    # built from ``target_url`` rather than the singleton so that this cannot
+    # heal a database other than the one that was just stamped.
+    from sqlalchemy import create_engine as _create_engine
 
-def _recreate_engine() -> None:
+    from app.services.data_repairs import run_idempotent_data_repairs
+
+    bind = _create_engine(target_url)
+    try:
+        corrected = run_idempotent_data_repairs(bind)
+    finally:
+        bind.dispose()
+    logger.info(
+        "Corrected %s row(s) with idempotent data repairs after stamping at %s",
+        sum(corrected.values()),
+        head,
+    )
+
+
+def _recreate_engine(database_url: str | None = None) -> None:
     """Replace the global SQLAlchemy engine with a fresh one.
 
     Called after restoring the database on disk so the app picks up the new data.
@@ -104,6 +219,13 @@ def _recreate_engine() -> None:
     tables already exist in the restored file and creating them again would
     collide with the pending migrations (which ``CREATE``/``ALTER`` the same
     objects), so we rely on alembic alone in that case.
+
+    ``database_url`` is the database the caller is restoring: the freshness check,
+    the replacement engine and the stamp branch all bind it, so the engine the app
+    goes on using is an engine on the file the restore wrote. ``None`` means the
+    configured ``settings.database_url``, which is what the one caller in
+    ``app/routers/admin.py`` passes explicitly anyway. The in-process alembic call
+    at the end keeps resolving the settings singleton through ``alembic/env.py``.
     """
     import sqlite3
 
@@ -111,7 +233,8 @@ def _recreate_engine() -> None:
     from sqlmodel import SQLModel
     import app.database as db_mod
 
-    db_path = _extract_db_path(settings.database_url)
+    target_url = database_url or settings.database_url
+    db_path = _extract_db_path(target_url)
     conn = sqlite3.connect(db_path)
     try:
         cursor = conn.execute(
@@ -127,13 +250,21 @@ def _recreate_engine() -> None:
         conn.close()
 
     new_engine = _create_engine(
-        settings.database_url,
+        target_url,
         connect_args={"check_same_thread": False},
     )
-    if fresh:
-        SQLModel.metadata.create_all(new_engine)
-        _stamp_alembic_head_if_fresh()
-    _run_alembic_migrations()
+    try:
+        if fresh:
+            SQLModel.metadata.create_all(new_engine)
+            _stamp_alembic_head_if_fresh(target_url)
+        _run_alembic_migrations()
+    except Exception:
+        # Nothing below installs this engine when the stamp, a data repair or a
+        # migration raises, and the rollback in ``restore_backup`` only disposes the
+        # engine ``app.database`` still points at. This one is being thrown away
+        # here, so it is disposed here.
+        new_engine.dispose()
+        raise
     previous_engine = db_mod.engine
     db_mod.engine = new_engine
     if previous_engine is not new_engine:
@@ -659,7 +790,7 @@ def restore_backup(
             finally:
                 conn.close()
 
-            _recreate_engine()
+            _recreate_engine(database_url)
 
             # The restored database is live now. Invalidate every pre-restore
             # browser session (including the restoring admin's) by raising all
@@ -693,7 +824,7 @@ def restore_backup(
             # safety database back over it.
             _dispose_current_engine()
             _rollback_safety_backup(safety_dir, database_url, data_dir)
-            _recreate_engine()
+            _recreate_engine(database_url)
             _cleanup_safety_backup(safety_dir)
             raise RuntimeError(f"Restore failed and was rolled back: {exc}") from exc
     finally:

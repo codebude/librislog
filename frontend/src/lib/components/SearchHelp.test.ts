@@ -39,6 +39,8 @@ describe('SearchHelp', () => {
 		expect(dialog).toHaveTextContent('rating: exact values and comparisons');
 		expect(dialog).toHaveTextContent('notes');
 		expect(dialog).toHaveTextContent('description');
+		expect(dialog).toHaveTextContent('series');
+		expect(dialog).toHaveTextContent('series:earthsea');
 	});
 
 	it('displays the quoted-value and negation examples', async () => {

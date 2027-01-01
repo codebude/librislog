@@ -3,6 +3,8 @@ import type {
 	AppConfig,
 	BookIdListResponse,
 	BookListResponse,
+	BulkMetadataUpdateRequest,
+	BulkMetadataUpdateResponse,
 	DataExportDataset,
 	DataExportFormat,
 	DataImportEvent,
@@ -648,6 +650,16 @@ export const api = {
 
 		async batchUpdate(data: HygieneBatchUpdateRequest): Promise<HygieneBatchUpdateResponse> {
 			return request<HygieneBatchUpdateResponse>('/hygiene/batch-update', {
+				method: 'POST',
+				body: JSON.stringify(data)
+			});
+		},
+
+		// Bulk series writes only (plan 93 D22): the ten hygiene fields stay on
+		// batchUpdate. The endpoint shares batchUpdate's guards and its exact
+		// over-limit detail text, so errors.ts localises that 422 for free.
+		async bulkMetadata(data: BulkMetadataUpdateRequest): Promise<BulkMetadataUpdateResponse> {
+			return request<BulkMetadataUpdateResponse>('/hygiene/bulk-metadata', {
 				method: 'POST',
 				body: JSON.stringify(data)
 			});

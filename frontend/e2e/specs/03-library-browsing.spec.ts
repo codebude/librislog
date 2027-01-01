@@ -72,7 +72,7 @@ test.describe('Library Browsing', () => {
 		await expect(body).toContainText(/no books|empty/i);
 	});
 
-	test('3.5 manual creation requires possession and persists the selected value', async ({ page }) => {
+	test('3.5 manual creation preselects Owned and persists the selected possession', async ({ page }) => {
 		await deleteAllBooks(page);
 		const library = new LibraryPage(page);
 		await library.goto();
@@ -85,8 +85,13 @@ test.describe('Library Browsing', () => {
 
 		await page.getByRole('button', { name: '+ Add Book' }).click();
 		const modal = page.locator('.modal-box');
+		// The dialog now opens on Search & Import; this case drives the
+		// manual form, so pick its tab.
+		await modal.getByRole('tab', { name: /Manual|Manuell/ }).click();
 		const availability = modal.getByRole('combobox', { name: /Possession/ });
-		await expect(availability).toHaveValue('');
+		// A fresh browser context has no remembered pair, so the dialog
+		// preselects Owned instead of starting blank.
+		await expect(availability).toHaveValue('owned');
 
 		await modal.getByLabel('Title *').fill('Not Owned Anymore E2E Book');
 		// The author field is a chip input: type and press Enter to add the author.
@@ -252,33 +257,110 @@ test.describe('Library Browsing', () => {
 		await duneTrigger.click();
 		const markItem = page.getByRole('menuitem', { name: 'Mark as read' });
 		await expect(markItem).toBeVisible();
+		// Dune is a Want to Read book, so the menu also offers the second
+		// quick action. It is only observed here; activating it is covered
+		// by the unit tests (clicking it would mutate the shared seed).
+		const readingItem = page.getByRole('menuitem', {
+			name: 'Mark as currently reading'
+		});
+		await expect(readingItem).toBeVisible();
 		await expect(page.locator('[role="dialog"]')).toHaveCount(0);
 
-		// Menu geometry: balanced vertical padding around the entry and the
-		// icon/text centered within it (measured in the real browser).
+		// Dune is a Want to Read book, so the menu holds exactly the two
+		// quick-action entries being measured below.
+		await expect(page.getByRole('menuitem')).toHaveCount(2);
+
+		// Menu geometry: balanced vertical padding around the block of
+		// entries and the icon/text centered within the first entry
+		// (measured in the real browser). The gap below is measured from
+		// the LAST entry so the assertion stays about the menu's padding
+		// regardless of how many entries the menu holds.
 		const geom = await page.evaluate(() => {
 			const menu = document.querySelector('[role="menu"]') as HTMLElement;
-			const item = menu.querySelector('[role="menuitem"]') as HTMLElement;
+			const items = [...menu.querySelectorAll('[role="menuitem"]')] as HTMLElement[];
+			const firstItem = items[0];
+			const lastItem = items[items.length - 1];
 			const m = menu.getBoundingClientRect();
-			const i = item.getBoundingClientRect();
-			const icon = item.querySelector('svg')!.getBoundingClientRect();
-			const textNode = [...item.childNodes].find((n) => n.nodeType === Node.TEXT_NODE);
+			const i = firstItem.getBoundingClientRect();
+			const last = lastItem.getBoundingClientRect();
+			const icon = firstItem.querySelector('svg')!.getBoundingClientRect();
+			const textNode = [...firstItem.childNodes].find((n) => n.nodeType === Node.TEXT_NODE);
 			const range = document.createRange();
 			range.selectNodeContents(textNode!);
 			const text = range.getBoundingClientRect();
+			// Rendered left edge of the label text of each entry. With left
+			// aligned entries these edges agree; with centered entries the
+			// labels start at different x because their rendered widths
+			// differ ("Mark as read" versus "Mark as currently reading").
+			const textLefts = items.map((item) => {
+				const label = [...item.childNodes].find((n) => n.nodeType === Node.TEXT_NODE);
+				const labelRange = document.createRange();
+				labelRange.selectNodeContents(label!);
+				return labelRange.getBoundingClientRect().left;
+			});
+			// Right edge of each entry's rendered label text, plus the
+			// used right padding at each level of the box chain (entry and
+			// menu). Read from computed styles so the bubble-contains-its-
+			// text checks below are stated purely as measured geometric
+			// relationships and hold whatever language the suite runs in.
+			const textRights = items.map((item) => {
+				const label = [...item.childNodes].find((n) => n.nodeType === Node.TEXT_NODE);
+				const labelRange = document.createRange();
+				labelRange.selectNodeContents(label!);
+				return labelRange.getBoundingClientRect().right;
+			});
+			const menuPadRight = Number.parseFloat(getComputedStyle(menu).paddingRight);
+			const itemPadRights = items.map(
+				(item) => Number.parseFloat(getComputedStyle(item).paddingRight)
+			);
 			return {
+				itemCount: items.length,
 				gapTop: i.top - m.top,
-				gapBottom: m.bottom - i.bottom,
+				gapBottom: m.bottom - last.bottom,
 				itemCenterY: (i.top + i.bottom) / 2,
 				iconCenterY: (icon.top + icon.bottom) / 2,
 				textCenterY: (text.top + text.bottom) / 2,
-				menuRect: { x: m.x, y: m.y, width: m.width, height: m.height }
+				textLeftFirst: textLefts[0],
+				textLeftSecond: textLefts[1],
+				menuRect: { x: m.x, y: m.y, width: m.width, height: m.height },
+				textRights,
+				menuPadRight,
+				itemPadRights
 			};
 		});
 		console.log('MENU_GEOMETRY', JSON.stringify(geom));
 		expect(Math.abs(geom.gapTop - geom.gapBottom)).toBeLessThanOrEqual(2);
 		expect(Math.abs(geom.iconCenterY - geom.itemCenterY)).toBeLessThanOrEqual(2);
 		expect(Math.abs(geom.textCenterY - geom.itemCenterY)).toBeLessThanOrEqual(2);
+		// Alignment pin: the two labels form a single left column, so the
+		// rendered text of both entries starts at the same x even though
+		// the labels have different lengths. Centered entries would start
+		// the shorter label further right, half the width difference away.
+		console.log('MENU_TEXT_LEFT_EDGES', geom.textLeftFirst, geom.textLeftSecond);
+		expect(Math.abs(geom.textLeftFirst - geom.textLeftSecond)).toBeLessThanOrEqual(1);
+		// Bubble-contains-its-text contract, locale independent (no
+		// absolute pixel constants, everything measured from the same
+		// geometry). Half one: the widest entry's full rightward demand,
+		// its rendered label right edge plus that entry's own right
+		// padding plus the menu's right padding, measured from the menu's
+		// left edge, must fit within the menu width. With the content-
+		// sized bubble this holds at equality for the widest entry; if the
+		// bubble regressed to a fixed width at the 208px floor, any label
+		// that grows the menu past the floor pushes its demand past the
+		// width. Half two: no label's rendered text may stick out beyond
+		// the menu's own right edge. The 1px allowance in each absorbs
+		// subpixel layout rounding only, never a real overflow.
+		const widestDemandRight = Math.max(
+			...geom.textRights.map(
+				(right, index) =>
+					right - geom.menuRect.x + geom.itemPadRights[index] + geom.menuPadRight
+			)
+		);
+		console.log('MENU_WIDTH_DEMAND', geom.menuRect.width, widestDemandRight);
+		expect(geom.menuRect.width + 1).toBeGreaterThanOrEqual(widestDemandRight);
+		expect(Math.max(...geom.textRights)).toBeLessThanOrEqual(
+			geom.menuRect.x + geom.menuRect.width + 1
+		);
 		await page.screenshot({
 			path: 'test-results/quick-read-menu.png',
 			clip: {
@@ -338,6 +420,31 @@ test.describe('Library Browsing', () => {
 		).toBe('Actions for The Great Gatsby');
 		const neuroResp = await page.request.get('/api/books?q=Neuromancer');
 		expect((await neuroResp.json()).books[0].reading_status).toBe('read');
+
+		// Second-entry keyboard flow on another Want to Read book: focus
+		// the trigger, Enter opens with focus on the first entry, ArrowDown
+		// moves to "Mark as currently reading", Enter activates it. The
+		// book has no date conflict in the seed, so it transitions without
+		// the dialog. Outcome assertions follow the Dune block above: the
+		// success toast, the card leaving the Want to Read tab, and the
+		// backend state read through the app's own API (no mocking).
+		const omensTrigger = page.getByLabel('Actions for Good Omens');
+		await expect(omensTrigger).toBeVisible();
+		await omensTrigger.focus();
+		await page.keyboard.press('Enter');
+		const omensMarkRead = page.getByRole('menuitem', { name: 'Mark as read' });
+		await expect(omensMarkRead).toBeVisible();
+		await expect(omensMarkRead).toBeFocused();
+		await page.keyboard.press('ArrowDown');
+		const omensReading = page.getByRole('menuitem', { name: 'Mark as currently reading' });
+		await expect(omensReading).toBeFocused();
+		await page.keyboard.press('Enter');
+		await expect(
+			page.getByText(/Marked "Good Omens" as currently reading/)
+		).toBeVisible({ timeout: 5000 });
+		await expect(page.locator('button.card').filter({ hasText: 'Good Omens' })).toHaveCount(0);
+		const omensResp = await page.request.get('/api/books?q=Good Omens');
+		expect((await omensResp.json()).books[0].reading_status).toBe('currently_reading');
 
 		// Bottom-row flip: with the next eligible trigger scrolled to the
 		// viewport bottom, its menu must open upward within the viewport.
@@ -411,7 +518,7 @@ test.describe('Library Browsing', () => {
 		expect(page).toBeTruthy();
 	});
 
-	test('3.9 tag editor possession filter offers and applies not owned anymore', async ({ page }) => {
+	test('3.9 tag editor medium and possession filters offer the enums in order and apply them', async ({ page }) => {
 		await createWantToReadBook(page, 'Tag Editor Not Owned Book', 'not_owned_anymore');
 		await createWantToReadBook(page, 'Tag Editor Owned Book', 'owned');
 
@@ -419,9 +526,114 @@ test.describe('Library Browsing', () => {
 		await page.waitForTimeout(1000);
 		const possessionFilter = page.getByLabel('Acquisition status');
 		await expect(possessionFilter.locator('option[value="not_owned_anymore"]')).toHaveCount(1);
+
+		// The medium filter is the only place this route renders the medium
+		// enum, and no other test at any layer touched it. Values are asserted
+		// because filtering goes by value, texts because a swapped label key
+		// still yields a selectable pair. The lists are deliberately spelled
+		// out here rather than imported from src/lib: the browser suite is the
+		// independent witness for what the shared table renders.
+		const mediumFilter = page.getByLabel('Medium', { exact: true });
+		expect(
+			await mediumFilter.locator('option').evaluateAll((options) =>
+				options.map((option) => (option as HTMLOptionElement).value)
+			)
+		).toEqual(['', 'Print', 'eBook', 'Audiobook', 'Comic / Graphic Novel', 'Magazine / Newspaper']);
+		await expect(mediumFilter.locator('option')).toHaveText([
+			'All media',
+			'Print',
+			'eBook',
+			'Audiobook',
+			'Comic / Graphic Novel',
+			'Magazine / Newspaper'
+		]);
+
 		await possessionFilter.selectOption('not_owned_anymore');
 		await page.waitForTimeout(1000);
 		await expect(page.getByText('Tag Editor Not Owned Book')).toBeVisible();
 		await expect(page.getByText('Tag Editor Owned Book')).not.toBeVisible();
+	});
+
+	test('3.12 add-book dialog preselects Owned and no medium in a fresh context', async ({ page }) => {
+		// Playwright gives every test its own browser context, so no
+		// remembered pair from another test can leak into this one.
+		const library = new LibraryPage(page);
+		await library.goto();
+
+		await page.getByRole('button', { name: '+ Add Book' }).click();
+		const modal = page.locator('.modal-box');
+		await expect(modal.getByRole('combobox', { name: /Possession/ })).toHaveValue('owned');
+		await expect(modal.getByRole('combobox', { name: /Medium/ })).toHaveValue('');
+	});
+
+	test('3.13 add-book dialog remembers the last possession and medium across a reload', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+
+		try {
+			await page.getByRole('button', { name: '+ Add Book' }).click();
+			const modal = page.locator('.modal-box');
+			// The dialog now opens on Search & Import; this case drives the
+			// manual form, so pick its tab (its Possession and Medium selects
+			// carry the same state as the import tab's pair).
+			await modal.getByRole('tab', { name: /Manual|Manuell/ }).click();
+			const possession = modal.getByRole('combobox', { name: /Possession/ });
+			const medium = modal.getByRole('combobox', { name: /Medium/ });
+			await possession.selectOption('borrowed');
+			await medium.selectOption('Audiobook');
+
+			await modal.getByLabel('Title *').fill('Remembered Pair E2E Book');
+			// The author field is a chip input: type and press Enter to add the author.
+			const authorInput = modal.getByRole('textbox', { name: /Author/ });
+			await authorInput.fill('E2E Author');
+			await authorInput.press('Enter');
+			await modal.getByLabel(/Pages/).fill('200');
+			await modal.getByRole('button', { name: 'Add Book' }).click();
+			await expect(modal).toHaveCount(0);
+
+			// The choice is stored in the browser, so a reload that wipes the
+			// component state still reopens the dialog with the same pair.
+			await page.reload();
+			await page.waitForLoadState('networkidle');
+			await page.getByRole('button', { name: '+ Add Book' }).click();
+			await expect(modal).toBeVisible();
+			await expect(modal.getByRole('combobox', { name: /Possession/ })).toHaveValue('borrowed');
+			await expect(modal.getByRole('combobox', { name: /Medium/ })).toHaveValue('Audiobook');
+
+			// The book went in with the same possession and medium.
+			const response = await page.request.get('/api/books?q=Remembered%20Pair%20E2E%20Book');
+			const book = (await response.json()).books[0];
+			expect(book.acquisition_status).toBe('borrowed');
+			expect(book.medium).toBe('Audiobook');
+		} finally {
+			// Leave no row behind, like the sibling creation cases.
+			await deleteAllBooks(page);
+		}
+	});
+
+	test('3.14 nothing is stored until the user picks a possession in the add-book dialog', async ({ page }) => {
+		// Persistence records choices, not page views: the library page
+		// mounts the add-book dialog on load, and merely loading must not
+		// write either preference key.
+		const library = new LibraryPage(page);
+		await library.goto();
+
+		const storedKeys = () =>
+			page.evaluate(() => ({
+				acquisition: localStorage.getItem('librislog_addbook_acquisition_status'),
+				medium: localStorage.getItem('librislog_addbook_medium')
+			}));
+
+		expect(await storedKeys()).toEqual({ acquisition: null, medium: null });
+
+		await page.getByRole('button', { name: '+ Add Book' }).click();
+		const modal = page.locator('.modal-box');
+		await expect(modal.getByRole('combobox', { name: /Possession/ })).toHaveValue('owned');
+		// Opening the dialog is still not a choice.
+		expect(await storedKeys()).toEqual({ acquisition: null, medium: null });
+
+		await modal.getByRole('combobox', { name: /Possession/ }).selectOption('borrowed');
+		// Exactly one key appeared, the one the user just chose.
+		await expect.poll(storedKeys).toEqual({ acquisition: 'borrowed', medium: null });
 	});
 });

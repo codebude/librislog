@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Calendar } from '@lucide/svelte';
+	import { userSettings } from '#lib/stores/userSettings.js';
 	import SegmentedDateInput from './SegmentedDateInput.svelte';
 
 	let {
@@ -27,6 +28,7 @@
 	} = $props();
 
 	let pickerInputEl: HTMLInputElement | undefined = $state();
+	let autoAdvance = $derived($userSettings?.date_input_auto_advance ?? false);
 
 	function openNativePicker() {
 		if (disabled || !pickerInputEl) return;
@@ -50,6 +52,7 @@
 			{max}
 			{disabled}
 			{required}
+			{autoAdvance}
 			{inputClass}
 			{ariaLabel}
 		/>

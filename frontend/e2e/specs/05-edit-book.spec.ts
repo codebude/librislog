@@ -1,6 +1,6 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { loginViaUi } from '../fixtures/auth.fixture';
-import { deleteAllBooks, getBookId, getReview, seedBooks, seedReview } from '../fixtures/seed.api';
+import { deleteAllBooks, getBookId, getReview, seedBooks, seedReview, updateProfileSettings } from '../fixtures/seed.api';
 import { SEED_USER, SEED_BOOKS } from '../fixtures/seed-data';
 import { LibraryPage } from '../fixtures/pages/library.page';
 
@@ -314,5 +314,177 @@ test.describe('Book reviews', () => {
 
 		await expect(dialog.getByText('No review yet.')).toBeVisible({ timeout: 5000 });
 		await expect.poll(async () => await getReview(page, bookId)).toBeNull();
+	});
+});
+
+test.describe('Date input preferences', () => {
+	test.beforeEach(async ({ page }) => {
+		await loginViaUi(page, SEED_USER.email, SEED_USER.password);
+		await deleteAllBooks(page);
+		await seedBooks(page, SEED_BOOKS);
+	});
+
+	test('5.11 date input preference supports manual and automatic typing on mobile-sized screens', async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		const disablePreference = () => updateProfileSettings(page, { date_input_auto_advance: false });
+		await disablePreference();
+
+		const openDuneEditor = async () => {
+			const library = new LibraryPage(page);
+			await library.goto();
+			await library.switchTab('want to read');
+			await library.openBookDetail('Dune');
+			const dialog = page.locator('[role="dialog"]').filter({ hasText: 'Dune' }).first();
+			await dialog.locator('button.btn-primary', { hasText: 'Edit' }).click();
+			await expect(segmentsFor('date_started').first()).toBeVisible();
+		};
+		const segmentsFor = (name: string) => page.locator(`input[type="hidden"][name="${name}"]`).locator('xpath=..').locator('input[data-field]');
+		const dateValues = (day: string) => ({ day, month: '12', year: '2026' });
+		const activeField = () => page.evaluate(() => document.activeElement?.getAttribute('data-field') ?? '');
+
+		const typeManually = async (name: string, day: string) => {
+			const segments = segmentsFor(name);
+			const fields = await segments.evaluateAll((inputs) => inputs.map((input) => input.getAttribute('data-field') ?? ''));
+			const values = dateValues(day) as Record<string, string>;
+			await segments.first().click();
+			for (const [index, field] of fields.entries()) {
+				if (index > 0) await page.keyboard.press('Tab');
+				await page.keyboard.type(values[field]);
+				expect(await activeField()).toBe(field);
+			}
+			await expect(page.locator(`input[type="hidden"][name="${name}"]`)).toHaveValue(`2026-12-${day}`);
+		};
+
+		const typeAutomatically = async (name: string, day: string) => {
+			const segments = segmentsFor(name);
+			const fields = await segments.evaluateAll((inputs) => inputs.map((input) => input.getAttribute('data-field') ?? ''));
+			const values = dateValues(day) as Record<string, string>;
+			const completeDate = fields.map((field) => values[field]).join('');
+			await expect(segments.first()).toHaveAttribute('inputmode', 'numeric');
+			await expect(segments.first().locator('xpath=..').locator('span.select-none')).toHaveCount(2);
+			await segments.first().click();
+			await page.keyboard.type(completeDate);
+			await expect(page.locator(`input[type="hidden"][name="${name}"]`)).toHaveValue(`2026-12-${day}`);
+			expect(await activeField()).toBe(fields[fields.length - 1]);
+		};
+
+		try {
+			await openDuneEditor();
+			await typeManually('date_started', '09');
+			await typeManually('date_finished', '10');
+
+			await page.goto('/profile');
+			const section = page.locator('#group-date-input');
+			const toggle = section.locator('input[name="date-input-auto-advance"]');
+			await expect(toggle).not.toBeChecked();
+			await toggle.check();
+			await section.locator('button.btn-primary').click();
+			await expect(section.locator('.alert')).toContainText(/saved|gespeichert/i);
+
+			await page.reload();
+			await expect(page.locator('input[name="date-input-auto-advance"]')).toBeChecked();
+
+			await openDuneEditor();
+			await typeAutomatically('date_started', '09');
+			await typeAutomatically('date_finished', '10');
+		} finally {
+			await disablePreference();
+		}
+	});
+});
+
+/** The stored series and volume of one book, read straight from the API. */
+async function storedPair(page: Page, title: string) {
+	const id = await getBookId(page, title);
+	const resp = await page.request.get(`/api/books/${id}`);
+	expect(resp.ok()).toBeTruthy();
+	const book = await resp.json();
+	return { series: book.series, volume_number: book.volume_number };
+}
+
+test.describe('Series and volume in the edit drawer', () => {
+	test.beforeEach(async ({ page }) => {
+		await loginViaUi(page, SEED_USER.email, SEED_USER.password);
+		await deleteAllBooks(page);
+		await seedBooks(page, SEED_BOOKS);
+	});
+
+	test('5.12 series and volume are stored and shown again after a reload', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await library.switchTab('want to read');
+
+		const drawer = await library.openBookDrawer('Dune');
+		await expect(drawer.seriesInput()).toHaveValue('');
+		await expect(drawer.volumeInput()).toHaveValue('');
+
+		await drawer.seriesInput().fill('Dune Chronicles');
+		await drawer.volumeInput().fill('7');
+		await drawer.clickSave();
+
+		await expect
+			.poll(() => storedPair(page, 'Dune'))
+			.toEqual({ series: 'Dune Chronicles', volume_number: 7 });
+
+		await library.goto();
+		await library.switchTab('want to read');
+		const reopened = await library.openBookDrawer('Dune');
+		await expect(reopened.seriesInput()).toHaveValue('Dune Chronicles');
+		await expect(reopened.volumeInput()).toHaveValue('7');
+	});
+
+	test('5.13 a volume of 0 is stored and preloaded instead of being cleared', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await library.switchTab('want to read');
+
+		const drawer = await library.openBookDrawer('Neuromancer');
+		await drawer.seriesInput().fill('Discworld');
+		await drawer.volumeInput().fill('0');
+		await drawer.clickSave();
+
+		// The drawer sends the pair only when the volume field is empty, so a
+		// guard that tested falsiness would send null here and wipe the 0.
+		await expect.poll(() => storedPair(page, 'Neuromancer')).toEqual({ series: 'Discworld', volume_number: 0 });
+
+		await library.goto();
+		await library.switchTab('want to read');
+		const reopened = await library.openBookDrawer('Neuromancer');
+		await expect(reopened.volumeInput()).toHaveValue('0');
+
+		// Saving the drawer again without touching the pair keeps the 0.
+		await reopened.clickSave();
+		await expect.poll(() => storedPair(page, 'Neuromancer')).toEqual({ series: 'Discworld', volume_number: 0 });
+	});
+
+	test('5.14 clearing both fields stores nulls for both', async ({ page }) => {
+		const library = new LibraryPage(page);
+		await library.goto();
+		await library.switchTab('want to read');
+
+		const drawer = await library.openBookDrawer('Good Omens');
+		await drawer.seriesInput().fill('Penguin Classics');
+		await drawer.volumeInput().fill('12');
+		await drawer.clickSave();
+		await expect
+			.poll(() => storedPair(page, 'Good Omens'))
+			.toEqual({ series: 'Penguin Classics', volume_number: 12 });
+
+		await library.goto();
+		await library.switchTab('want to read');
+		const reopened = await library.openBookDrawer('Good Omens');
+		await expect(reopened.seriesInput()).toHaveValue('Penguin Classics');
+		await expect(reopened.volumeInput()).toHaveValue('12');
+		await reopened.seriesInput().fill('');
+		await reopened.volumeInput().fill('');
+		await reopened.clickSave();
+
+		await expect.poll(() => storedPair(page, 'Good Omens')).toEqual({ series: null, volume_number: null });
+
+		await library.goto();
+		await library.switchTab('want to read');
+		const cleared = await library.openBookDrawer('Good Omens');
+		await expect(cleared.seriesInput()).toHaveValue('');
+		await expect(cleared.volumeInput()).toHaveValue('');
 	});
 });

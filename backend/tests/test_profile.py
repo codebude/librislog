@@ -45,6 +45,7 @@ def test_get_settings_creates_default_when_missing(client: TestClient, session: 
     assert data["timezone_configured"] is False
     assert data["auto_set_date_started"] is True
     assert data["auto_set_date_finished"] is True
+    assert data["date_input_auto_advance"] is False
 
 
 def test_update_settings_creates_default_when_missing(client: TestClient, session: Session) -> None:
@@ -120,6 +121,43 @@ def test_reading_date_automation_settings_are_persisted(client: TestClient) -> N
     null_value = client.patch(
         "/api/profile/settings",
         json={"auto_set_date_finished": None},
+    )
+    assert null_value.status_code == 422
+
+
+def test_date_input_auto_advance_setting_is_persisted(client: TestClient) -> None:
+    defaults = client.get("/api/profile/settings")
+    assert defaults.status_code == 200
+    assert defaults.json()["date_input_auto_advance"] is False
+
+    response = client.patch(
+        "/api/profile/settings",
+        json={"date_input_auto_advance": True},
+    )
+    assert response.status_code == 200
+    assert response.json()["date_input_auto_advance"] is True
+
+    restored = client.get("/api/profile/settings")
+    assert restored.status_code == 200
+    assert restored.json()["date_input_auto_advance"] is True
+
+    partial = client.patch(
+        "/api/profile/settings",
+        json={"language": "de"},
+    )
+    assert partial.status_code == 200
+    assert partial.json()["date_input_auto_advance"] is True
+
+    disabled = client.patch(
+        "/api/profile/settings",
+        json={"date_input_auto_advance": False},
+    )
+    assert disabled.status_code == 200
+    assert disabled.json()["date_input_auto_advance"] is False
+
+    null_value = client.patch(
+        "/api/profile/settings",
+        json={"date_input_auto_advance": None},
     )
     assert null_value.status_code == 422
 

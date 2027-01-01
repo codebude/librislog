@@ -23,6 +23,7 @@
 		{ name: 'possession', example: 'possession:owned' },
 		{ name: 'rating', example: 'rating:>=4.5' },
 		{ name: 'medium', example: 'medium:audiobook' },
+		{ name: 'series', example: 'series:earthsea' },
 		{ name: 'notes', example: 'notes:reading' },
 		{ name: 'description', example: 'description:desert' }
 	];

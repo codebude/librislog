@@ -106,6 +106,8 @@ The optional `rating` field accepts whole numbers and decimals from 1.0 to 5.0; 
 
 The optional `medium` field can be mapped to `Print`, `eBook`, `Audiobook`, `Comic / Graphic Novel`, or `Magazine / Newspaper`. Existing exports include this field and preserve an unset medium as empty/null.
 
+The optional `series` and `volume_number` fields are the two halves of a place in a series. `series` is free text and is stored with its surrounding spaces removed, so a cell that is empty or holds only spaces is stored as no series. Series names are compared as plain text, so `Dune` and `dune` are two different series and an imported name is not matched to one you already type differently. `volume_number` is a whole number of zero or higher: whole numbers only (`2.5` fails the row, and so does text like `tome II`), and a negative number fails the row rather than being stored or rewritten to zero. A column named `Series`, `Volume`, `Volume number`, or `Tome` is matched to them automatically. Both are exported for every book, with a book that has neither written as two empty cells, so a backup carries a shelf and the volume order inside it and a restore gives them back. Of the built-in metadata sources only Open Library and Hardcover report a series at all, and Open Library carries one for only a few of the docs it returns (its French coverage is the weakest), so for most titles the two fields are filled by hand in the book form, by the Mass Tag Editor's bulk **Series** action, or by columns of your own file. See [sorting the library by series](/guide/using-librislog/library#sort).
+
 `date_added` is importable too — useful when migrating from another tool so the original "added to library" dates are preserved (the LibrisLog JSON export includes it, so exports round-trip losslessly). If a row has no `date_added`, the import timestamp is used.
 
 #### Authors are adaptive
@@ -149,6 +151,36 @@ Before importing:
 4. Validate the full dataset
 
 The import process shows progress with a count of imported and failed rows.
+
+### Cover images in an import
+
+The optional `cover_url` field takes an HTTP(S) URL to an image. LibrisLog downloads
+each cover itself and stores a local copy in `COVERS_DIR`, and it will not request an
+address it considers unsafe: loopback, private, link-local, carrier-grade NAT, and
+other non-public addresses are refused, as is a redirect that points at one of them.
+
+A cover that cannot be fetched never fails its row. The book is still imported, the
+import continues, and `failed` stays unchanged. Instead the completion result lists
+the skipped covers under **Covers skipped**, one entry per row with the reason it was
+skipped and the cover value from that row:
+
+| Reason shown | What it means |
+| --- | --- |
+| Not an HTTP(S) URL, so this server never requested it. | The cell is not an `http` or `https` URL, so it was never requested. A relative path or a base64 string lands here. |
+| Contains characters this server cannot process. | The value cannot be handled as a URL at all. |
+| Points at a private, internal, or unresolvable address, which this server will not request. | The address is one LibrisLog will not request, or the host name does not resolve. |
+| Redirected to an address this server will not follow. | The cover host sent the request somewhere unsafe, so the whole fetch was refused. |
+| This server could not download the cover. | The host answered with an error, refused the connection, or timed out. |
+| Did not return a usable image. | The URL answered but was not an image, or was too small to be a cover. |
+
+The list is capped at 50 entries and says how many further skipped covers are not
+listed, so a file with a broken cover on every row still produces a readable result.
+The **Simulate** step and the per-row preview warn about an unsafe cover URL before
+anything is downloaded, so you can fix the file instead of importing without covers.
+
+Reasons describe the refusal only. A cover host that redirects into a private network
+is reported as "Redirected to an address this server will not follow", and the address
+it pointed at is written to the server log rather than shown in the browser.
 
 ## Backup & Restore
 

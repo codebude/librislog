@@ -34,6 +34,8 @@ Click **Save picture** to upload the result. The server validates the image, res
 
 When you link an OIDC account, LibrisLog caches the provider's `picture` claim if present. While the OIDC picture is the selected avatar, it is refreshed automatically on every OIDC login. If the provider temporarily omits the picture, the cached image is kept. Use **Refresh OIDC picture** to fetch it again without signing out.
 
+A `picture` URL that redirects is followed one hop at a time, up to three hops, so a provider sending the download to a CDN or to a second path on its own host still gets its picture cached. Each hop is checked with the same URL rules as the first one before it is requested: HTTPS only, no embedded credentials, and no address the server may not reach. The trusted-host allowance covers your provider's own host, not any private address. A longer chain, a hop that fails a check, or a download passing `AVATAR_FETCH_MAX_BYTES` in total is refused and logged, and signing in continues without a refreshed picture.
+
 Unlinking OIDC removes the cached OIDC picture and falls back to your uploaded picture, or to the animal avatar when no upload exists.
 
 ### Profile picture settings
@@ -45,7 +47,7 @@ Unlinking OIDC removes the cached OIDC picture and falls back to your uploaded p
 | `AVATAR_MAX_DIMENSION` | Maximum stored width and height. |
 | `AVATAR_QUALITY` | WebP quality used when normalising avatars. |
 | `AVATAR_FETCH_TIMEOUT_SECONDS` | Timeout for downloading an OIDC picture. |
-| `AVATAR_FETCH_MAX_BYTES` | Maximum size of a downloaded OIDC picture. |
+| `AVATAR_FETCH_MAX_BYTES` | Maximum bytes one OIDC picture download may fetch in total, across all of its redirects. |
 
 See [Configuration → Profile Pictures](/guide/configuration#profile-pictures) for defaults and examples.
 
@@ -56,6 +58,16 @@ Switch the UI language between available locales. The change applies immediately
 ## Timezone
 
 Set your preferred timezone for date/time displays (e.g., for the calendar heatmap and progress log timestamps). Your browser's detected timezone is shown as a reference. Saving a timezone pins that choice, including UTC, so the app will not replace it with the detected zone on the next login. Use **Use detected timezone** to switch back to automatic detection, which follows the browser's zone on each login. Accounts that never saved a timezone follow the detected zone automatically.
+
+## Date Input Behavior
+
+Both date preferences live together in the **Date Settings** card on your profile page, under the **Date Input Behavior** and **Reading Date Automation** option groups. Each group saves on its own.
+
+Date fields use separate day, month, and year segments in the order and punctuation of your browser locale. By default, each segment stays selected until you move to another one with Tab, the arrow keys, or a tap. This preserves predictable keyboard entry.
+
+Enable **Advance to the next segment automatically** in the **Date Input Behavior** group if you prefer to type a complete date without selecting each segment. A completed segment advances to the next one automatically. A single day digit above 3 or month digit above 1 is zero-padded before advancing, so typing `9` produces `09` and moves on. Deletion, cut, and undo never move focus. The calendar picker, whole-date paste and copy, and validation work in both modes.
+
+This preference is stored per user and applies to reading dates, reading-session dates, statistics custom ranges, and expiration date fields. It is disabled for new and existing accounts until you opt in.
 
 ## Theme
 
@@ -89,7 +101,7 @@ By default, LibrisLog fills in missing reading dates when you change a book's st
 
 Existing dates entered by you are preserved and are never overwritten automatically.
 
-You can disable these behaviors independently in the **Reading Date Automation** section of your profile. When disabled, the status still changes, but the corresponding date remains empty. This is useful when you know a book's status but do not know when you started or finished it.
+You can disable these behaviors independently in the **Reading Date Automation** group of the **Date Settings** card on your profile. When disabled, the status still changes, but the corresponding date remains empty. This is useful when you know a book's status but do not know when you started or finished it.
 
 Books without the relevant dates are omitted from date-based views and calculations, such as the reading timeline, finished-books-by-month charts, reading duration, and date-based goals. They remain included in status-based totals, such as the number of books marked **Read**.
 

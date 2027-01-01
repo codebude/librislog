@@ -1,8 +1,18 @@
 	<script lang="ts">
 	import type { AcquisitionStatus, BasketItem, Book, Medium, ReadingStatus } from '#lib/types.js';
 	import { api } from '#lib/api.js';
+	import { localizeError } from '#lib/errors.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
+	import {
+		isAcquisitionStatus,
+		isMedium,
+		loadAddBookAcquisitionStatus,
+		loadAddBookMedium,
+		saveAddBookAcquisitionStatus,
+		saveAddBookMedium
+	} from '#lib/stores/addBookDefaults.js';
 	import ImportSearch from './ImportSearch.svelte';
 	import BasketPanel from './BasketPanel.svelte';
 	import BarcodeScanner from './BarcodeScanner.svelte';
@@ -12,6 +22,9 @@
 	import StarRating from './StarRating.svelte';
 	import { ScanBarcode, ShoppingBasket, X } from '@lucide/svelte';
 
+	// `uid` makes every tab and panel id unique per instance: the library
+	// page and the layout each keep an AddBookModal mounted, so static ids
+	// would collide and aria references could cross instances.
 	let {
 		open = $bindable(false),
 		defaultStatus = 'want_to_read' as ReadingStatus,
@@ -21,8 +34,9 @@
 		defaultStatus?: ReadingStatus;
 		onAdded?: (book: Book) => void;
 	} = $props();
+	const uid = $props.id();
 
-	let activeTab = $state<'manual' | 'import' | 'basket'>('manual');
+	let activeTab = $state<'manual' | 'import' | 'basket'>('import');
 	let submitting = $state(false);
 	let scannerOpen = $state(false);
 	let scannedIsbn = $state<string | null>(null);
@@ -44,6 +58,8 @@
 	let isbn = $state('');
 	let publisher = $state('');
 	let published_year = $state('');
+	let series = $state('');
+	let volume_number = $state('');
 	let page_count = $state('');
 	let language = $state('');
 	let tags = $state('');
@@ -51,10 +67,30 @@
 	let blurb = $state('');
 	let rating = $state<number | null>(null);
 	let status = $state<ReadingStatus>('want_to_read');
-	let acquisitionStatus = $state<AcquisitionStatus | ''>('');
-	let medium = $state<Medium | ''>('');
+	// Invariant: acquisitionStatus is always a real AcquisitionStatus; only
+	// the loader and the possession selects (empty option disabled) write
+	// it.
+	let acquisitionStatus = $state<AcquisitionStatus>(loadAddBookAcquisitionStatus());
+	let medium = $state<Medium | ''>(loadAddBookMedium());
 	let cover_url = $state<string | null>(null);
 	$effect(() => { status = defaultStatus; });
+
+	// Persist in the selects' own change handlers, not an $effect: a
+	// preference must record a user choice, never a component mount (the
+	// layout and the library page mount this dialog on every page load).
+	// The value is read from the event target so what is stored is exactly
+	// what the user just picked, and an abandoned dialog still informs the
+	// next one.
+	function choosePossession(event: Event) {
+		const value = (event.currentTarget as HTMLSelectElement).value;
+		if (isAcquisitionStatus(value)) saveAddBookAcquisitionStatus(value);
+	}
+	function chooseMedium(event: Event) {
+		// The empty option is a deliberate choice, stored as '' so the next
+		// dialog starts with no medium.
+		const value = (event.currentTarget as HTMLSelectElement).value;
+		saveAddBookMedium(isMedium(value) ? value : '');
+	}
 
 	// Close on Escape right away — the backdrop only receives key events
 	// after it has been clicked, so listen at the window level instead.
@@ -68,6 +104,29 @@
 		return () => window.removeEventListener('keydown', onKey);
 	});
 
+	// The dialog opens on the search and import tab every time, not only on
+	// its first mount: the library page and the layout keep this component
+	// mounted across opens and only toggle `open`, so the initial state
+	// alone would leave a tab the user clicked last time in place. No
+	// last-tab memory: every open lands here.
+	// The else branch drops a barcode scan nobody consumed: the manual
+	// form's scanner writes scannedIsbn, and only the import panel's
+	// onScannedHandled clears it while the dialog is open. Without this a
+	// scan taken on the manual form, never carried to a search, survives
+	// the dismiss and, because the dialog now opens on import, fires a
+	// search and a toast unasked on the next open. The effect reads only
+	// `open`, so this never fires on a tab switch or any other change.
+	// Every close path runs through `open` turning false: the close button
+	// and the Escape handler both assign it, the library page and the
+	// layout bind it, and importBasket and submitManual set it themselves.
+	$effect(() => {
+		if (open) {
+			activeTab = 'import';
+		} else {
+			scannedIsbn = null;
+		}
+	});
+
 	function reset() {
 		title = '';
 		subtitle = '';
@@ -75,6 +134,8 @@
 		isbn = '';
 		publisher = '';
 		published_year = '';
+		series = '';
+		volume_number = '';
 		page_count = '';
 		language = '';
 		tags = '';
@@ -82,10 +143,19 @@
 		blurb = '';
 		rating = null;
 		status = defaultStatus;
-		acquisitionStatus = '';
-		medium = '';
+		// Reset restores the remembered pair rather than blanking it, so the
+		// form returns to exactly the state a fresh dialog open shows.
+		acquisitionStatus = loadAddBookAcquisitionStatus();
+		medium = loadAddBookMedium();
 		cover_url = null;
-		activeTab = 'manual';
+		// A scan this dialog never turned into a search must not outlive a
+		// reset either; the open effect above clears it on dismiss, this
+		// covers the paths that reset without leaving the dialog (Clear
+		// Form) and the ones that close and reset together.
+		scannedIsbn = null;
+		// The tab is deliberately not reset here. Clear Form sits on the
+		// manual form and must not move the user off it; the tab a dialog
+		// shows is decided when it opens (see the open effect above).
 		basket = [];
 		searchSessionIds = [1];
 		nextSearchSessionId = 2;
@@ -96,6 +166,7 @@
 	}
 
 	function removeSearchSession(id: number) {
+		// Unreachable from today's UI (see AddBookModal.test.ts), kept as an invariant for future callers.
 		if (searchSessionIds.length === 1) return;
 		searchSessionIds = searchSessionIds.filter((sessionId) => sessionId !== id);
 	}
@@ -131,13 +202,7 @@
 				} catch (e: unknown) {
 					remaining.push(item);
 					failed++;
-					const message =
-						e instanceof Error && e.message === 'error.isbnAlreadyExists'
-							? $_('error.isbnAlreadyExists')
-							: e instanceof Error
-								? e.message
-								: $_('import.importFailed');
-					toasts.add(message, 'error');
+					toasts.add(localizeError(e, $_, $_('import.importFailed')), 'error');
 				}
 			}
 
@@ -169,7 +234,6 @@
 		if (!title.trim()) return;
 		if (authors.length === 0) return;
 		if (!page_count) return;
-		if (!acquisitionStatus) return;
 		submitting = true;
 		try {
 			const book = await api.books.create({
@@ -179,6 +243,11 @@
 				isbn: isbn || null,
 				publisher: publisher || null,
 				published_year: published_year ? parseInt(published_year) : null,
+				series: series || null,
+				// Emptiness, not falsiness, so a volume of 0 is kept: the same
+				// guard the edit drawer sends.
+				volume_number:
+					String(volume_number ?? '').trim() === '' ? null : parseInt(String(volume_number), 10),
 				page_count: parseInt(page_count),
 				language: language || null,
 				tags: tags || null,
@@ -194,13 +263,7 @@
 			open = false;
 			reset();
 		} catch (e: unknown) {
-			const message =
-				e instanceof Error && e.message === 'error.isbnAlreadyExists'
-					? $_('error.isbnAlreadyExists')
-					: e instanceof Error
-						? e.message
-						: $_('addModal.failedAdd');
-			toasts.add(message, 'error');
+			toasts.add(localizeError(e, $_, $_('addModal.failedAdd')), 'error');
 		} finally {
 			submitting = false;
 		}
@@ -211,20 +274,6 @@
 		{ value: 'currently_reading', label: 'status.currently_reading' },
 		{ value: 'read', label: 'status.read' },
 		{ value: 'did_not_finish', label: 'status.did_not_finish' }
-	];
-	const ACQUISITION_OPTIONS: { value: AcquisitionStatus; label: string }[] = [
-		{ value: 'owned', label: 'acquisition.owned' },
-		{ value: 'borrowed', label: 'acquisition.borrowed' },
-		{ value: 'digital_access', label: 'acquisition.digital_access' },
-		{ value: 'to_acquire', label: 'acquisition.to_acquire' },
-		{ value: 'not_owned_anymore', label: 'acquisition.not_owned_anymore' }
-	];
-	const MEDIUM_OPTIONS: { value: Medium; label: string }[] = [
-		{ value: 'Print', label: 'medium.print' },
-		{ value: 'eBook', label: 'medium.ebook' },
-		{ value: 'Audiobook', label: 'medium.audiobook' },
-		{ value: 'Comic / Graphic Novel', label: 'medium.comic_graphic_novel' },
-		{ value: 'Magazine / Newspaper', label: 'medium.magazine_newspaper' }
 	];
 </script>
 
@@ -241,20 +290,37 @@
 
 			<div class="p-6">
 
-			<!-- Tabs -->
+			<!-- Tabs. aria-selected follows the same activeTab state that
+				drives the tab-active class, never a per-button constant.
+				aria-controls is set only on the selected tab: the {#if} chain
+				below keeps exactly one panel in the DOM, so an aria-controls
+				on an unselected tab would point at a panel that does not
+				exist, which is a lie assistive tech could act on. Each panel
+				points back at its button with aria-labelledby, and that
+				button is always present. Arrow-key navigation between tabs is
+				deliberately not part of this wiring. -->
 			<div role="tablist" class="tabs tabs-boxed mb-4">
 				<button
+					id={`${uid}-tab-manual`}
 					role="tab"
+					aria-selected={activeTab === 'manual'}
+					aria-controls={activeTab === 'manual' ? `${uid}-panel-manual` : undefined}
 					class="tab {activeTab === 'manual' ? 'tab-active' : ''}"
 					onclick={() => (activeTab = 'manual')}
 				>{$_('addModal.manual')}</button>
 				<button
+					id={`${uid}-tab-import`}
 					role="tab"
+					aria-selected={activeTab === 'import'}
+					aria-controls={activeTab === 'import' ? `${uid}-panel-import` : undefined}
 					class="tab {activeTab === 'import' ? 'tab-active' : ''}"
 					onclick={() => (activeTab = 'import')}
 				>{$_('addModal.searchImport')}</button>
 				<button
+					id={`${uid}-tab-basket`}
 					role="tab"
+					aria-selected={activeTab === 'basket'}
+					aria-controls={activeTab === 'basket' ? `${uid}-panel-basket` : undefined}
 					class="tab {activeTab === 'basket' ? 'tab-active' : ''}"
 					onclick={() => (activeTab = 'basket')}
 				>
@@ -269,6 +335,9 @@
 			</div>
 
 			{#if activeTab === 'manual'}
+				<!-- The panel role sits on a wrapper div: Svelte refuses
+					role="tabpanel" on the form element itself (a11y warning). -->
+				<div id={`${uid}-panel-manual`} role="tabpanel" aria-labelledby={`${uid}-tab-manual`}>
 				<form onsubmit={(e) => { e.preventDefault(); submitManual(); }} class="flex flex-col gap-4">
 					<label class="flex flex-col gap-1">
 						<span class="label label-text">{$_('book.title')} <span class="text-error">*</span></span>
@@ -314,6 +383,14 @@
 							<input type="number" class="input input-bordered" name="published_year" bind:value={published_year} max="2100" />
 						</label>
 						<label class="flex flex-col gap-1">
+							<span class="label label-text">{$_('book.series')}</span>
+							<input type="text" class="input input-bordered" name="series" bind:value={series} maxlength="255" />
+						</label>
+						<label class="flex flex-col gap-1">
+							<span class="label label-text">{$_('book.volume')}</span>
+							<input type="number" class="input input-bordered" name="volume_number" bind:value={volume_number} min="0" />
+						</label>
+						<label class="flex flex-col gap-1">
 							<span class="label label-text">{$_('book.pages')} <span class="text-error">*</span></span>
 							<input type="number" class="input input-bordered" name="page_count" bind:value={page_count} min="1" required />
 						</label>
@@ -344,19 +421,19 @@
 				</label>
 				<label class="flex flex-col gap-1">
 					<span class="label label-text">{$_('book.medium')}</span>
-					<select class="select select-bordered" name="medium" bind:value={medium}>
+					<select class="select select-bordered" name="medium" bind:value={medium} onchange={chooseMedium}>
 						<option value="">{$_('book.selectMedium')}</option>
 						{#each MEDIUM_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
 				<label class="flex flex-col gap-1">
 					<span class="label label-text">{$_('book.acquisitionStatus')} <span class="text-error">*</span></span>
-					<select class="select select-bordered" name="acquisition_status" bind:value={acquisitionStatus} required>
+					<select class="select select-bordered" name="acquisition_status" bind:value={acquisitionStatus} onchange={choosePossession} required>
 						<option value="" disabled>{$_('book.selectAcquisitionStatus')}</option>
 						{#each ACQUISITION_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
@@ -380,7 +457,9 @@
 					</button>
 				</div>
 				</form>
+				</div>
 		{:else if activeTab === 'import'}
+			<div id={`${uid}-panel-import`} role="tabpanel" aria-labelledby={`${uid}-tab-import`}>
 			<div class="flex items-center justify-between gap-3 mb-3 rounded-lg bg-base-200/60 p-3">
 				<p class="text-sm text-base-content/70">{$_('import.parallelSearchDescription')}</p>
 				<button class="btn btn-outline btn-sm shrink-0" type="button" onclick={addSearchSession}>
@@ -390,19 +469,19 @@
 			<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
 				<label class="flex flex-col gap-1 text-sm">
 					<span>{$_('book.medium')}</span>
-					<select class="select select-bordered select-sm" name="import-medium" bind:value={medium}>
+					<select class="select select-bordered select-sm" name="import-medium" bind:value={medium} onchange={chooseMedium}>
 						<option value="">{$_('book.selectMedium')}</option>
 						{#each MEDIUM_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
 				<label class="flex flex-col gap-1 text-sm">
 					<span>{$_('book.acquisitionStatus')} <span class="text-error">*</span></span>
-					<select class="select select-bordered select-sm" name="import-acquisition-status" bind:value={acquisitionStatus}>
+					<select class="select select-bordered select-sm" name="import-acquisition-status" bind:value={acquisitionStatus} onchange={choosePossession}>
 						<option value="" disabled>{$_('book.selectAcquisitionStatus')}</option>
 						{#each ACQUISITION_OPTIONS as opt}
-							<option value={opt.value}>{$_(opt.label)}</option>
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
 						{/each}
 					</select>
 				</label>
@@ -448,13 +527,16 @@
 			<div class="mt-3 text-center">
 				<a href="/data?tab=import" class="link link-primary text-sm">{$_('addModal.importFromFile')}</a>
 			</div>
+			</div>
 		{:else}
+			<div id={`${uid}-panel-basket`} role="tabpanel" aria-labelledby={`${uid}-tab-basket`}>
 			<BasketPanel
 				basket={basket}
 				importing={basketImporting}
 				onRemove={removeFromBasket}
 				onImport={importBasket}
 			/>
+			</div>
 		{/if}
 			</div>
 		</div>

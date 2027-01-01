@@ -1,3 +1,4 @@
+import importlib
 from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,64 @@ def _create_book(client: Any, **overrides: Any) -> dict[str, Any]:
     resp = client.post("/api/books", json=payload)
     assert resp.status_code == 201
     return resp.json()
+
+
+# The statistics code derives its current month and year from datetime.now(tz)
+# (app/services/statistics.py:593, plus app/routers/statistics.py:52 and :127), so a
+# test that asserts on a complete month or year list has to control that clock.
+# Reading the wall clock instead leaves a race: the API takes its own "now"
+# microseconds after the test does, so a month or year boundary crossed in between
+# makes the two disagree. The pin below removes that whole class of flakiness and
+# lets the assertions use literal expected lists.
+# app.routers.statistics is in the list for the two clocks in that module,
+# app/routers/statistics.py:52 inside get_gamification and :127 for pages-per-day.
+# Neither is reached by a test in this file today, while the clock /api/statistics
+# actually uses is app/services/statistics.py:593. The entry is forward-looking: it
+# keeps a later gamification or pages-per-day test from pinning one clock only.
+_STATISTICS_CLOCK_MODULES = ("app.services.statistics", "app.routers.statistics")
+
+
+def _pin_clock(
+    monkeypatch: MonkeyPatch,
+    instant: datetime,
+    modules: tuple[str, ...] = _STATISTICS_CLOCK_MODULES,
+) -> None:
+    """Make ``datetime.now()`` return *instant* inside *modules*, and nowhere else.
+
+    Each module resolves ``datetime`` in its own globals at call time, so replacing
+    that single name redirects ``datetime.now(tz)``. Through the patched name the
+    constructors, ``combine`` and ``fromisoformat`` keep their semantics, but they
+    return instances of the subclass, and so do ``.replace()`` results and
+    ``datetime - timedelta``. That is safe here because every value that reaches SQL
+    goes through the SQLAlchemy bind processors and ``UtcDateTime``, see
+    app/models.py:28-32, which reduce any datetime to naive UTC whatever its class.
+
+    Tests that seed rows through the API also pass ``app.time_utils``, because its
+    ``utcnow`` (app/time_utils.py:6) does more than back the ``created_at``
+    default_factory. It is also the clock behind the API's future-date rejection:
+    app/routers/books.py:51 imports it, :65-67 wraps it as ``_utcnow``, :106 reads it
+    inside ``_validate_dates`` and :113 raises the 422 "Date cannot be in the
+    future.", and behind the auto-fill of ``date_started`` and ``date_finished`` at
+    :97 and :101. Pinning that module therefore puts request-time validation on the
+    pinned clock as well, so a test that pins a clock earlier than its own seed dates
+    gets a 422 rather than an obvious clock error. The pin is load-bearing only when
+    an expectation depends on a timestamp stamped during the request: two tests below
+    seed through the API without pinning ``app.time_utils`` and one pins it without
+    needing it.
+    """
+    # A naive instant means system local time to the astimezone call in ``now``
+    # below, which would give a wrong month with no error at all.
+    assert instant.tzinfo is not None, "_pin_clock needs a timezone-aware instant"
+
+    class PinnedDatetime(datetime):
+        """datetime whose only change is a fixed ``now``."""
+
+        @classmethod
+        def now(cls, tz=None):
+            return instant if tz is None else instant.astimezone(tz)
+
+    for module_name in modules:
+        monkeypatch.setattr(importlib.import_module(module_name), "datetime", PinnedDatetime)
 
 
 def test_statistics_requires_auth(client: Any) -> None:
@@ -58,7 +117,17 @@ def test_statistics_empty_library(client: Any) -> None:
     assert data["top_authors"] == []
 
 
-def test_statistics_core_metrics_and_distributions(client: Any) -> None:
+def test_statistics_core_metrics_and_distributions(client: Any, monkeypatch: MonkeyPatch) -> None:
+    # Pinned to a month ahead of every seeded finish month, so the literal lists
+    # below still prove that the response runs up to the current month, including a
+    # trailing year with a zero count. The seeded progress rows are stamped with the
+    # same instant (app.time_utils backs the created_at default), so their 20 pages
+    # land in the pinned current month, 2027-01.
+    _pin_clock(
+        monkeypatch,
+        datetime(2027, 1, 15, 12, 0, tzinfo=timezone.utc),
+        _STATISTICS_CLOCK_MODULES + ("app.time_utils",),
+    )
     _create_book(
         client, title="Read Jan 1", author="Author A", cover_url="/api/covers/a1.jpg",
         page_count=100, language="EN", reading_status="read",
@@ -98,27 +167,20 @@ def test_statistics_core_metrics_and_distributions(client: Any) -> None:
         "want_to_read": 1, "currently_reading": 0, "read": 3, "did_not_finish": 1,
     }
     assert data["page_buckets"] == {"pages_to_read": 120, "pages_read": 600, "pages_wasted": 60}
-    now = datetime.now(timezone.utc)
-    expected_months = []
-    year, month = 2026, 1
-    while (year < now.year) or (year == now.year and month <= now.month):
-        expected_months.append(f"{year:04d}-{month:02d}")
-        month += 1
-        if month > 12:
-            month = 1
-            year += 1
-    current_month = f"{now.year:04d}-{now.month:02d}"
+    months_through_current = [
+        "2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06", "2026-07",
+        "2026-08", "2026-09", "2026-10", "2026-11", "2026-12", "2027-01",
+    ]
     assert data["books_finished_per_month"] == [
         {"month": m, "count": 2 if m == "2026-01" else 1 if m == "2026-03" else 0}
-        for m in expected_months
+        for m in months_through_current
     ]
     assert data["pages_read_per_month"] == [
-        {"month": m, "pages": 300 if m == "2026-01" else 300 if m == "2026-03" else 20 if m == current_month else 0}
-        for m in expected_months
+        {"month": m, "pages": 300 if m == "2026-01" else 300 if m == "2026-03" else 20 if m == "2027-01" else 0}
+        for m in months_through_current
     ]
-    expected_years = list(range(2026, now.year + 1))
     assert data["books_finished_per_year"] == [
-        {"year": y, "count": 3 if y == 2026 else 0} for y in expected_years
+        {"year": 2026, "count": 3}, {"year": 2027, "count": 0},
     ]
     assert len(data["top_authors"]) == 2
     assert data["top_authors"][0]["author"] == "Author A"
@@ -207,12 +269,32 @@ def test_statistics_top_authors_no_covers(client: Any) -> None:
     assert all(c["cover_url"] is None for c in top_authors[0]["covers"])
 
 
-def test_statistics_timezone_month_bucketing(client: Any, session: Session) -> None:
+def test_statistics_timezone_month_bucketing(
+    client: Any, session: Session, monkeypatch: MonkeyPatch
+) -> None:
     settings = session.exec(select(UserSettings)).first()
     assert settings is not None
     settings.timezone = "America/New_York"
     session.add(settings)
     session.commit()
+    # Two guards live in this test and they read different things. The bucket label
+    # comes from the zone alone, _month_key uses tz: 2026-05-01T03:00Z is
+    # 2026-04-30 in New York, so the count has to land on 2026-04 rather than 2026-05.
+    # The end of the month list comes from the statistics clock, current_month_key
+    # from datetime.now(tz) in app/services/statistics.py. That second guard is the
+    # reason for pinning. With a live datetime.now in the test, UTC and New York
+    # disagree about the current month only during the first hours of a month, so the
+    # guard sleeps for most of the calendar, which is why the bug only showed up on
+    # 2027-01-01, CI run 53062060789, a date that happened to supply the
+    # disagreement. Pinning to 2027-01-01T02:00Z bakes the disagreement into the test
+    # instead of borrowing it from the date the suite happens to run on: that instant
+    # is 2026-12-31T21:00 in New York, so UTC reads January 2027 while the user's
+    # zone reads December 2026, whatever today is.
+    _pin_clock(
+        monkeypatch,
+        datetime(2027, 1, 1, 2, 0, tzinfo=timezone.utc),
+        _STATISTICS_CLOCK_MODULES + ("app.time_utils",),
+    )
 
     _create_book(client, title="Boundary", reading_status="read",
                  page_count=222, date_started="2026-05-01T03:00:00Z", date_finished="2026-05-01T03:00:00Z")
@@ -220,20 +302,15 @@ def test_statistics_timezone_month_bucketing(client: Any, session: Session) -> N
     resp = client.get("/api/statistics")
     assert resp.status_code == 200
     data = resp.json()
-    now = datetime.now(timezone.utc)
-    expected_months = []
-    year, month = 2026, 4
-    while (year < now.year) or (year == now.year and month <= now.month):
-        expected_months.append(f"{year:04d}-{month:02d}")
-        month += 1
-        if month > 12:
-            month = 1
-            year += 1
+    months_through_local_now = [
+        "2026-04", "2026-05", "2026-06", "2026-07", "2026-08",
+        "2026-09", "2026-10", "2026-11", "2026-12",
+    ]
     assert data["books_finished_per_month"] == [
-        {"month": m, "count": 1 if m == "2026-04" else 0} for m in expected_months
+        {"month": m, "count": 1 if m == "2026-04" else 0} for m in months_through_local_now
     ]
     assert data["pages_read_per_month"] == [
-        {"month": m, "pages": 222 if m == "2026-04" else 0} for m in expected_months
+        {"month": m, "pages": 222 if m == "2026-04" else 0} for m in months_through_local_now
     ]
 
 
@@ -248,12 +325,17 @@ def test_statistics_pages_wasted_ignores_non_dnf(client: Any) -> None:
     assert resp.json()["page_buckets"]["pages_wasted"] == 33
 
 
-def test_statistics_invalid_timezone_falls_back_to_utc(client: Any, session: Session) -> None:
+def test_statistics_invalid_timezone_falls_back_to_utc(
+    client: Any, session: Session, monkeypatch: MonkeyPatch,
+) -> None:
     settings = session.exec(select(UserSettings)).first()
     assert settings is not None
     settings.timezone = "Mars/OlympusMons"
     session.add(settings)
     session.commit()
+    # Pinned one month ahead of the seeded finish month, so the two month buckets
+    # below are literal while still proving the list reaches the current month.
+    _pin_clock(monkeypatch, datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc))
 
     _create_book(client, title="UTC fallback", reading_status="read",
                  page_count=111, date_finished="2026-05-01T00:30:00Z")
@@ -261,17 +343,8 @@ def test_statistics_invalid_timezone_falls_back_to_utc(client: Any, session: Ses
     resp = client.get("/api/statistics")
     assert resp.status_code == 200
     data = resp.json()
-    now = datetime.now(timezone.utc)
-    expected_months = []
-    year, month = 2026, 5
-    while (year < now.year) or (year == now.year and month <= now.month):
-        expected_months.append(f"{year:04d}-{month:02d}")
-        month += 1
-        if month > 12:
-            month = 1
-            year += 1
     assert data["books_finished_per_month"] == [
-        {"month": m, "count": 1 if m == "2026-05" else 0} for m in expected_months
+        {"month": "2026-05", "count": 1}, {"month": "2026-06", "count": 0},
     ]
 
 
@@ -320,8 +393,12 @@ def test_pages_per_day_skips_inverted_date_range(client: Any, session: Session) 
     assert len(data) == 0
 
 
-def test_statistics_books_spanning_multiple_years(client: Any) -> None:
+def test_statistics_books_spanning_multiple_years(client: Any, monkeypatch: MonkeyPatch) -> None:
     """Books finished across year boundaries should trigger month/year rollover logic."""
+    # Pinned to mid January 2027 so the expected month list is a literal that spans
+    # two year boundaries (2025-12 to 2026-01 in the data, and 2026-12 to 2027-01 in
+    # the trailing run of empty buckets up to the current month).
+    _pin_clock(monkeypatch, datetime(2027, 1, 15, 12, 0, tzinfo=timezone.utc))
     _create_book(client, title="Dec Book", reading_status="read",
                  page_count=100, date_finished="2025-12-15T10:00:00Z")
     _create_book(client, title="Jan Book", reading_status="read",
@@ -330,21 +407,15 @@ def test_statistics_books_spanning_multiple_years(client: Any) -> None:
     resp = client.get("/api/statistics")
     assert resp.status_code == 200
     data = resp.json()
-    now = datetime.now(timezone.utc)
-    expected_months = []
-    year, month = 2025, 12
-    while (year < now.year) or (year == now.year and month <= now.month):
-        expected_months.append(f"{year:04d}-{month:02d}")
-        month += 1
-        if month > 12:
-            month = 1
-            year += 1
-    assert data["books_finished_per_month"] == [
-        {"month": m, "count": 1 if m in ("2025-12", "2026-01") else 0} for m in expected_months
+    months_through_current = [
+        "2025-12", "2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06",
+        "2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12", "2027-01",
     ]
-    expected_years = list(range(2025, now.year + 1))
+    assert data["books_finished_per_month"] == [
+        {"month": m, "count": 1 if m in ("2025-12", "2026-01") else 0} for m in months_through_current
+    ]
     assert data["books_finished_per_year"] == [
-        {"year": y, "count": 1 if y == 2025 else 1 if y == 2026 else 0} for y in expected_years
+        {"year": 2025, "count": 1}, {"year": 2026, "count": 1}, {"year": 2027, "count": 0},
     ]
 
 
@@ -717,21 +788,38 @@ def test_statistics_top_and_worst_rated_books(client: Any) -> None:
     assert [b["title"] for b in data["worst_rated_books"]] == ["Bad", "Okay", "Good", "Best"]
 
 
-def test_statistics_range_filters_finished_books(client: Any) -> None:
-    now = datetime.now(timezone.utc)
+def test_statistics_range_filters_finished_books(client: Any, monkeypatch: MonkeyPatch) -> None:
+    # The "this_year" window is [start of the current year, now] in the user's zone
+    # (app/services/statistics.py:593 takes the now, :148 turns it into the end of the
+    # window and :150 into the start), and the settings fixture leaves timezone at the
+    # model default "UTC" (app/models.py:351), so UTC anchors match the server window.
+    # A plain day offset from "now" leaves that window during the first days of
+    # January, which is how this test broke in CI, so both seed dates are anchored to
+    # the window instead: the day before the start of the year is always outside it,
+    # and the midpoint between that start and the instant is inside it. The clock is
+    # pinned mid-year, so the midpoint sits strictly inside the window and the test
+    # does not lean on the window filter's inclusive lower bound at
+    # app/services/statistics.py:746. app.time_utils is pinned too because both books
+    # are seeded through the API and request-time validation compares their dates with
+    # utcnow (app/routers/books.py:106), so an unpinned validation clock can reject the
+    # 2027 finish date as a future date.
+    now = datetime(2027, 6, 15, 12, 0, tzinfo=timezone.utc)
+    _pin_clock(monkeypatch, now, _STATISTICS_CLOCK_MODULES + ("app.time_utils",))
+    year_start = datetime(now.year, 1, 1, tzinfo=timezone.utc)
+    inside_finished = year_start + (now - year_start) / 2
     _create_book(
         client,
         title="Outside",
         reading_status="read",
-        date_started=f"{now.year - 1}-01-01T10:00:00+00:00",
-        date_finished=f"{now.year - 1}-01-02T10:00:00+00:00",
+        date_started=(year_start - timedelta(days=2)).isoformat(),
+        date_finished=(year_start - timedelta(days=1)).isoformat(),
     )
     _create_book(
         client,
         title="Inside",
         reading_status="read",
-        date_started=(now - timedelta(days=5)).isoformat(),
-        date_finished=(now - timedelta(days=2)).isoformat(),
+        date_started=year_start.isoformat(),
+        date_finished=inside_finished.isoformat(),
     )
 
     response = client.get("/api/statistics?range=this_year")

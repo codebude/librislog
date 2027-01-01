@@ -22,20 +22,23 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
 from app.config import settings
-from app.models import AcquisitionStatus, Book, Medium, ReadingProgress, ReadingSession, ReadingStatus, User, normalize_medium_key, normalize_rating
+from app.models import AcquisitionStatus, Book, Medium, ReadingProgress, ReadingSession, ReadingStatus, SERIES_MAX_LENGTH, User, normalize_medium_key, normalize_rating
 from app.schemas import ImportFieldConfig
 from app.services.reading_sessions import create_initial_session
 
 logger = logging.getLogger(__name__)
 from app.time_utils import utcnow
 from app.services.authors import parse_authors, sync_book_authors
-from app.services.cover_storage import download_cover
+from app.services.cover_import import SafeRedirectClient, classify_cover_url
+from app.services.cover_storage import CoverRefusal, attempt_cover_download
 from app.services.tags import sync_book_tags
 from app.services.isbn_utils import normalize_isbn
 
 BOOK_IMPORT_FIELDS: list[str] = [
     "title",
     "subtitle",
+    "series",
+    "volume_number",
     "authors",
     "isbn",
     "publisher",
@@ -61,6 +64,10 @@ _ALIASES: dict[str, str] = {
     "name": "title",
     "subtitle": "subtitle",
     "book subtitle": "subtitle",
+    "series": "series",
+    "volume": "volume_number",
+    "volume number": "volume_number",
+    "tome": "volume_number",
     "author": "authors",
     "authors": "authors",
     "author name": "authors",
@@ -122,6 +129,95 @@ def _format_value_error(field: str, expected: str, value: object, hint: str | No
     if hint:
         return f"{message} Hint: {hint}."
     return message
+
+
+#: Upper bound on the cover warnings the completion event carries. An import
+#: file can name a refused cover on every row, and the completion payload is
+#: built in one piece and parsed by the browser in one go, so the list is capped
+#: and the number of entries left out is reported separately. The cap is pinned
+#: by ``test_cover_warning_collector_default_cap_is_fifty``; the frontend renders
+#: whatever arrives and adds the omitted count to its own total.
+MAX_COVER_WARNINGS: int = 50
+
+
+class CoverWarningCollector:
+    """Bounded collection of cover refusals for one import run.
+
+    A refused cover is not a failed row: the book is imported and only its
+    cover is missing, so refusals are counted and reported apart from
+    ``failed``. The entries are deliberately narrow.
+
+    Security note: ``url`` is the value read out of the user's own file, echoed
+    back to the browser that submitted it. Nothing learned during the attempt is
+    ever added: no redirect target, no resolved address, no response header. A
+    public host that redirects into a private network is reported as
+    :attr:`CoverRefusal.REDIRECT_REFUSED` and the hop it pointed at stays in the
+    server log, where the request originated, and never travels back.
+    """
+
+    #: Longest cover URL that reaches the wire, ellipsis included. Cell values are
+    #: unbounded, the payload is not, so the bound is on the reported string rather
+    #: than on the retained prefix.
+    _MAX_URL_CHARS: int = 300
+
+    #: Marks a truncated value, and is counted against :attr:`_MAX_URL_CHARS`.
+    _TRUNCATION_MARK: str = "..."
+
+    def __init__(self, limit: int = MAX_COVER_WARNINGS) -> None:
+        self._limit = limit
+        self._entries: list[dict[str, object]] = []
+        self._omitted = 0
+
+    def add(self, row: int, url: str, reason: CoverRefusal) -> None:
+        """Record that row *row* lost its cover to *reason*.
+
+        Args:
+            row: One-based row number, as shown everywhere else in the import.
+            url: The cover value the user submitted for that row, reported through
+                :meth:`_reported_url`.
+            reason: Category of the refusal, never a description of the response.
+        """
+        if len(self._entries) >= self._limit:
+            self._omitted += 1
+            return
+        self._entries.append({"row": row, "reason": reason.value, "url": self._reported_url(url)})
+
+    @classmethod
+    def _reported_url(cls, url: str) -> str:
+        """Return *url* as reported, cut to at most :attr:`_MAX_URL_CHARS` characters.
+
+        The cut keeps the leading :attr:`_MAX_URL_CHARS` minus the length of
+        :attr:`_TRUNCATION_MARK` characters and marks it with the ellipsis, so the
+        reported string itself never exceeds the bound and a reader can tell a
+        shortened value from a complete one.
+        """
+        if len(url) <= cls._MAX_URL_CHARS:
+            return url
+        keep = cls._MAX_URL_CHARS - len(cls._TRUNCATION_MARK)
+        return f"{url[:keep]}{cls._TRUNCATION_MARK}"
+
+    @property
+    def entries(self) -> list[dict[str, object]]:
+        """The warnings to report, at most ``limit`` of them."""
+        return self._entries
+
+    @property
+    def omitted(self) -> int:
+        """How many refusals the capped list leaves out."""
+        return self._omitted
+
+    @property
+    def count(self) -> int:
+        """Total number of refused covers, capped list not withstanding."""
+        return len(self._entries) + self._omitted
+
+    def as_event_fields(self) -> dict[str, object]:
+        """Render the collection as fields of the ``complete`` event."""
+        return {
+            "covers_skipped": self.count,
+            "cover_warnings": self._entries,
+            "cover_warnings_omitted": self._omitted,
+        }
 
 
 def compute_schema_fingerprint(source_fields: list[str]) -> str:
@@ -399,6 +495,90 @@ def _parse_int(value: object, field: str) -> int | None:
         )
 
 
+def _parse_volume_number(value: object) -> int | None:
+    """Parse an optional series volume number from an import row.
+
+    The digits come from ``_parse_int``, so a decimal or a cell that is not a
+    number fails the row with the message a page count already gives. What is
+    added here is the owner's ruling on D8: a volume number is zero or higher.
+    The API refuses a negative one outright, and an import is the other way a
+    book comes into being, so refusing it here is what keeps that promise true of
+    every stored row rather than only of the rows typed into a form.
+
+    There is deliberately no size cap here, unlike the metadata-source readers in
+    ``book_import.py``, which refuse a digit run of more than nine characters. A
+    CSV or JSON cell is a number the person writing the file chose for this
+    column, the same kind of field a page count is, while a source's series
+    position is free text where a stray date or identifier drifts in. The two
+    readers therefore disagree about an obviously-not-a-volume number on purpose:
+    the file says what it says, and the bound that still applies to both is the
+    column's own type.
+    """
+    parsed = _parse_int(value, "volume_number")
+    if parsed is not None and parsed < 0:
+        raise ValueError(
+            _format_value_error(
+                field="volume_number",
+                expected="a whole number of zero or higher",
+                value=value,
+                hint="A volume number cannot be negative",
+            )
+        )
+    return parsed
+
+
+def _parse_series(value: object) -> str | None:
+    """Parse an optional series name from an import row, trimmed and bounded.
+
+    Trimmed here because an import writes the model directly, past the schema
+    validator that strips a name typed into the drawer or the API. Without it an
+    exported name that picked up a stray space would come back as a second,
+    slightly different series.
+
+    Refused with ``ValueError``, which fails the row the way an unreadable year
+    does: a value that is not text at all, which today means a JSON array (the
+    ``authors`` and ``tags`` targets take arrays, a series cannot hold one), an
+    object, or a set; and a name longer than the column. The import path writes the
+    model without a request schema in front of it, so this is where the bound every
+    other write path enforces has to live; without it a longer name passes the
+    simulation and the preview and only fails against the database, in the middle of
+    the write.
+
+    A scalar that is not text is not refused here, because it never arrives as one:
+    ``_mapped_row`` renders every non-container value with ``str`` on the way in, so
+    a JSON row whose series cell holds the number ``42`` stores the name ``"42"``.
+    That coercion is a decision rather than an oversight. A CSV cell is a string
+    whatever the exporter meant by it, and a number standing in a series column is
+    nearer a name than a container, so rewriting it to nothing would lose the only
+    thing the row says about where the book sits.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            _format_value_error(
+                field="series",
+                expected="a series name",
+                value=value,
+                hint="A series holds one name, not a list, object, or set",
+            )
+        )
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > SERIES_MAX_LENGTH:
+        # The length is reported instead of the name: echoing a 300 character
+        # value into a row error would bury the message that explains it.
+        raise ValueError(
+            _format_value_error(
+                field="series",
+                expected=f"a series name of at most {SERIES_MAX_LENGTH} characters",
+                value=f"{len(text)} characters",
+            )
+        )
+    return text
+
+
 def _parse_rating(value: object) -> Decimal | None:
     """Parse a rating value (integer or decimal), raising on failure.
 
@@ -608,6 +788,14 @@ def _mapped_row(
             # Like authors, transforms are skipped for array values.
             mapped[target] = value
             continue
+        if target == "series" and isinstance(value, (list, tuple, set, dict)):
+            # Kept as it arrived so _parse_series can refuse it. Reaching the
+            # blanket str() below would turn a JSON array into the series name
+            # "['Dune', 'The Navigator']", which is a shelving mistake written to
+            # the database. The array targets above (authors, tags) are the only
+            # ones a list is meaningful for.
+            mapped[target] = value
+            continue
         value_str = "" if value is None else str(value)
         if target in transform_cache:
             from app.services.transform_engine import TransformExecutionError, execute_transform
@@ -696,6 +884,8 @@ def validate_import(
 
     transform_cache = _build_transform_cache(mapping)
 
+    cover_safety_cache: dict[str, bool] = {}
+
     for idx, row in enumerate(rows, start=1):
         row_data = _mapped_row(row, mapping, transform_cache, {"row": idx, "total": len(rows)}, errors)
         title_value = row_data.get("title")
@@ -707,9 +897,24 @@ def validate_import(
         cover_raw = row_data.get("cover_url")
         if cover_raw:
             cover_val = str(cover_raw).strip()
-            if not (cover_val.startswith("http://") or cover_val.startswith("https://")):
+            # Warn here, before anything is fetched, so a file whose covers point
+            # at an internal host can be fixed instead of importing with covers
+            # quietly missing. Same classification the import itself uses, so the
+            # two can never disagree about which rows lose a cover.
+            refusal = classify_cover_url(cover_val, cover_safety_cache)
+            if refusal is CoverRefusal.UNSUPPORTED_SCHEME:
                 warnings.append(
                     f"Row {idx}: cover_url must be an HTTP(S) URL to an image; non-URL values will be ignored"
+                )
+            elif refusal is CoverRefusal.UNSAFE_ADDRESS:
+                warnings.append(
+                    f"Row {idx}: cover_url points at a private, internal, or unresolvable address; "
+                    "this server will not request it and the cover will be skipped"
+                )
+            elif refusal is CoverRefusal.UNENCODABLE_URL:
+                warnings.append(
+                    f"Row {idx}: cover_url contains characters that cannot be handled; "
+                    "the cover will be skipped"
                 )
 
         try:
@@ -718,6 +923,8 @@ def validate_import(
                 warnings.append(f"Row {idx}: rating out of range, will be ignored")
             _parse_year(row_data.get("published_year"), "published_year")
             _parse_int(row_data.get("page_count"), "page_count")
+            _parse_volume_number(row_data.get("volume_number"))
+            _parse_series(row_data.get("series"))
             reading_status = _parse_reading_status(row_data.get("reading_status"))
             if require_acquisition_status:
                 _parse_acquisition_status(row_data.get("acquisition_status"))
@@ -821,6 +1028,7 @@ def preview_import(
 
     transform_cache = _build_transform_cache(mapping)
     preview_rows: list[dict] = []
+    cover_safety_cache: dict[str, bool] = {}
 
     for idx, row in enumerate(rows[:limit], start=1):
         row_errors: list[str] = []
@@ -833,6 +1041,26 @@ def preview_import(
         if not title:
             row_errors.append("Missing required field 'title'")
 
+        cover_raw = row_data.get("cover_url")
+        if cover_raw:
+            cover_val = str(cover_raw).strip()
+            # Same pre-flight check the simulation and the import itself run, so
+            # a cover that will be skipped is visible on the row that causes it.
+            refusal = classify_cover_url(cover_val, cover_safety_cache)
+            if refusal is CoverRefusal.UNSUPPORTED_SCHEME:
+                row_warnings.append(
+                    "cover_url must be an HTTP(S) URL to an image; non-URL values will be ignored"
+                )
+            elif refusal is CoverRefusal.UNSAFE_ADDRESS:
+                row_warnings.append(
+                    "cover_url points at a private, internal, or unresolvable address; "
+                    "this server will not request it and the cover will be skipped"
+                )
+            elif refusal is CoverRefusal.UNENCODABLE_URL:
+                row_warnings.append(
+                    "cover_url contains characters that cannot be handled; the cover will be skipped"
+                )
+
         reading_status: ReadingStatus | None = None
         try:
             rating = _parse_rating(row_data.get("rating"))
@@ -840,6 +1068,8 @@ def preview_import(
                 row_warnings.append("Rating out of range, will be ignored")
             _parse_year(row_data.get("published_year"), "published_year")
             _parse_int(row_data.get("page_count"), "page_count")
+            _parse_volume_number(row_data.get("volume_number"))
+            _parse_series(row_data.get("series"))
             reading_status = _parse_reading_status(row_data.get("reading_status"))
             if require_acquisition_status:
                 _parse_acquisition_status(row_data.get("acquisition_status"))
@@ -931,6 +1161,8 @@ async def execute_import(
     imported = 0
     failed = 0
     failures: list[dict] = []
+    cover_warnings = CoverWarningCollector(MAX_COVER_WARNINGS)
+    cover_safety_cache: dict[str, bool] = {}
 
     yield {"event": "start", "total_rows": total}
 
@@ -945,7 +1177,10 @@ async def execute_import(
 
     transform_cache = _build_transform_cache(mapping)
 
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        # Row cover URLs come straight from user mapping data, so redirects are
+        # re-validated per hop instead of being followed blindly by httpx.
+        fetcher = SafeRedirectClient(client)
         for idx, row in enumerate(rows, start=1):
             try:
                 row_transform_errors: list[str] = []
@@ -1012,15 +1247,41 @@ async def execute_import(
                 raw_cover = row_data.get("cover_url")
                 if raw_cover:
                     cover_candidate = str(raw_cover).strip()
-                    if cover_candidate.startswith("http://") or cover_candidate.startswith("https://"):
-                        filename = await download_cover(cover_candidate, settings.covers_dir, client, user.id)
-                        if filename:
-                            cover_url = f"/api/covers/{filename}"
+                    # Cover URLs are untrusted input: require an http(s) scheme
+                    # and reject targets that resolve to a loopback, private,
+                    # link-local, or otherwise restricted address. A refused or
+                    # unfetchable cover only loses that row's cover, it never
+                    # fails the row or aborts the import. The refusal is recorded
+                    # as a category, and the URL echoed back is the one read out
+                    # of this row, never one learned from a response.
+                    refusal = classify_cover_url(cover_candidate, cover_safety_cache)
+                    if refusal is not None:
+                        logger.warning(
+                            "Skipping cover URL refused before it was requested (%s): %s",
+                            refusal.value,
+                            cover_candidate,
+                        )
+                        cover_warnings.add(idx, cover_candidate, refusal)
+                    else:
+                        outcome = await attempt_cover_download(
+                            cover_candidate, settings.covers_dir, fetcher, user.id
+                        )
+                        if outcome.stored:
+                            cover_url = f"/api/covers/{outcome.filename}"
+                        elif outcome.reason is not None:
+                            logger.warning(
+                                "Skipping cover URL that could not be downloaded (%s): %s",
+                                outcome.reason.value,
+                                cover_candidate,
+                            )
+                            cover_warnings.add(idx, cover_candidate, outcome.reason)
 
                 page_count = _parse_int(row_data.get("page_count"), "page_count")
                 book = Book(
                     title=title,
                     subtitle=None if row_data.get("subtitle") in (None, "") else str(row_data.get("subtitle")),
+                    series=_parse_series(row_data.get("series")),
+                    volume_number=_parse_volume_number(row_data.get("volume_number")),
                     isbn=None if row_data.get("isbn") in (None, "") else str(row_data.get("isbn")),
                     cover_url=cover_url,
                     publisher=None if row_data.get("publisher") in (None, "") else str(row_data.get("publisher")),
@@ -1102,6 +1363,7 @@ async def execute_import(
         "imported": imported,
         "failed": failed,
         "failures": failures,
+        **cover_warnings.as_event_fields(),
     }
 
 

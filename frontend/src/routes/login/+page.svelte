@@ -6,6 +6,7 @@
 	import { currentUser, csrfToken } from '#lib/stores/auth.js';
 	import { _, locale, setLocale, SUPPORTED_LOCALES, type AppLocale } from '#lib/i18n/index.js';
 	import { setTimezone, detectTimezone } from '#lib/stores/timezone.js';
+	import { captureUserSettingsToken, commitUserSettings } from '#lib/stores/userSettings.js';
 	import { shouldAutoRedirectToOidc } from '#lib/utils/oidcRedirect.js';
 	import {
 		setThemeMode, setCustomTheme, applyThemeToDocument, saveThemeToStorage,
@@ -75,6 +76,7 @@
 		error = '';
 		loading = true;
 		try {
+			const settingsToken = captureUserSettingsToken();
 			const result = await api.auth.login({ email, password });
 			currentUser.set(result.user);
 			const csrf = await api.auth.csrf();
@@ -91,7 +93,8 @@
 				update.timezone = detected;
 				update.timezone_configured = false;
 			}
-			await api.profile.updateSettings(update);
+			const updatedSettings = await api.profile.updateSettings(update);
+			commitUserSettings(settingsToken, updatedSettings);
 			setTimezone(timezoneConfigured ? settings.timezone : detected);
 
 			if (settings.theme) {

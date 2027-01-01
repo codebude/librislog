@@ -10,13 +10,25 @@ export interface SeedBook {
 	author: string;
 	authors?: string[];
 	isbn?: string;
-	page_count?: number;
+	/**
+	 * Required by `BookCreate`: omitting it makes `POST /api/books` answer 422.
+	 * The app stores 0 for "page count not known", so seed a 0 to create a book
+	 * that is missing its page count.
+	 */
+	page_count: number;
 	reading_status: 'want_to_read' | 'currently_reading' | 'read' | 'did_not_finish';
 	rating?: number;
 	tags?: string;
 	date_started?: string;
 	date_finished?: string;
 	acquisition_status?: 'owned' | 'borrowed' | 'digital_access' | 'to_acquire' | 'not_owned_anymore';
+	/** Fields the metadata lookup can fill; seeded to test the diffing rules. */
+	subtitle?: string;
+	blurb?: string;
+	publisher?: string;
+	published_year?: number;
+	language?: string;
+	cover_url?: string;
 }
 
 export const SEED_BOOKS: SeedBook[] = [

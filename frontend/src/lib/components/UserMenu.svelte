@@ -2,6 +2,7 @@
 	import { goto } from '$app/navigation';
 	import { api } from '#lib/api.js';
 	import { broadcastLogout, currentUser, csrfToken } from '#lib/stores/auth.js';
+	import { clearUserSettings } from '#lib/stores/userSettings.js';
 	import type { UpdateInfo } from '#lib/stores/updateCheck.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { cycleTheme, applyThemeToDocument, saveThemeToStorage, getThemeMode, getThemeIcon, getCustomTheme, getThemeVersion, themeLabel as formatThemeLabel, clearRestorePoint } from '#lib/stores/theme.js';
@@ -45,6 +46,7 @@
 		}
 		currentUser.set(null);
 		csrfToken.set(null);
+		clearUserSettings();
 		broadcastLogout();
 		open = false;
 		await goto('/login');

@@ -1,7 +1,8 @@
 <script lang="ts">
 	import type { BasketItem } from '#lib/types.js';
 	import { _ } from '#lib/i18n/index.js';
-	import { X, ShoppingBasket } from '@lucide/svelte';
+	import { MEDIUM_OPTIONS } from '#lib/constants.js';
+	import { X, ShoppingBasket, TriangleAlert } from '@lucide/svelte';
 	import { formatAuthors } from '#lib/utils/authors.js';
 
 	let {
@@ -16,30 +17,20 @@
 		onImport: () => void;
 	} = $props();
 
+	// Possession values are i18n key suffixes, so this badge builds its key by
+	// hand; mediumLabel below has to go through MEDIUM_OPTIONS because medium
+	// values are display strings. Do not copy that lookup here or bring back a
+	// switch over the enum.
 	function acquisitionLabel(status: string): string {
 		return $_(`acquisition.${status}` as never) as unknown as string;
 	}
 
 	function mediumLabel(medium: string | null): string | null {
 		if (!medium) return null;
-		return $_(`medium.${mediumToKey(medium)}` as never) as unknown as string;
-	}
-
-	function mediumToKey(medium: string): string {
-		switch (medium) {
-			case 'Print':
-				return 'print';
-			case 'eBook':
-				return 'ebook';
-			case 'Audiobook':
-				return 'audiobook';
-			case 'Comic / Graphic Novel':
-				return 'comic_graphic_novel';
-			case 'Magazine / Newspaper':
-				return 'magazine_newspaper';
-			default:
-				return 'print';
-		}
+		// Look the label key up in the shared medium option table; an unknown
+		// value falls back to being shown as-is instead of a guessed label.
+		const option = MEDIUM_OPTIONS.find((opt) => opt.value === medium);
+		return option ? ($_(option.labelKey) as unknown as string) : medium;
 	}
 </script>
 
@@ -76,6 +67,9 @@
 							<span class="badge badge-ghost badge-xs">{acquisitionLabel(item.acquisitionStatus)}</span>
 							{#if item.medium}
 								<span class="badge badge-ghost badge-xs">{mediumLabel(item.medium)}</span>
+							{/if}
+							{#if item.possiblyAlreadyImported}
+								<span class="badge badge-warning badge-outline badge-xs h-auto gap-1"><TriangleAlert class="w-3 h-3 shrink-0" />{$_('import.possiblyAlreadyImported')}</span>
 							{/if}
 						</div>
 					</div>

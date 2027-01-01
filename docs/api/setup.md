@@ -23,6 +23,8 @@ This creates the first admin user and stores a session cookie in `/tmp/librislog
 
 > This endpoint is only available when no admin exists. Once an admin is created, subsequent calls return `403 Forbidden`.
 
+<span id="creating-an-api-key"></span>
+
 ## 3. Create an API Key
 
 ```bash

@@ -5,6 +5,7 @@ HTTP calls are intercepted with monkeypatch — no real network requests are mad
 All test functions are modular (no classes).
 """
 
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -13,14 +14,18 @@ import pytest
 import httpx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from pytest import MonkeyPatch
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.models import SERIES_MAX_LENGTH
 from app.routers import import_ as import_router
 from app.schemas import BookImportCandidate
 from app.services import book_import
+from app.services import cover_import
+from app.services.cover_import import MAX_REDIRECT_HOPS
 
 
 @pytest.fixture(autouse=True)
@@ -574,6 +579,11 @@ def test_import_book_creates_entry(client: TestClient) -> None:
     payload = {
         "candidate": {
             "title": "Dune",
+            # The subtitle is the one field Open Library only reports when the search
+            # asked for it, so this is the round trip that proves an imported
+            # candidate's subtitle is stored on the book rather than dropped at the
+            # candidate.
+            "subtitle": "A Novel",
             "author": "Frank Herbert",
             "isbn": "9780441013593",
             "cover_url": "https://covers.openlibrary.org/b/id/11481354-M.jpg",
@@ -582,6 +592,11 @@ def test_import_book_creates_entry(client: TestClient) -> None:
             "page_count": 412,
             "language": "EN",
             "tags": "Science Fiction",
+            # The two series fields are the pair a source mapper can now fill, so
+            # this is the round trip that proves an imported candidate's series
+            # and volume reach the book instead of stopping at the candidate.
+            "series": "Earthsea",
+            "volume_number": 1,
             "source": "open_library",
         },
         "reading_status": "want_to_read",
@@ -590,10 +605,100 @@ def test_import_book_creates_entry(client: TestClient) -> None:
     assert resp.status_code == 201
     data = resp.json()
     assert data["title"] == "Dune"
+    assert data["subtitle"] == "A Novel"
     assert data["isbn"] == "9780441013593"
     assert data["language"] == "EN"
+    assert data["series"] == "Earthsea"
+    assert data["volume_number"] == 1
     assert data["reading_status"] == "want_to_read"
     assert data["id"] is not None
+
+
+def test_import_candidate_series_is_trimmed_before_the_length_cap() -> None:
+    """A candidate's series follows the same rule as a typed one (plan 93 D12).
+
+    Trimming runs before ``max_length``, so a padded name is stored trimmed and a
+    name that only exceeds the limit because of its padding is accepted. A
+    whitespace-only name is no name at all, and a name over the limit still is
+    refused.
+    """
+    assert BookImportCandidate(title="T", source="open_library", series="  Dune  ").series == "Dune"
+    assert BookImportCandidate(title="T", source="open_library", series=" \t ").series is None
+    padded = "  " + "x" * SERIES_MAX_LENGTH + "  "
+    candidate = BookImportCandidate(title="T", source="open_library", series=padded)
+    assert candidate.series == "x" * SERIES_MAX_LENGTH
+    with pytest.raises(ValidationError):
+        BookImportCandidate(title="T", source="open_library", series="x" * (SERIES_MAX_LENGTH + 1))
+
+
+def test_import_candidate_refuses_boolean_volume_number() -> None:
+    """``True`` is not volume 1: the candidate refuses a boolean outright."""
+    for boolean in (True, False):
+        with pytest.raises(ValidationError):
+            BookImportCandidate(title="T", source="open_library", volume_number=boolean)
+
+
+def test_import_book_stores_trimmed_series(client: TestClient) -> None:
+    """The padding a source or a client sent is gone before the book is written."""
+    payload = {
+        "candidate": {
+            "title": "Padded Series",
+            "author": "Author",
+            "page_count": 100,
+            "series": "  The Padded Saga  ",
+            "volume_number": 2,
+            "source": "open_library",
+        },
+        "reading_status": "want_to_read",
+    }
+    resp = client.post("/api/import", json=payload)
+    assert resp.status_code == 201
+    assert resp.json()["series"] == "The Padded Saga"
+    assert resp.json()["volume_number"] == 2
+
+
+def test_import_book_stores_volume_number_zero(client: TestClient) -> None:
+    """Volume 0 is a value (D8), so an import that carries one stores 0, not null.
+
+    The guard this pins is any ``... or None`` style collapse on the way from the
+    candidate to the book: a falsy-but-real volume disappearing there leaves a book
+    with no place in its series, which is indistinguishable from never having had
+    one.
+    """
+    payload = {
+        "candidate": {
+            "title": "Volume Zero",
+            "author": "Author",
+            "page_count": 100,
+            "series": "Starts at Zero",
+            "volume_number": 0,
+            "source": "open_library",
+        },
+        "reading_status": "want_to_read",
+    }
+    resp = client.post("/api/import", json=payload)
+    assert resp.status_code == 201
+    assert resp.json()["volume_number"] == 0
+    fetched = client.get(f"/api/books/{resp.json()['id']}")
+    assert fetched.json()["volume_number"] == 0
+    assert fetched.json()["series"] == "Starts at Zero"
+
+
+def test_import_book_rejects_boolean_volume_number_with_422(client: TestClient) -> None:
+    """The route that made a boolean reachable answers 422 rather than storing 1."""
+    payload = {
+        "candidate": {
+            "title": "Boolean Volume",
+            "author": "Author",
+            "page_count": 100,
+            "volume_number": True,
+            "source": "open_library",
+        },
+        "reading_status": "want_to_read",
+    }
+    resp = client.post("/api/import", json=payload)
+    assert resp.status_code == 422
+    assert any("volume_number" in str(item.get("loc", "")) for item in resp.json()["detail"])
 
 
 def test_import_book_duplicate_isbn_returns_409(client: TestClient) -> None:
@@ -874,8 +979,9 @@ _IMAGE_HEADERS = {"content-type": "image/jpeg", "content-length": "50000"}
 
 
 @pytest.mark.anyio
-async def test_best_cover_prefers_large_over_thumbnail() -> None:
+async def test_best_cover_prefers_large_over_thumbnail(monkeypatch: MonkeyPatch) -> None:
     """When the volume record has a 'large' URL and it validates, use it."""
+    _resolve_every_host_publicly(monkeypatch)
     volume_resp = _FakeResponse(200, body={
         "volumeInfo": {
             "imageLinks": {
@@ -895,8 +1001,9 @@ async def test_best_cover_prefers_large_over_thumbnail() -> None:
 
 
 @pytest.mark.anyio
-async def test_best_cover_falls_back_when_large_too_small() -> None:
+async def test_best_cover_falls_back_when_large_too_small(monkeypatch: MonkeyPatch) -> None:
     """If the large URL returns a tiny file (placeholder), fall back to medium."""
+    _resolve_every_host_publicly(monkeypatch)
     volume_resp = _FakeResponse(200, body={
         "volumeInfo": {
             "imageLinks": {
@@ -917,8 +1024,9 @@ async def test_best_cover_falls_back_when_large_too_small() -> None:
 
 
 @pytest.mark.anyio
-async def test_best_cover_falls_back_when_large_not_image() -> None:
+async def test_best_cover_falls_back_when_large_not_image(monkeypatch: MonkeyPatch) -> None:
     """If the large URL returns non-image content-type (book page), skip it."""
+    _resolve_every_host_publicly(monkeypatch)
     volume_resp = _FakeResponse(200, body={
         "volumeInfo": {
             "imageLinks": {
@@ -939,8 +1047,9 @@ async def test_best_cover_falls_back_when_large_not_image() -> None:
 
 
 @pytest.mark.anyio
-async def test_best_cover_uses_fallback_when_volume_fetch_fails() -> None:
+async def test_best_cover_uses_fallback_when_volume_fetch_fails(monkeypatch: MonkeyPatch) -> None:
     """If the volume GET fails, fall back to the search-result thumbnail."""
+    _resolve_every_host_publicly(monkeypatch)
     fake_client = _FakeClient(
         get_map={},  # volume fetch → 404
         head_map={
@@ -952,8 +1061,9 @@ async def test_best_cover_uses_fallback_when_volume_fetch_fails() -> None:
 
 
 @pytest.mark.anyio
-async def test_best_cover_upgrades_http_to_https() -> None:
+async def test_best_cover_upgrades_http_to_https(monkeypatch: MonkeyPatch) -> None:
     """http:// URLs are upgraded to https:// before being returned."""
+    _resolve_every_host_publicly(monkeypatch)
     http_thumb = "http://books.google.com/thumbnail.jpg"
     volume_resp = _FakeResponse(200, body={"volumeInfo": {"imageLinks": {}}})
     fake_client = _FakeClient(
@@ -1074,6 +1184,357 @@ def test_import_book_no_cover_url_skips_download(client: TestClient, monkeypatch
     assert called == [], "download_cover should not be called when cover_url is None"
 
 
+# ── import_book redirect revalidation (SSRF) ─────────────────────────────────
+
+#: Redirect status codes a fake server may answer with.
+_FAKE_REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+
+#: A public address every hostname resolves to in these tests, so no DNS is used.
+_PUBLIC_IP: str = "93.184.216.34"
+
+#: The cover URL of the import candidate used by the tests below.
+_CANDIDATE_COVER_URL: str = "https://covers.example.com/cover.jpg"
+
+#: Body of the fake image response, large enough to pass the cover size check.
+_COVER_BODY: bytes = b"X" * 10_000
+
+_COVER_HEADERS: dict[str, str] = {"content-type": "image/jpeg"}
+
+
+class _FakeRedirectResponse:
+    """Minimal httpx response stub for redirect-chain tests."""
+
+    def __init__(self, status_code: int = 200, headers: dict[str, str] | None = None, body: bytes = b"") -> None:
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.content = body
+        self.is_success = 200 <= status_code < 300
+
+    def raise_for_status(self) -> None:
+        if not self.is_success:
+            raise httpx.HTTPStatusError(
+                "error",
+                request=None,  # ty: ignore[invalid-argument-type]
+                response=self,  # ty: ignore[invalid-argument-type]
+            )
+
+
+class _FakeRedirectClient:
+    """Fake ``httpx.AsyncClient`` that records requests and serves route tables.
+
+    Mirrors the client used by ``tests/test_cover_import.py``: it honours the
+    ``follow_redirects`` flag it is constructed with, so a client built with
+    ``follow_redirects=True`` would fetch a restricted redirect target on its
+    own. The restricted-target tests below then record that hop in
+    ``requested`` and fail, which keeps this module honest if the router ever
+    hands redirect handling back to httpx.
+    """
+
+    def __init__(self, routes: dict[str, _FakeRedirectResponse]) -> None:
+        self._routes = routes
+        self.requested: list[str] = []
+        self.follow_redirects = False
+
+    async def __aenter__(self) -> "_FakeRedirectClient":
+        return self
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        return None
+
+    async def get(self, url: str, **_kwargs: Any) -> _FakeRedirectResponse:
+        current = url
+        while True:
+            self.requested.append(current)
+            response = self._routes.get(current, _FakeRedirectResponse(404, {}, b""))
+            location = response.headers.get("location")
+            if not (
+                self.follow_redirects
+                and location
+                and response.status_code in _FAKE_REDIRECT_STATUSES
+            ):
+                return response
+            current = _join_like_production(current, str(location))
+
+
+def _join_like_production(base: str, location: str) -> str:
+    """Resolve *location* against *base* the way ``_resolve_redirect`` does.
+
+    Uses ``httpx.URL.join`` rather than ``urllib.parse.urljoin`` so the fake
+    exercises the same relative-redirect resolution as the code under test.
+    """
+    target = httpx.URL(location)
+    if target.is_relative_url:
+        target = httpx.URL(base).join(target)
+    return str(target)
+
+
+def _chain(hops: int) -> tuple[dict[str, _FakeRedirectResponse], list[str]]:
+    """Build a redirect chain of *hops* redirects that ends in an image response."""
+    urls = [f"https://covers.example.com/cover-{index}.jpg" for index in range(hops + 1)]
+    routes = {url: _redirect(urls[i + 1]) for i, url in enumerate(urls[:-1])}
+    routes[urls[-1]] = _image()
+    return routes, urls
+
+
+def _install_fake_client(monkeypatch: MonkeyPatch, client: _FakeRedirectClient) -> dict[str, Any]:
+    """Route the cover client of ``import_book`` to *client*.
+
+    Returns the kwargs the router built the client with, so a test can pin the
+    redirect policy it asks httpx for.
+    """
+    captured: dict[str, Any] = {}
+
+    def _factory(**kwargs: Any) -> _FakeRedirectClient:
+        captured.update(kwargs)
+        client.follow_redirects = bool(kwargs.get("follow_redirects", False))
+        return client
+
+    monkeypatch.setattr(import_router.httpx, "AsyncClient", _factory)
+    return captured
+
+
+def _resolve_every_host_publicly(monkeypatch: MonkeyPatch) -> None:
+    """Make the DNS checks in ``cover_import`` resolve to a public address."""
+    monkeypatch.setattr(
+        cover_import.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(None, None, None, None, (_PUBLIC_IP, 443))],
+    )
+
+
+def _redirect(location: str) -> _FakeRedirectResponse:
+    """A 302 response pointing at *location*."""
+    return _FakeRedirectResponse(302, {"location": location}, b"")
+
+
+def _image() -> _FakeRedirectResponse:
+    """A successful image response."""
+    return _FakeRedirectResponse(200, _COVER_HEADERS, _COVER_BODY)
+
+
+def _stored_cover_names(covers_dir: Path) -> list[str]:
+    """Every file name in the cover directory, for "nothing was stored" checks."""
+    if not covers_dir.exists():
+        return []
+    return sorted(p.name for p in covers_dir.iterdir() if p.is_file())
+
+
+def _import_payload(title: str, isbn: str, cover_url: str) -> dict[str, Any]:
+    """An import request body for a candidate with the given cover URL."""
+    return {
+        "candidate": {
+            "title": title,
+            "isbn": isbn,
+            "cover_url": cover_url,
+            "source": "open_library",
+        },
+        "reading_status": "want_to_read",
+    }
+
+
+@pytest.mark.parametrize(
+    "restricted_target",
+    [
+        "http://127.0.0.1:8000/cover.jpg",
+        "http://localhost:8000/cover.jpg",
+        "http://[::1]/cover.jpg",
+        "http://10.0.0.5/cover.jpg",
+        "http://192.168.1.20/cover.jpg",
+        "http://169.254.169.254/latest/meta-data/cover.jpg",
+        "http://172.16.0.9/cover.jpg",
+    ],
+)
+def test_import_book_rejects_cover_redirect_to_restricted_target(
+    client: TestClient,
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    restricted_target: str,
+) -> None:
+    """A public cover host must not redirect the import endpoint to an internal address."""
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    fake = _FakeRedirectClient({_CANDIDATE_COVER_URL: _redirect(restricted_target)})
+    captured = _install_fake_client(monkeypatch, fake)
+
+    resp = client.post(
+        "/api/import",
+        json=_import_payload("Redirecting Cover", "9780000000002", _CANDIDATE_COVER_URL),
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["cover_url"] is None
+    assert captured["follow_redirects"] is False
+    assert fake.requested == [_CANDIDATE_COVER_URL], "the restricted redirect was requested"
+    assert _stored_cover_names(tmp_path) == []
+
+
+def test_import_book_follows_cover_redirect_to_other_safe_host(
+    client: TestClient, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A redirect to another public host is still followed and the cover is stored."""
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    final_url = "https://cdn.example.org/cover.jpg"
+    fake = _FakeRedirectClient({_CANDIDATE_COVER_URL: _redirect(final_url), final_url: _image()})
+    _install_fake_client(monkeypatch, fake)
+
+    resp = client.post(
+        "/api/import",
+        json=_import_payload("Chained Cover", "9780000000003", _CANDIDATE_COVER_URL),
+    )
+
+    assert resp.status_code == 201
+    cover_url = resp.json()["cover_url"]
+    assert cover_url is not None and cover_url.startswith("/api/covers/")
+    assert fake.requested == [_CANDIDATE_COVER_URL, final_url]
+    stored = _stored_cover_names(tmp_path)
+    assert len(stored) == 1
+    assert (tmp_path / stored[0]).read_bytes() == _COVER_BODY
+    assert cover_url == f"/api/covers/{stored[0]}"
+
+
+def test_import_book_still_imports_direct_cover_without_redirect(
+    client: TestClient, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A safe cover URL that does not redirect keeps behaving as before."""
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    fake = _FakeRedirectClient({_CANDIDATE_COVER_URL: _image()})
+    _install_fake_client(monkeypatch, fake)
+
+    resp = client.post(
+        "/api/import",
+        json=_import_payload("Direct Cover", "9780000000004", _CANDIDATE_COVER_URL),
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["cover_url"] is not None
+    assert fake.requested == [_CANDIDATE_COVER_URL]
+
+
+def test_import_book_resolves_relative_cover_redirect(
+    client: TestClient, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A relative Location is resolved against the URL that redirected, then fetched."""
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    final_url = "https://covers.example.com/cdn/cover.jpg"
+    fake = _FakeRedirectClient({_CANDIDATE_COVER_URL: _redirect("/cdn/cover.jpg"), final_url: _image()})
+    _install_fake_client(monkeypatch, fake)
+
+    resp = client.post(
+        "/api/import",
+        json=_import_payload("Relative Redirect", "9780000000005", _CANDIDATE_COVER_URL),
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["cover_url"] == "/api/covers/" + _stored_cover_names(tmp_path)[0]
+    assert fake.requested == [_CANDIDATE_COVER_URL, final_url]
+
+
+def test_import_book_rejects_second_cover_hop_to_restricted_target(
+    client: TestClient, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A safe first hop that then redirects inward is refused, and nothing is stored."""
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    safe_hop = "https://cdn.example.org/cover.jpg"
+    fake = _FakeRedirectClient({_CANDIDATE_COVER_URL: _redirect(safe_hop), safe_hop: _redirect("http://127.0.0.1:8000/cover.jpg")})
+    _install_fake_client(monkeypatch, fake)
+
+    resp = client.post(
+        "/api/import",
+        json=_import_payload("Two Hop Poison", "9780000000006", _CANDIDATE_COVER_URL),
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["cover_url"] is None
+    assert fake.requested == [_CANDIDATE_COVER_URL, safe_hop], "the restricted second hop was requested"
+    assert _stored_cover_names(tmp_path) == []
+
+
+def test_import_book_rejects_cover_redirect_chain_beyond_cap(
+    client: TestClient, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A chain longer than the hop budget is abandoned without storing anything."""
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    routes, urls = _chain(MAX_REDIRECT_HOPS + 1)
+    fake = _FakeRedirectClient(routes)
+    _install_fake_client(monkeypatch, fake)
+
+    resp = client.post(
+        "/api/import",
+        json=_import_payload("Endless Redirect", "9780000000007", urls[0]),
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["cover_url"] is None
+    assert fake.requested == urls[: MAX_REDIRECT_HOPS + 1]
+    assert urls[-1] not in fake.requested
+    assert _stored_cover_names(tmp_path) == []
+
+
+@pytest.mark.parametrize("malformed_port_url", ["http://example.com:99999/cover.jpg", "http://example.com:abc/cover.jpg"])
+def test_import_book_refuses_candidate_cover_url_with_malformed_port(
+    client: TestClient,
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    malformed_port_url: str,
+) -> None:
+    """A malformed port in a candidate cover URL refuses the cover, it does not fail the request."""
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path))
+    fake = _FakeRedirectClient({})
+    _install_fake_client(monkeypatch, fake)
+
+    resp = client.post(
+        "/api/import",
+        json=_import_payload("Bad Port Cover", "9780000000008", malformed_port_url),
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["cover_url"] is None
+    assert fake.requested == [], "a malformed cover URL must never be requested"
+
+
+# ── import_book cover URL that cannot be encoded ─────────────────────────────
+
+#: Candidate cover URL whose path carries a lone surrogate escape. The escape is
+#: deliberate: it stands for the ``\ud800`` code point that provider or imported
+#: JSON data can legitimately contain. The host is public, so the address checks
+#: let it through, and only the UTF-8 encoding for the storage digest fails.
+_SURROGATE_COVER_URL: str = "https://covers.example.com/\ud800.jpg"
+
+
+def test_import_book_refuses_candidate_cover_url_that_cannot_be_encoded(
+    client: TestClient, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unencodable candidate cover URL refuses the cover, it does not 500."""
+    monkeypatch.setattr(settings, "covers_dir", str(tmp_path))
+    _resolve_every_host_publicly(monkeypatch)
+    fake = _FakeRedirectClient({})
+    _install_fake_client(monkeypatch, fake)
+
+    # The body is serialised by hand because httpx would refuse to encode a lone
+    # surrogate client side. ``json.dumps`` escapes it to pure ASCII, and the
+    # server-side parser turns the escape back into the code point, which is how
+    # such a value reaches a string field over HTTP.
+    body = json.dumps(
+        _import_payload("Surrogate Cover", "9780000000009", _SURROGATE_COVER_URL)
+    ).encode("ascii")
+
+    resp = client.post(
+        "/api/import",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["cover_url"] is None
+    assert fake.requested == [], "an unencodable cover URL must never be requested"
+    assert _stored_cover_names(tmp_path) == []
+
+
 # ── import router unit tests for uncovered lines ───────────────────────────────
 
 def test_normalize_language_empty_string() -> None:
@@ -1090,10 +1551,14 @@ def test_normalize_language_invalid_code() -> None:
 
 
 def test_raise_integrity_conflict_isbn_unique() -> None:
-    """ISBN unique constraint violation should raise 409."""
+    """ISBN unique constraint violation should raise 409.
+
+    The helper now lives in app/routers/_integrity.py; reaching it through
+    the router module keeps proving that this router calls the shared one.
+    """
     exc = IntegrityError("insert", "params", Exception("UNIQUE constraint failed: book.isbn"))
     with pytest.raises(HTTPException) as exc_info:
-        import_router._raise_integrity_conflict(exc)
+        import_router.raise_integrity_conflict(exc)
     assert exc_info.value.status_code == 409
     assert "This ISBN is already used by another book." in exc_info.value.detail
 
@@ -1105,7 +1570,7 @@ def test_raise_integrity_conflict_other() -> None:
         try:
             raise exc
         except IntegrityError:
-            import_router._raise_integrity_conflict(exc)
+            import_router.raise_integrity_conflict(exc)
 
 
 def test_import_book_flush_integrity_error(client: TestClient, session: Session, monkeypatch: MonkeyPatch) -> None:

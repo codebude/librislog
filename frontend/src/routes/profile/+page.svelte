@@ -8,6 +8,7 @@
 	import { _, SUPPORTED_LOCALES, setLocale } from '#lib/i18n/index.js';
 	import { getPasswordChecks, passwordChecksPassed, passwordPattern } from '#lib/password.js';
 	import { getTimezone, setTimezone, detectTimezone } from '#lib/stores/timezone.js';
+	import { captureUserSettingsToken, commitUserSettings } from '#lib/stores/userSettings.js';
 	import { getThemeMode, setThemeMode, getCustomTheme, setCustomTheme, getEffectiveTheme, applyThemeToDocument, saveThemeToStorage, sanitizeThemeMode, restoreFromPoint, saveRestorePoint, DAISYUI_THEMES, CATPPUCCIN_THEMES, isCatppuccinTheme } from '#lib/stores/theme.js';
 	import { sidebarCollapsed } from '#lib/stores/sidebar.js';
 	import Alert from '#lib/components/Alert.svelte';
@@ -43,6 +44,10 @@ import ShareLinkDialog from '#lib/components/ShareLinkDialog.svelte';
 	let timezone = $state(getTimezone());
 	let timezoneConfigured = $state(true);
 	let timezoneMessage = $state<{ type: 'success' | 'error'; text: string } | null>(null);
+	let dateInputAutoAdvance = $state(false);
+	let dateInputPersistedAutoAdvance = $state(false);
+	let dateInputMessage = $state<{ type: 'success' | 'error'; text: string } | null>(null);
+	let dateInputSaving = $state(false);
 	let description = $state('');
 	let createdKey = $state<string | null>(null);
 	let keyCopied = $state(false);
@@ -177,10 +182,14 @@ import ShareLinkDialog from '#lib/components/ShareLinkDialog.svelte';
 
 
 	async function load() {
+		const token = captureUserSettingsToken();
 		const settings = await api.profile.getSettings();
+		commitUserSettings(token, settings);
 		language = settings.language;
 		timezone = settings.timezone;
 		timezoneConfigured = settings.timezone_configured;
+		dateInputAutoAdvance = settings.date_input_auto_advance ?? false;
+		dateInputPersistedAutoAdvance = dateInputAutoAdvance;
 		setTimezone(settings.timezone);
 		themeMode = sanitizeThemeMode(settings.theme);
 		setThemeMode(themeMode);
@@ -423,6 +432,31 @@ import ShareLinkDialog from '#lib/components/ShareLinkDialog.svelte';
 		}
 	}
 
+	async function saveDateInputBehavior() {
+		dateInputMessage = null;
+		dateInputSaving = true;
+		const token = captureUserSettingsToken();
+		try {
+			const settings = await api.profile.updateSettings({
+				date_input_auto_advance: dateInputAutoAdvance
+			});
+			if (typeof settings.date_input_auto_advance !== 'boolean') {
+				dateInputAutoAdvance = dateInputPersistedAutoAdvance;
+				dateInputMessage = { type: 'error', text: $_('profile.dateInput.saveUnsupported') };
+				return;
+			}
+			commitUserSettings(token, settings);
+			dateInputAutoAdvance = settings.date_input_auto_advance;
+			dateInputPersistedAutoAdvance = settings.date_input_auto_advance;
+			dateInputMessage = { type: 'success', text: $_('profile.dateInput.saveSuccess') };
+		} catch (e: unknown) {
+			dateInputAutoAdvance = dateInputPersistedAutoAdvance;
+			dateInputMessage = { type: 'error', text: e instanceof Error ? e.message : $_('common.saveFailed') };
+		} finally {
+			dateInputSaving = false;
+		}
+	}
+
 	$effect(() => {
 		if (typeof window !== 'undefined') {
 			setCustomTheme(customTheme);
@@ -502,11 +536,13 @@ import ShareLinkDialog from '#lib/components/ShareLinkDialog.svelte';
 	async function saveReadingDateAutomation() {
 		readingDatesMessage = null;
 		readingDatesSaving = true;
+		const token = captureUserSettingsToken();
 		try {
-			await api.profile.updateSettings({
+			const settings = await api.profile.updateSettings({
 				auto_set_date_started: autoSetDateStarted,
 				auto_set_date_finished: autoSetDateFinished
 			});
+			commitUserSettings(token, settings);
 			readingDatesMessage = { type: 'success', text: $_('profile.readingDates.saveSuccess') };
 		} catch (e: unknown) {
 			readingDatesMessage = { type: 'error', text: e instanceof Error ? e.message : $_('common.saveFailed') };
@@ -1111,6 +1147,73 @@ import ShareLinkDialog from '#lib/components/ShareLinkDialog.svelte';
 		</div>
 	</div>
 
+	<div id="section-dates" class="scroll-mt-24 card bg-base-100 border border-base-200 shadow-sm rounded-2xl">
+		<div class="card-body gap-4">
+			<h2 class="text-lg font-semibold">{$_('profile.dates.title')}</h2>
+			<p class="text-sm text-base-content/70">{$_('profile.dates.subtitle')}</p>
+
+			<section id="group-date-input" class="flex flex-col gap-3" aria-labelledby="group-date-input-heading">
+				<h3 id="group-date-input-heading" class="font-medium">{$_('profile.dateInput.title')}</h3>
+				<p class="text-xs text-base-content/60">{$_('profile.dateInput.subtitle')}</p>
+				{#if dateInputMessage}
+					<Alert
+						type={dateInputMessage.type === 'success' ? 'success' : 'error'}
+						onClose={() => dateInputMessage = null}
+					>{dateInputMessage.text}</Alert>
+				{/if}
+				<label class="flex items-start gap-3 border border-base-200 rounded-xl p-3 cursor-pointer">
+					<input
+						type="checkbox"
+						class="toggle toggle-sm toggle-primary mt-0.5"
+						name="date-input-auto-advance"
+						bind:checked={dateInputAutoAdvance}
+					/>
+					<span>
+						<span class="block text-sm font-medium">{$_('profile.dateInput.autoAdvance')}</span>
+						<span class="block text-xs text-base-content/60 mt-1">{$_('profile.dateInput.autoAdvanceDescription')}</span>
+					</span>
+				</label>
+				<button class="btn btn-primary btn-sm self-start" aria-label={$_('profile.dates.saveDateInput')} onclick={saveDateInputBehavior} disabled={dateInputSaving || readingDatesSaving}>
+					{dateInputSaving ? $_('common.saving') : $_('common.save')}
+				</button>
+			</section>
+
+			<section id="group-reading-dates" class="flex flex-col gap-3" aria-labelledby="group-reading-dates-heading">
+				<h3 id="group-reading-dates-heading" class="font-medium">{$_('profile.readingDates.title')}</h3>
+				<p class="text-xs text-base-content/60">{$_('profile.readingDates.subtitle')}</p>
+				{#if readingDatesMessage}
+					<Alert
+						type={readingDatesMessage.type === 'success' ? 'success' : 'error'}
+						onClose={() => readingDatesMessage = null}
+					>{readingDatesMessage.text}</Alert>
+				{/if}
+				<div class="flex flex-col gap-3">
+					<label class="flex items-start gap-3 border border-base-200 rounded-xl p-3 cursor-pointer">
+						<input type="checkbox" class="toggle toggle-sm toggle-primary mt-0.5" name="auto-set-date-started" bind:checked={autoSetDateStarted} />
+						<span>
+							<span class="block text-sm font-medium">{$_('profile.readingDates.autoStart')}</span>
+							<span class="block text-xs text-base-content/60 mt-1">{$_('profile.readingDates.autoStartDescription')}</span>
+						</span>
+					</label>
+					<label class="flex items-start gap-3 border border-base-200 rounded-xl p-3 cursor-pointer">
+						<input type="checkbox" class="toggle toggle-sm toggle-primary mt-0.5" name="auto-set-date-finished" bind:checked={autoSetDateFinished} />
+						<span>
+							<span class="block text-sm font-medium">{$_('profile.readingDates.autoFinish')}</span>
+							<span class="block text-xs text-base-content/60 mt-1">{$_('profile.readingDates.autoFinishDescription')}</span>
+						</span>
+					</label>
+				</div>
+				<p class="text-xs text-base-content/60">
+					{$_('profile.readingDates.documentationPrefix')}
+				<a class="link link-primary" href="https://docs.librislog.app/guide/using-librislog/profile.html#reading-date-automation" target="_blank" rel="noopener noreferrer">{$_('profile.readingDates.documentationLink')}</a>
+				</p>
+				<button class="btn btn-primary btn-sm self-start" aria-label={$_('profile.dates.saveReadingAutomation')} onclick={saveReadingDateAutomation} disabled={dateInputSaving || readingDatesSaving}>
+					{readingDatesSaving ? $_('common.saving') : $_('common.save')}
+				</button>
+			</section>
+		</div>
+	</div>
+
 	<div id="section-theme" class="scroll-mt-24 card bg-base-100 border border-base-200 shadow-sm rounded-2xl">
 		<div class="card-body gap-3">
 			<h2 class="text-lg font-semibold">{$_('settings.themeTitle')}</h2>
@@ -1228,42 +1331,6 @@ import ShareLinkDialog from '#lib/components/ShareLinkDialog.svelte';
 			</div>
 			<button class="btn btn-primary btn-sm self-start" onclick={saveGoals} disabled={goalsSaving}>
 				{goalsSaving ? $_('common.saving') : $_('common.save')}
-			</button>
-		</div>
-	</div>
-
-	<div id="section-reading-dates" class="scroll-mt-24 card bg-base-100 border border-base-200 shadow-sm rounded-2xl">
-		<div class="card-body gap-3">
-			<h2 class="text-lg font-semibold">{$_('profile.readingDates.title')}</h2>
-			<p class="text-sm text-base-content/70">{$_('profile.readingDates.subtitle')}</p>
-			{#if readingDatesMessage}
-				<Alert
-					type={readingDatesMessage.type === 'success' ? 'success' : 'error'}
-					onClose={() => readingDatesMessage = null}
-				>{readingDatesMessage.text}</Alert>
-			{/if}
-			<div class="flex flex-col gap-3">
-				<label class="flex items-start gap-3 border border-base-200 rounded-xl p-3 cursor-pointer">
-					<input type="checkbox" class="toggle toggle-sm toggle-primary mt-0.5" name="auto-set-date-started" bind:checked={autoSetDateStarted} />
-					<span>
-						<span class="block text-sm font-medium">{$_('profile.readingDates.autoStart')}</span>
-						<span class="block text-xs text-base-content/60 mt-1">{$_('profile.readingDates.autoStartDescription')}</span>
-					</span>
-				</label>
-				<label class="flex items-start gap-3 border border-base-200 rounded-xl p-3 cursor-pointer">
-					<input type="checkbox" class="toggle toggle-sm toggle-primary mt-0.5" name="auto-set-date-finished" bind:checked={autoSetDateFinished} />
-					<span>
-						<span class="block text-sm font-medium">{$_('profile.readingDates.autoFinish')}</span>
-						<span class="block text-xs text-base-content/60 mt-1">{$_('profile.readingDates.autoFinishDescription')}</span>
-					</span>
-				</label>
-			</div>
-			<p class="text-xs text-base-content/60">
-				{$_('profile.readingDates.documentationPrefix')}
-			<a class="link link-primary" href="https://docs.librislog.app/guide/using-librislog/profile.html#reading-date-automation" target="_blank" rel="noopener noreferrer">{$_('profile.readingDates.documentationLink')}</a>
-			</p>
-			<button class="btn btn-primary btn-sm self-start" onclick={saveReadingDateAutomation} disabled={readingDatesSaving}>
-				{readingDatesSaving ? $_('common.saving') : $_('common.save')}
 			</button>
 		</div>
 	</div>
@@ -1723,9 +1790,9 @@ import ShareLinkDialog from '#lib/components/ShareLinkDialog.svelte';
 		<li><a href="#section-avatar" class:menu-active={activeSection === 'section-avatar'}>{$_('avatar.title')}</a></li>
 		<li><a href="#section-language" class:menu-active={activeSection === 'section-language'}>{$_('settings.languageTitle')}</a></li>
 		<li><a href="#section-timezone" class:menu-active={activeSection === 'section-timezone'}>{$_('settings.timezone')}</a></li>
+		<li><a href="#section-dates" class:menu-active={activeSection === 'section-dates'}>{$_('profile.dates.title')}</a></li>
 		<li><a href="#section-theme" class:menu-active={activeSection === 'section-theme'}>{$_('settings.themeTitle')}</a></li>
 		<li><a href="#section-goals" class:menu-active={activeSection === 'section-goals'}>{$_('profile.goals.title')}</a></li>
-		<li><a href="#section-reading-dates" class:menu-active={activeSection === 'section-reading-dates'}>{$_('profile.readingDates.title')}</a></li>
 		<li><a href="#section-api-keys" class:menu-active={activeSection === 'section-api-keys'}>{$_('user.apiKeys')}</a></li>
 		<li><a href="#section-embed-tokens" class:menu-active={activeSection === 'section-embed-tokens'}>{$_('user.embedTokens')}</a></li>
 		<li><a href="#section-share-profile" class:menu-active={activeSection === 'section-share-profile'}>{$_('profile.shareProfile.title')}</a></li>

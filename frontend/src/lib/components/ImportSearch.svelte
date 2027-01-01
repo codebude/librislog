@@ -2,9 +2,11 @@
 	import type { AcquisitionStatus, BasketItem, Book, BookImportCandidate, BookImportCandidateGroup, Medium, ReadingStatus, SearchStage } from '#lib/types.js';
 	import { onDestroy, onMount } from 'svelte';
 	import { api } from '#lib/api.js';
+	import { localizeError } from '#lib/errors.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
-	import { ScanBarcode } from '@lucide/svelte';
+	import { ScanBarcode, TriangleAlert } from '@lucide/svelte';
 	import { formatAuthors } from '#lib/utils/authors.js';
 	import { isSecureContext, SECURE_CONTEXT_DOCS_URL } from '#lib/utils/secureContext.js';
 	import {
@@ -23,6 +25,13 @@
 		scannedIsbn = null,
 		onScannedHandled,
 		showMetadataControls = true,
+		// The '' default is ImportSearch's standalone contract: mounted on
+		// its own, its possession select starts empty and the checks below
+		// force a choice before Import or Add-to-Basket (pinned by
+		// ImportSearch.test.ts). In the app the only production mounter is
+		// AddBookModal, which always supplies a real value and owns the
+		// non-empty invariant, so this prop's '' union stays for standalone
+		// use and must not be narrowed.
 		acquisitionStatus = $bindable<AcquisitionStatus | ''>(''),
 		medium = $bindable<Medium | ''>(''),
 		focusOnMount = false
@@ -55,17 +64,19 @@
 	let lastHandledScannedIsbn = $state<string | null>(null);
 	let importedIsbns = $state<Set<string>>(new Set());
 	let importedTitleAuthors = $state<Set<string>>(new Set());
+	// Guard for overlapping refreshes: api.books.list has no abort signal, so a
+	// completion applies its sets only while its generation is still current.
+	let importedLookupsGeneration = 0;
+	// Set only by a successful api.books.list load: an import adds one book and
+	// says nothing about the rest of the library.
+	let lookupsEverLoaded = false;
+	// Notice shown only while nothing has ever loaded in this instance, the one
+	// failure state that could read as a clean library.
+	let lookupsUnavailable = $state(false);
 	let searchAbortController: AbortController | null = null;
 	let expandedGroups = $state<Record<string, boolean>>({});
 	let selectedVariantByGroup = $state<Record<string, number>>({});
 	let groups = $derived(groupCandidates(results));
-	const MEDIUM_OPTIONS: { value: Medium; label: string }[] = [
-		{ value: 'Print', label: 'medium.print' },
-		{ value: 'eBook', label: 'medium.ebook' },
-		{ value: 'Audiobook', label: 'medium.audiobook' },
-		{ value: 'Comic / Graphic Novel', label: 'medium.comic_graphic_novel' },
-		{ value: 'Magazine / Newspaper', label: 'medium.magazine_newspaper' }
-	];
 
 	onMount(async () => {
 		if (focusOnMount) searchInput?.focus();
@@ -119,10 +130,13 @@
 			if (s.stage === 'hardcover') return $_('import.sourceHardcoverSkipped');
 			return $_('import.sourceSkipped', { values: { source } });
 		}
-		if ('reason' in s) return $_('import.sourceBackendError', { values: { source } });
-		return $_('import.resultCount', {
-			values: { source, count: s.count, suffix: s.count === 1 ? '' : 's' }
-		});
+		if ('reason' in s) {
+			if (s.reason === 'rate_limited') return $_('import.sourceRateLimited', { values: { source } });
+			if (s.reason === 'unreachable') return $_('import.sourceUnreachable', { values: { source } });
+			if (s.reason === 'unexpected_response') return $_('import.sourceUnexpectedResponse', { values: { source } });
+			return $_('import.sourceBackendError', { values: { source } });
+		}
+		return $_('import.resultCount', { values: { source, count: s.count } });
 	}
 
 	function stageIcon(s: SearchStage): string {
@@ -156,11 +170,18 @@
 	}
 
 	async function refreshImportedLookups() {
+		const generation = ++importedLookupsGeneration;
 		try {
 			const response = await api.books.list();
+			if (generation !== importedLookupsGeneration) return; // superseded
 			updateImportedLookups(response.books);
+			lookupsEverLoaded = true;
+			lookupsUnavailable = false;
 		} catch {
-			// Best-effort only; search and import still works without markers.
+			if (generation !== importedLookupsGeneration) return; // superseded
+			// Keep the last known sets so badges never flicker off; the next
+			// search retries. Only a component that never loaded anything warns.
+			lookupsUnavailable = !lookupsEverLoaded;
 		}
 	}
 
@@ -174,11 +195,32 @@
 		importedTitleAuthors = nextTitleAuthors;
 	}
 
-	function isAlreadyImported(candidate: BookImportCandidate): boolean {
+	// Issue #154: three-state duplicate verdict. Only a canonical ISBN match
+	// hard-blocks: an exact-string ISBN match is what the backend refuses with
+	// a 409, and the UI additionally hard-blocks canonical matches whose ISBN-10
+	// and ISBN-13 forms differ, which is stricter than the server's plain-text
+	// duplicate check. A bare title-and-author match stays an advisory warning
+	// with enabled buttons, the rule .plan/14 specified.
+	// The verdict is one value per group and applies to every edition row: an
+	// edition group is one book, so its editions cannot disagree about whether
+	// it is already owned. candidateVerdict is only the per-candidate building
+	// block that feeds groupVerdict.
+	type DuplicateVerdict = 'imported' | 'possible' | 'clear';
+
+	function candidateVerdict(candidate: BookImportCandidate): DuplicateVerdict {
 		const isbn = candidate.isbn ? canonicalIsbn(candidate.isbn) : '';
-		if (isbn && importedIsbns.has(isbn)) return true;
-		if (!candidate.authors?.length) return false;
-		return importedTitleAuthors.has(titleAuthorKey(candidate.title, candidate.authors));
+		if (isbn && importedIsbns.has(isbn)) return 'imported';
+		if (candidate.authors?.length && importedTitleAuthors.has(titleAuthorKey(candidate.title, candidate.authors))) {
+			return 'possible';
+		}
+		return 'clear';
+	}
+
+	function groupVerdict(group: BookImportCandidateGroup): DuplicateVerdict {
+		const verdicts = group.variants.map((v: BookImportCandidate) => candidateVerdict(v));
+		if (verdicts.includes('imported')) return 'imported';
+		if (verdicts.includes('possible')) return 'possible';
+		return 'clear';
 	}
 
 	function selectedIndex(group: BookImportCandidateGroup): number {
@@ -190,14 +232,6 @@
 
 	function selectedCandidate(group: BookImportCandidateGroup): BookImportCandidate {
 		return group.variants[selectedIndex(group)];
-	}
-
-	function isGroupAlreadyImported(group: BookImportCandidateGroup): boolean {
-		if (group.variants.some((v: BookImportCandidate) => {
-			const isbn = v.isbn ? canonicalIsbn(v.isbn) : '';
-			return isbn !== '' && importedIsbns.has(isbn);
-		})) return true;
-		return group.variants.some((v: BookImportCandidate) => isAlreadyImported(v));
 	}
 
 	function resetGroupState() {
@@ -244,6 +278,10 @@
 		results = [];
 		stages = [];
 		resetGroupState();
+		// Pick up books added by another client, tab or device since the dialog
+		// opened. Fired unawaited beside the search stream: results are never
+		// delayed by the lookup, and overlapping runs self-order by generation.
+		void refreshImportedLookups();
 		try {
 			await runSearch('auto', false, controller.signal);
 		} finally {
@@ -288,13 +326,7 @@
 			markAsImported(book);
 			onImport?.(book);
 		} catch (e: unknown) {
-			const message =
-				e instanceof Error && e.message === 'error.isbnAlreadyExists'
-					? $_('error.isbnAlreadyExists')
-					: e instanceof Error
-						? e.message
-						: $_('import.importFailed');
-			toasts.add(message, 'error');
+			toasts.add(localizeError(e, $_, $_('import.importFailed')), 'error');
 		} finally {
 			importing = null;
 		}
@@ -312,7 +344,11 @@
 			candidate: selectedCandidate(group),
 			readingStatus: defaultStatus,
 			acquisitionStatus,
-			medium: medium || null
+			medium: medium || null,
+			// Stamp the advisory verdict at add time. The tier is advisory, so the
+			// basket row keeps the warning the search list showed and never
+			// re-evaluates it against a later library state.
+			possiblyAlreadyImported: groupVerdict(group) === 'possible'
 		};
 		onAddToBasket?.(item);
 	}
@@ -402,7 +438,7 @@
 			<select class="select select-bordered select-sm" name="medium" bind:value={medium}>
 				<option value="">{$_('book.selectMedium')}</option>
 				{#each MEDIUM_OPTIONS as opt}
-					<option value={opt.value}>{$_(opt.label)}</option>
+					<option value={opt.value}>{$_(opt.labelKey)}</option>
 				{/each}
 			</select>
 		</label>
@@ -411,11 +447,9 @@
 			<span>{$_('book.acquisitionStatus')} <span class="text-error">*</span></span>
 			<select class="select select-bordered select-sm" name="acquisition_status" bind:value={acquisitionStatus}>
 				<option value="" disabled>{$_('book.selectAcquisitionStatus')}</option>
-				<option value="owned">{$_('acquisition.owned')}</option>
-				<option value="borrowed">{$_('acquisition.borrowed')}</option>
-				<option value="digital_access">{$_('acquisition.digital_access')}</option>
-				<option value="to_acquire">{$_('acquisition.to_acquire')}</option>
-				<option value="not_owned_anymore">{$_('acquisition.not_owned_anymore')}</option>
+				{#each ACQUISITION_OPTIONS as opt}
+					<option value={opt.value}>{$_(opt.labelKey)}</option>
+				{/each}
 			</select>
 		</label>
 	{/if}
@@ -426,13 +460,24 @@
 		<p class="text-base-content/50 text-sm text-center py-2">{$_('import.noBooksFound')}</p>
 	{/if}
 
+	{#if lookupsUnavailable}
+		<!-- Only shown while no duplicate lookup has ever loaded in this
+		instance: otherwise the results below read as a clean library. -->
+		<p class="text-warning text-xs text-center py-2 flex items-center justify-center gap-1.5">
+			<TriangleAlert class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+			{$_('import.checkUnavailable')}
+		</p>
+	{/if}
+
 	<ul class="flex flex-col gap-2 max-h-80 overflow-y-auto">
 		{#each groups as group}
 			{@const selected = selectedCandidate(group)}
-			{@const groupImported = isGroupAlreadyImported(group)}
+			{@const verdict = groupVerdict(group)}
+			{@const groupImported = verdict === 'imported'}
+			{@const groupPossible = verdict === 'possible'}
 			{@const importingKey = `${group.key}:${group.variants.indexOf(selected)}`}
 			{@const inBasket = isInBasket(selected)}
-			<li class="flex flex-col gap-2 p-2 rounded-lg border {groupImported ? 'border-success/40 bg-success/5' : 'border-base-200'}">
+			<li class="flex flex-col gap-2 p-2 rounded-lg border {verdict === 'imported' ? 'border-success/40 bg-success/5' : verdict === 'possible' ? 'border-warning/40 bg-warning/5' : 'border-base-200'}">
 				<div class="flex gap-3 items-start">
 					{#if group.coverUrl}
 						<img
@@ -454,21 +499,33 @@
 								<span>·</span>
 								<span>{selected.published_year}</span>
 							{/if}
+							{#if selected.series}
+								<span>·</span>
+								<span>{selected.series}</span>
+							{/if}
+							{#if selected.volume_number !== null && selected.volume_number !== undefined}
+								<span>·</span>
+								<span>{$_('book.volume')} {selected.volume_number}</span>
+							{/if}
 							{#if selected.language}
 								<span>·</span>
 								<span class="badge badge-ghost badge-xs">{selected.language}</span>
 							{/if}
 							{#if selected.page_count}
 								<span>·</span>
-								<span>{selected.page_count} {$_('book.pages').toLowerCase()}</span>
+								<span>{$_('book.pagesCount', { values: { count: selected.page_count } })}</span>
 							{/if}
 							{#if group.variants.length > 1}
-								<span class="badge badge-ghost badge-xs">{group.variants.length} {$_('import.groupResultPlural')}</span>
+								<span class="badge badge-ghost badge-xs">{$_('import.groupResultCount', { values: { count: group.variants.length } })}</span>
 							{/if}
 						</div>
 						{#if groupImported}
 							<div class="mt-1">
-								<span class="badge badge-success badge-outline badge-xs">{$_('import.alreadyImported')}</span>
+								<span class="badge badge-success badge-outline badge-xs h-auto">{$_('import.alreadyImported')}</span>
+							</div>
+						{:else if groupPossible}
+							<div class="mt-1">
+								<span class="badge badge-warning badge-outline badge-xs h-auto gap-1"><TriangleAlert class="w-3 h-3 shrink-0" />{$_('import.possiblyAlreadyImported')}</span>
 							</div>
 						{/if}
 					</div>
@@ -509,10 +566,9 @@
 					<div class="flex flex-col gap-1 pl-4 border-l-2 border-base-200">
 						<p class="text-xs font-medium text-base-content/70">{$_('import.groupChooseEdition')}</p>
 						{#each group.variants as variant, idx}
-							{@const variantImported = isAlreadyImported(variant)}
 							{@const isSelected = selectedIndex(group) === idx}
 							<button
-								class="group flex gap-2 items-start p-2 rounded-lg border-2 text-left cursor-pointer transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 {isSelected ? 'border-primary bg-primary/10 shadow-sm' : 'border-base-200 bg-base-100 hover:border-primary/60 hover:bg-primary/5 hover:shadow-sm'}"
+								class="group flex flex-wrap gap-2 items-start p-2 rounded-lg border-2 text-left cursor-pointer transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 {isSelected ? 'border-primary bg-primary/10 shadow-sm' : 'border-base-200 bg-base-100 hover:border-primary/60 hover:bg-primary/5 hover:shadow-sm'}"
 								aria-pressed={isSelected}
 								aria-label={`${sourceLabel(variant.source)}${isSelected ? `, ${$_('import.editionSelected')}` : ''}`}
 								onclick={() => selectedVariantByGroup[group.key] = idx}
@@ -526,13 +582,15 @@
 								{:else}
 									<div class="w-8 h-11 bg-base-200 rounded flex-shrink-0"></div>
 								{/if}
-								<div class="flex-1 min-w-0">
+								<div class="flex-1 min-w-24">
 									<p class="text-xs font-medium">{sourceLabel(variant.source)}</p>
 									<p class="text-xs text-base-content/60 truncate">
 										{[
 											variant.published_year,
 											variant.language,
-											variant.page_count ? `${variant.page_count} ${$_('book.pages').toLowerCase()}` : null,
+											variant.page_count
+												? $_('book.pagesCount', { values: { count: variant.page_count } })
+												: null,
 											variant.isbn
 									].filter(Boolean).join(' · ')}
 									</p>
@@ -540,8 +598,10 @@
 								{#if isSelected}
 									<span class="badge badge-primary badge-sm shrink-0">✓ {$_('import.editionSelected')}</span>
 								{/if}
-								{#if variantImported}
-									<span class="badge badge-success badge-outline badge-xs">{$_('import.alreadyImported')}</span>
+								{#if verdict === 'imported'}
+									<span class="badge badge-success badge-outline badge-xs h-auto shrink-0">{$_('import.alreadyImported')}</span>
+								{:else if verdict === 'possible'}
+									<span class="badge badge-warning badge-outline badge-xs h-auto shrink-0 gap-1"><TriangleAlert class="w-3 h-3 shrink-0" />{$_('import.possiblyAlreadyImported')}</span>
 								{/if}
 							</button>
 						{/each}

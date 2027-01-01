@@ -1,11 +1,21 @@
 export type ReadingStatus = 'want_to_read' | 'currently_reading' | 'read' | 'did_not_finish';
-export type AcquisitionStatus =
-	| 'owned'
-	| 'borrowed'
-	| 'digital_access'
-	| 'to_acquire'
-	| 'not_owned_anymore';
-export type Medium = 'Print' | 'eBook' | 'Audiobook' | 'Comic / Graphic Novel' | 'Magazine / Newspaper';
+export const ACQUISITION_STATUS_VALUES = [
+	'owned',
+	'borrowed',
+	'digital_access',
+	'to_acquire',
+	'not_owned_anymore'
+] as const;
+export type AcquisitionStatus = (typeof ACQUISITION_STATUS_VALUES)[number];
+// Values are the display strings the API and the selects use verbatim.
+export const MEDIUM_VALUES = [
+	'Print',
+	'eBook',
+	'Audiobook',
+	'Comic / Graphic Novel',
+	'Magazine / Newspaper'
+] as const;
+export type Medium = (typeof MEDIUM_VALUES)[number];
 
 export interface Book {
 	id: number;
@@ -17,6 +27,8 @@ export interface Book {
 	cover_url: string | null;
 	publisher: string | null;
 	published_year: number | null;
+	series: string | null;
+	volume_number: number | null;
 	page_count: number | null;
 	language: string | null;
 	tags: string | null;
@@ -41,6 +53,15 @@ export interface BookListResponse {
 export interface BookImportCandidate {
 	title: string;
 	subtitle: string | null;
+	/**
+	 * Series name the source reports, when it reports one: Open Library answers
+	 * `series_name` and Hardcover `book_series` (7.1 and 7.2). Optional because
+	 * most docs carry neither, and a candidate that carries nothing offers
+	 * nothing, which the metadata panel reads as "no row".
+	 */
+	series?: string | null;
+	/** Position in a series, from `series_position` or a `book_series` position. */
+	volume_number?: number | null;
 	author: string | null;
 	authors: string[] | null;
 	isbn: string | null;
@@ -62,12 +83,39 @@ export interface BookImportCandidateGroup {
 	variants: BookImportCandidate[];
 }
 
+/**
+ * Fields the book drawer copies from a chosen import candidate into its form.
+ *
+ * A key is present only when the user ticked that field, so applying metadata
+ * can never blank a field the candidate happens to lack. `cover_url` holds the
+ * already imported local cover URL, never the external candidate URL.
+ * `authors` replaces the whole author list of the book.
+ */
+export interface BookMetadataPatch {
+	title?: string;
+	subtitle?: string;
+	authors?: string[];
+	publisher?: string;
+	published_year?: number;
+	series?: string;
+	volume_number?: number;
+	page_count?: number;
+	language?: string;
+	blurb?: string;
+	cover_url?: string;
+}
+
 export interface BasketItem {
 	id: string;
 	candidate: BookImportCandidate;
 	readingStatus: ReadingStatus;
 	acquisitionStatus: AcquisitionStatus;
 	medium: Medium | null;
+	/**
+	 * Advisory duplicate flag stamped when the item was added to the basket
+	 * (issue #154). Optional so items created without it show no badge.
+	 */
+	possiblyAlreadyImported?: boolean;
 }
 
 export interface CoverCandidate {
@@ -92,7 +140,7 @@ export interface TagCloudEntry {
 
 export type ImportSearchMode = 'auto' | 'google_only';
 
-export type SortField = 'title' | 'date_added' | 'date_started' | 'date_finished' | 'rating';
+export type SortField = 'title' | 'date_added' | 'date_started' | 'date_finished' | 'rating' | 'series';
 export type SortOrder = 'asc' | 'desc';
 
 export interface StatusTransitionRequest {
@@ -282,6 +330,7 @@ export interface UserSettings {
 	gamification_enabled: boolean;
 	auto_set_date_started: boolean;
 	auto_set_date_finished: boolean;
+	date_input_auto_advance: boolean;
 	statistics_range: StatisticsRange;
 	statistics_custom_from: string | null;
 	statistics_custom_to: string | null;
@@ -469,11 +518,17 @@ export type ImportSource =
 	| 'hardcover'
 	| 'google_books';
 
+export type ImportSourceErrorReason =
+	| 'backend_error'
+	| 'rate_limited'
+	| 'unreachable'
+	| 'unexpected_response';
+
 export type ImportSourceStage =
 	| { stage: ImportSource; status: 'searching' }
 	| { stage: ImportSource; status: 'done'; count: number }
 	| { stage: ImportSource; status: 'skipped'; reason: string }
-	| { stage: ImportSource; status: 'error'; reason: string };
+	| { stage: ImportSource; status: 'error'; reason: ImportSourceErrorReason };
 
 export type SearchStage =
 	| ImportSourceStage
@@ -547,6 +602,28 @@ export type HygieneAttribute =
 	| 'page_count'
 	| 'cover_url'
 	| 'medium';
+
+// Bulk-settable metadata fields (plan 93 D14, D22). This is deliberately a
+// second, narrower union next to HygieneAttribute and not a member of it: the
+// data hygiene page enumerates HygieneAttribute as "is this missing" filters,
+// which a series is not. Keep it aligned with BulkMetadataField in
+// backend/app/schemas.py.
+export type BulkMetadataField = 'series';
+
+export interface BulkMetadataUpdateRequest {
+	book_ids: number[];
+	field: BulkMetadataField;
+	// `null` clears the field on the server. The bulk UI never sends it, so the
+	// type keeps it out of reach: a bulk clear is irreversible across a whole
+	// selection (plan 93 8.2).
+	value: string;
+}
+
+export interface BulkMetadataUpdateResponse {
+	updated: number;
+	skipped: number;
+	skipped_ids: number[];
+}
 
 export interface HygieneMissingBook {
 	id: number;
@@ -718,6 +795,28 @@ export interface PublicProfileResponse {
 	statistics: Record<string, unknown> | null;
 }
 
+/**
+ * Why a row's cover was skipped, as reported by the backend
+ * (`CoverRefusal` in `app/services/cover_storage.py`). The set is small and
+ * stable, and each reason only says what the user has to fix: it never carries
+ * a redirect target or an address the server learned while fetching.
+ */
+export type CoverWarningReason =
+	| 'unsupported_scheme'
+	| 'unencodable_url'
+	| 'unsafe_address'
+	| 'redirect_refused'
+	| 'fetch_failed'
+	| 'not_an_image';
+
+/** One skipped cover: the row it came from and the cover value that row held. */
+export interface CoverWarning {
+	row: number;
+	reason: CoverWarningReason;
+	/** The cover cell as submitted, never a URL derived from a response. */
+	url: string;
+}
+
 export type DataImportEvent =
 	| { event: 'start'; total_rows: number }
 	| { event: 'progress'; processed: number; total: number; percent: number }
@@ -726,5 +825,11 @@ export type DataImportEvent =
 			imported: number;
 			failed: number;
 			failures: Array<{ row: number; error: string; data: Record<string, unknown> }>;
+			/** Covers skipped across the whole run, including those left off the list. */
+			covers_skipped?: number;
+			/** The skipped covers this event lists, capped by the backend. */
+			cover_warnings?: CoverWarning[];
+			/** How many skipped covers the capped list leaves out. */
+			cover_warnings_omitted?: number;
 	  }
 	| { event: 'error'; message: string };

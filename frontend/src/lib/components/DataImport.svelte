@@ -13,6 +13,7 @@
 		DataImportPreviewResponse,
 		ImportFieldConfig
 	} from '#lib/types.js';
+	import { coverWarningReasonKey, coverWarningSummary, type CoverWarningSummary } from '#lib/utils/coverWarnings.js';
 
 	let selectedFile = $state<File | null>(null);
 	let delimiter = $state(',');
@@ -30,7 +31,12 @@
 	let importProgress = $state(0);
 	let importTotal = $state(0);
 	let importProcessed = $state(0);
-	let importResult = $state<{ imported: number; failed: number; failures: Array<{ row: number; error: string }> } | null>(null);
+	let importResult = $state<{
+		imported: number;
+		failed: number;
+		failures: Array<{ row: number; error: string }>;
+		covers: CoverWarningSummary;
+	} | null>(null);
 	let createProgressForRead = $state(false);
 	let mappingName = $state('');
 	let mappings = $state<DataImportMappingListItem[]>([]);
@@ -39,6 +45,7 @@
 	let selectedMappingIsPredefined = $derived(mappings.find((m) => String(m.id) === selectedMappingId)?.is_predefined ?? false);
 	let showAllValidation = $state(false);
 	let showAllFailures = $state(false);
+	let showAllCoverWarnings = $state(false);
 	let importAbortController = $state<AbortController | null>(null);
 	let dragging = $state(false);
 	let fileInput: HTMLInputElement | undefined = $state();
@@ -198,6 +205,7 @@
 		importTotal = 0;
 		importProcessed = 0;
 		showAllFailures = false;
+		showAllCoverWarnings = false;
 		importAbortController?.abort();
 		importAbortController = new AbortController();
 		try {
@@ -250,7 +258,10 @@
 			importResult = {
 				imported: event.imported,
 				failed: event.failed,
-				failures: event.failures.map((item) => ({ row: item.row, error: item.error }))
+				failures: event.failures.map((item) => ({ row: item.row, error: item.error })),
+				// Covers are counted apart from failures: a refused cover costs that
+				// row its cover only, so the book is imported and the row is not failed.
+				covers: coverWarningSummary(event)
 			};
 			toasts.add($_('data.import.completed', { values: { imported: event.imported, failed: event.failed } }), 'success');
 			return;
@@ -272,6 +283,12 @@
 	const visibleFailures = $derived.by(() => {
 		if (!importResult) return [];
 		return showAllFailures ? importResult.failures : importResult.failures.slice(0, 8);
+	});
+
+	const visibleCoverWarnings = $derived.by(() => {
+		if (!importResult) return [];
+		const listed = importResult.covers.warnings;
+		return showAllCoverWarnings ? listed : listed.slice(0, 8);
 	});
 
 	function formatError(err: string): string {
@@ -557,6 +574,40 @@
 				{#if importResult}
 					<div class="text-sm">
 						<p>{$_('data.import.completed', { values: { imported: importResult.imported, failed: importResult.failed } })}</p>
+						{#if importResult.covers.total > 0}
+							<div class="mt-3 rounded-box border border-warning/40 bg-warning/10 p-3">
+								<p class="font-medium">{$_('data.import.coversSkipped', { values: { count: importResult.covers.total } })}</p>
+								{#if importResult.covers.warnings.length > 0}
+									<ul class="mt-2 space-y-2">
+										{#each visibleCoverWarnings as cover (cover.row + ':' + cover.reason)}
+											<li class="min-w-0 text-xs">
+												<p>
+													<span class="font-medium">{$_('data.import.errorRow', { values: { row: cover.row } })}</span>
+													<span class="ml-1">{$_(coverWarningReasonKey(cover.reason))}</span>
+												</p>
+												{#if cover.url}
+													<p class="mt-0.5 break-all font-mono text-[11px] leading-snug text-base-content/60">{cover.url}</p>
+												{/if}
+											</li>
+										{/each}
+									</ul>
+									{#if importResult.covers.warnings.length > 8}
+										<button class="btn btn-link btn-xs px-0" onclick={() => (showAllCoverWarnings = !showAllCoverWarnings)}>
+											{showAllCoverWarnings
+												? $_('data.import.showLess')
+												: $_('data.import.showAllCoverWarnings', {
+													values: { count: importResult.covers.warnings.length }
+												})}
+										</button>
+									{/if}
+								{/if}
+								{#if importResult.covers.omitted > 0}
+									<p class="mt-2 text-xs italic text-base-content/60">
+										{$_('data.import.coverWarningsMore', { values: { count: importResult.covers.omitted } })}
+									</p>
+								{/if}
+							</div>
+						{/if}
 						{#if importResult.failures.length > 0}
 							<ul class="list-disc pl-5 text-error">
 								{#each visibleFailures as failure}

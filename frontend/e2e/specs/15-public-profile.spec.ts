@@ -7,7 +7,7 @@ import { getBookId, seedBooks, seedReview } from '../fixtures/seed.api';
 async function createShareLink(
 	page: Page,
 	name: string,
-	options: { sections?: string[]; language?: string } = {}
+	options: { sections?: string[]; statistics?: string[]; language?: string } = {}
 ) {
 	const section = page.locator('#section-share-profile');
 	await section.scrollIntoViewIfNeeded();
@@ -23,6 +23,14 @@ async function createShareLink(
 	if (options.sections) {
 		for (const sectionKey of options.sections) {
 			await dialog.locator(`input[name="share-link-section"][value="${sectionKey}"]`).check();
+		}
+	}
+
+	// Only reachable once the statistics section above is checked: the dialog
+	// hides the per-statistic checkboxes until then.
+	if (options.statistics) {
+		for (const statKey of options.statistics) {
+			await dialog.locator(`input[name="share-link-statistic"][value="${statKey}"]`).check();
 		}
 	}
 
@@ -231,6 +239,74 @@ test.describe('Public profile picture', () => {
 		const hiddenPage = await openIncognito(browser, shareUrl);
 		await expect(hiddenPage.locator('main img[src*="/avatar"]')).toHaveCount(0);
 		await hiddenPage.close();
+	});
+
+	test('15.13 ownership distribution pairs each state with its count and chart colour', async ({ page, browser }) => {
+		// Seed one book per possession state under test so the ownership
+		// distribution cannot collapse into a single row. The counts themselves
+		// are not asserted as literals: other specs leave books in this shared
+		// library, so they come from the same API answer the page is built
+		// from. What is pinned is the part the page owns, namely which label,
+		// which colour and which count travel together, and in which order.
+		await seedBooks(page, [
+			{ title: 'Distribution Owned Book', author: 'E2E Author', page_count: 100, reading_status: 'read', date_started: '2023-01-01', date_finished: '2023-01-10' },
+			{ title: 'Distribution Borrowed Book', author: 'E2E Author', page_count: 100, reading_status: 'read', acquisition_status: 'borrowed', date_started: '2023-02-01', date_finished: '2023-02-10' },
+			{ title: 'Distribution Not Owned Book', author: 'E2E Author', page_count: 100, reading_status: 'read', acquisition_status: 'not_owned_anymore', date_started: '2023-03-01', date_finished: '2023-03-10' }
+		]);
+
+		const shareUrl = await createShareLink(page, 'Distribution Pairing', {
+			sections: ['username', 'statistics'],
+			statistics: ['acquisition_status_distribution']
+		});
+
+		const publicPage = await openIncognito(browser, shareUrl);
+		const token = shareUrl.split('/p/')[1];
+		const profile = await (await publicPage.request.get(`/api/public-profiles/${token}`)).json();
+		const distribution = profile.statistics.acquisition_status_distribution as Record<string, number>;
+
+		// Written out in the order the page renders it, with the colour the
+		// public profile page assigns to each state.
+		const keys = ['owned', 'borrowed', 'digital_access', 'to_acquire', 'not_owned_anymore'];
+		const labels = ['Owned', 'Borrowed', 'Digital access', 'Needs to be acquired', 'Not owned anymore'];
+		const colours = ['bg-primary', 'bg-secondary', 'bg-info', 'bg-warning', 'bg-neutral'];
+		const expected = keys
+			.map((key, index) => ({ label: labels[index], colour: colours[index], count: distribution[key] }))
+			.filter((row) => row.count > 0);
+		// Without three rows the pairing below could be satisfied by a single
+		// colour repeated.
+		expect(expected.length).toBeGreaterThanOrEqual(3);
+
+		const card = publicPage
+			.locator('article.card')
+			.filter({ has: publicPage.getByRole('heading', { name: 'Books by Ownership' }) });
+		await expect(card).toHaveCount(1);
+		// The Distribution card holds one section per enabled statistic (the
+		// status distribution is on by default), so the rows have to be taken
+		// from the ownership section alone.
+		const section = card
+			.locator('section')
+			.filter({ has: publicPage.getByRole('heading', { name: 'Books by Ownership' }) });
+		await expect(section).toHaveCount(1);
+
+		const rendered = await section
+			.locator('div.mt-4 > div')
+			.evaluateAll((rows) =>
+				rows.map((row) => ({
+					label: row.querySelector('span.truncate')?.textContent?.trim() ?? '',
+					count: row.querySelector('span.tabular-nums span.font-semibold')?.textContent?.trim() ?? '',
+					colour: row.querySelector('span[aria-hidden="true"]')?.className ?? ''
+				}))
+			);
+
+		expect(rendered).toEqual(
+			expected.map((row) => ({
+				label: row.label,
+				count: String(row.count),
+				colour: `h-2 w-2 shrink-0 rounded-full ${row.colour}`
+			}))
+		);
+
+		await publicPage.close();
 	});
 });
 

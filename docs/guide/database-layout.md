@@ -73,6 +73,9 @@ erDiagram
         integer id PK
         varchar title
         varchar subtitle
+        varchar(255) series
+        integer volume_number
+        %% Index ix_book_series on (user_id, series)
         varchar isbn
         varchar cover_url
         varchar publisher
@@ -303,6 +306,8 @@ A book in the user's library.
 | `id` | `INTEGER` | PK | Auto-increment |
 | `title` | `VARCHAR` | NOT NULL, INDEX |  |
 | `subtitle` | `VARCHAR` |  |  |
+| `series` | `VARCHAR(255)` | INDEX |  |
+| `volume_number` | `INTEGER` |  |  |
 | `isbn` | `VARCHAR` |  |  |
 | `cover_url` | `VARCHAR` |  |  |
 | `publisher` | `VARCHAR` |  |  |
@@ -321,6 +326,8 @@ A book in the user's library.
 | `date_finished` | `DATETIME` | INDEX | UTC |
 
 **Unique constraint:** `(user_id, isbn)`: uq_book_user_id_isbn
+
+**Index:** `(user_id, series)`: ix_book_series
 
 ### `embed_token`
 
@@ -446,6 +453,7 @@ Per-user settings such as language, timezone, and theme.
 | `gamification_enabled` | `BOOLEAN` | NOT NULL | default True |
 | `auto_set_date_started` | `BOOLEAN` | NOT NULL | default True |
 | `auto_set_date_finished` | `BOOLEAN` | NOT NULL | default True |
+| `date_input_auto_advance` | `BOOLEAN` | NOT NULL | default False; advance completed date segments automatically while typing |
 | `statistics_range` | `VARCHAR(20)` | NOT NULL | default `alltime` |
 | `statistics_custom_from` | `DATE` |  |  |
 | `statistics_custom_to` | `DATE` |  |  |

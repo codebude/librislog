@@ -246,7 +246,7 @@ def test_user_autoincrement_revision_upgrade_fresh_database(
     """A fresh database ends up with an AUTOINCREMENT user primary key."""
     cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -273,7 +273,7 @@ def test_user_autoincrement_revision_rebuild_preserves_rows_and_indexes(
     finally:
         engine.dispose()
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -303,7 +303,7 @@ def test_user_autoincrement_revision_never_reuses_a_deleted_id(
     """After the rebuild, the next user gets MAX(id) + 1, never a freed id."""
     cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
     command.upgrade(cfg, USER_AUTOINC_PARENT_REV)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -324,7 +324,7 @@ def test_user_autoincrement_email_stays_unique_after_rebuild(
     """The inline UNIQUE on email survives the table rebuild."""
     cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
     command.upgrade(cfg, USER_AUTOINC_PARENT_REV)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -340,7 +340,7 @@ def test_user_autoincrement_revision_upgrade_is_idempotent(
 ) -> None:
     """Re-running the revision on a rebuilt schema is a no-op, not an error."""
     cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -351,7 +351,7 @@ def test_user_autoincrement_revision_upgrade_is_idempotent(
     # Pretend the revision never ran: the rebuild must detect AUTOINCREMENT and
     # leave the existing table (and its row) exactly as it is.
     command.stamp(cfg, USER_AUTOINC_PARENT_REV)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -371,7 +371,7 @@ def test_user_autoincrement_revision_downgrade_is_clean_and_idempotent(
 ) -> None:
     """Downgrade rebuilds without AUTOINCREMENT and keeps rows; a re-run is safe."""
     cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, USER_AUTOINC_REV)
 
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -400,3 +400,175 @@ def test_user_autoincrement_revision_downgrade_is_clean_and_idempotent(
     command.stamp(cfg, USER_AUTOINC_REV)
     command.downgrade(cfg, USER_AUTOINC_PARENT_REV)
     assert _alembic_version(db_path) == USER_AUTOINC_PARENT_REV
+
+
+DATE_INPUT_AUTO_ADVANCE_REV = "a6b7c8d9e0f1"
+
+
+def test_date_input_auto_advance_revision_defaults_existing_rows_to_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
+    command.upgrade(cfg, USER_AUTOINC_REV)
+
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("INSERT INTO usersettings (user_id, language) VALUES (1, 'en')")
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(cfg, DATE_INPUT_AUTO_ADVANCE_REV)
+
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        columns = {column["name"] for column in sa.inspect(engine).get_columns("usersettings")}
+        assert "date_input_auto_advance" in columns
+        with engine.connect() as conn:
+            value = conn.execute(
+                sa.text("SELECT date_input_auto_advance FROM usersettings WHERE user_id = 1")
+            ).scalar()
+        assert value == 0
+    finally:
+        engine.dispose()
+    assert _alembic_version(db_path) == DATE_INPUT_AUTO_ADVANCE_REV
+
+    command.downgrade(cfg, USER_AUTOINC_REV)
+
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        columns = {column["name"] for column in sa.inspect(engine).get_columns("usersettings")}
+        assert "date_input_auto_advance" not in columns
+    finally:
+        engine.dispose()
+    assert _alembic_version(db_path) == USER_AUTOINC_REV
+
+
+REPAIR_MEDIUM_REV = "c4d5e6f7a8b9"
+REPAIR_MEDIUM_PARENT_REV = "a6b7c8d9e0f1"
+
+
+def _insert_book_with_medium(db_path: Path, title: str, medium: str | None) -> None:
+    """Insert one book directly into the scratch database at the parent revision."""
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    """
+                    INSERT INTO book (title, page_count, reading_status, date_added,
+                                      acquisition_status, user_id, medium)
+                    VALUES (:title, 100, 'want_to_read', '2026-01-01 00:00:00',
+                            'owned', 1, :medium)
+                    """
+                ),
+                {"title": title, "medium": medium},
+            )
+    finally:
+        engine.dispose()
+
+
+def _poison_medium(db_path: Path, title: str, medium: str) -> None:
+    """Write a raw medium into the column with a bare UPDATE, bypassing the ORM.
+
+    This is how a poisoned row gets back after a downgrade: the endpoint that
+    created it wrote the column without validation, so the test writes it the
+    same way.
+    """
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("UPDATE book SET medium = :medium WHERE title = :title"),
+                {"medium": medium, "title": title},
+            )
+    finally:
+        engine.dispose()
+
+
+def _medium_values_by_title(db_path: Path) -> dict[str, str | None]:
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                sa.text("SELECT title, medium FROM book ORDER BY title")
+            ).all()
+        return {title: medium for title, medium in rows}
+    finally:
+        engine.dispose()
+
+
+def test_repair_medium_revision_nulls_poisoned_values_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The medium repair revision nulls enum-invalid values and keeps valid rows.
+
+    The data-hygiene batch endpoint used to write unvalidated strings into
+    ``book.medium`` (issue #156). One book per enum name is seeded so a typo in
+    the migration's whitelist cannot null a legitimate value unseen, and the
+    invalid set covers the shapes the poisoned endpoint left behind: a made-up
+    string, the display form, and an empty string. None of those is readable by
+    the ORM enum (loading such a row raises ``LookupError``), so nulling them
+    loses nothing a user could ever have displayed. The downgrade is a clean
+    no-op because a data cleanup cannot be reversed, and the repair runs again
+    on the next upgrade, so a row poisoned once more after that downgrade is
+    nulled a second time instead of surviving behind an "already repaired"
+    shortcut.
+    """
+    cfg, db_path = _scratch_alembic_config(tmp_path, monkeypatch)
+    command.upgrade(cfg, REPAIR_MEDIUM_PARENT_REV)
+
+    seeded = {
+        # One book per legitimate enum name, exactly as the ORM stores them.
+        "Name Print": "print",
+        "Name Ebook": "ebook",
+        "Name Audiobook": "audiobook",
+        "Name Comic": "comic_graphic_novel",
+        "Name Magazine": "magazine_newspaper",
+        # Values the application could never have displayed: all nulled.
+        "Invalid Word": "Stupid-medium",
+        "Invalid Display": "Print",
+        "Invalid Empty": "",
+        "No Medium": None,
+    }
+    for title, medium in seeded.items():
+        _insert_book_with_medium(db_path, title, medium)
+
+    command.upgrade(cfg, REPAIR_MEDIUM_REV)
+
+    expected = {
+        "Name Print": "print",
+        "Name Ebook": "ebook",
+        "Name Audiobook": "audiobook",
+        "Name Comic": "comic_graphic_novel",
+        "Name Magazine": "magazine_newspaper",
+        "Invalid Word": None,
+        "Invalid Display": None,
+        "Invalid Empty": None,
+        "No Medium": None,
+    }
+    assert _medium_values_by_title(db_path) == expected
+    assert _alembic_version(db_path) == REPAIR_MEDIUM_REV
+
+    command.downgrade(cfg, REPAIR_MEDIUM_PARENT_REV)
+
+    # Downgrade is a no-op: the data stays as the upgrade left it.
+    assert _medium_values_by_title(db_path) == expected
+    assert _alembic_version(db_path) == REPAIR_MEDIUM_PARENT_REV
+
+    # Re-heal cycle: the endpoint stayed unvalidated on the parent revision in
+    # the real world (an older app version), so a downgrade followed by a new
+    # poison is a state an installation can actually reach. Poison one row
+    # again with a raw UPDATE and confirm the repair is not a one-shot.
+    _poison_medium(db_path, "Invalid Word", "Stupid-medium")
+    assert _medium_values_by_title(db_path)["Invalid Word"] == "Stupid-medium"
+
+    command.upgrade(cfg, REPAIR_MEDIUM_REV)
+
+    # The re-poisoned row is NULL again and the five legitimate enum names are
+    # still exactly what the first repair left them: the second repair cannot
+    # have skipped the update or widened its predicate.
+    assert _medium_values_by_title(db_path) == expected
+    assert _alembic_version(db_path) == REPAIR_MEDIUM_REV

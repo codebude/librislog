@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Literal, Optional
+from urllib.parse import urlparse
 
 import httpx
 import pycountry
@@ -27,8 +28,17 @@ from defusedxml import ElementTree as SafeET
 from defusedxml.common import DefusedXmlException
 
 from app.config import settings
+from app.models import SERIES_MAX_LENGTH
 from app.schemas import BookImportCandidate
-from app.services.cover_import import is_safe_cover_import_url
+# ``get_with_safe_redirects`` is public precisely because it is the repo's one
+# implementation of hop-by-hop validated redirects; the Google Books cover probe
+# reuses it instead of re-implementing the redirect walk.
+from app.services.cover_import import (
+    TooManyRedirectsError,
+    UnsafeRedirectError,
+    get_with_safe_redirects,
+    is_safe_cover_import_url,
+)
 from app.services.isbn_utils import normalize_isbn
 
 logger = logging.getLogger(__name__)
@@ -47,6 +57,12 @@ INVENTAIRE_COVER_BASE_URL: str = "https://inventaire.io/img/entities"
 # silently dropped by egress firewalls. Give it a shorter budget than the shared
 # client so a blocked LoC cannot hold up the whole search.
 _LOC_TIMEOUT_SECONDS: float = 5.0
+
+# BnF holds the only measured overrun in this repository: one Dublin Core
+# response came back in 10.83 seconds against the shared 10 second client budget,
+# while the other Dublin Core searches in that probe set answered in 1.4 to
+# 6.6 seconds. 15 seconds keeps a slow BnF answer instead of dropping it at the cutoff.
+_BNF_TIMEOUT_SECONDS: float = 15.0
 
 _USER_AGENT: str = "LibrisLog/1.0 (book import; +https://github.com/codebude/librislog)"
 
@@ -79,6 +95,12 @@ query BookMappingsQuery($where: book_mappings_bool_exp!) {
         taggings {
           tag { tag }
         }
+        book_series {
+          series {
+            name
+          }
+          position
+        }
       }
       contributions {
         author { name }
@@ -91,7 +113,40 @@ query BookMappingsQuery($where: book_mappings_bool_exp!) {
 # 5xx codes that are worth retrying (transient backend / rate-limit errors)
 _RETRYABLE_STATUSES: set[int] = {429, 500, 502, 503, 504}
 _MAX_RETRIES: int = 3
+_RATE_LIMIT_ATTEMPT_LIMIT: int = 2
 _RETRY_BASE_DELAY: float = 1.0
+_RETRY_AFTER_MAX_DELAY: float = 20.0
+
+
+def _retry_plan(response: httpx.Response, attempt: int) -> tuple[int, float] | None:
+    """Return the attempt budget and delay for a retry, if one is allowed."""
+    # Budgets follow the current response status, not attempts spent per status.
+    # So 503 then 429 stops at two requests, but 429 then three 503s reaches four.
+    if response.status_code not in _RETRYABLE_STATUSES:
+        return None
+    attempt_limit = (
+        _RATE_LIMIT_ATTEMPT_LIMIT
+        if response.status_code == 429
+        else _MAX_RETRIES + 1
+    )
+    if attempt + 1 >= attempt_limit:
+        return None
+
+    retry_after = response.headers.get("Retry-After")
+    # Only delta-seconds is supported. Empty, malformed and HTTP-date values fall
+    # back to exponential backoff; HTTP-date parsing is deliberately not attempted.
+    if isinstance(retry_after, str):
+        value = retry_after.strip()
+        if value.isascii() and value.isdigit():
+            significant = value.lstrip("0") or "0"
+            # Avoid converting an arbitrarily long header before applying the cap.
+            if len(significant) > len(str(int(_RETRY_AFTER_MAX_DELAY))):
+                return attempt_limit, _RETRY_AFTER_MAX_DELAY
+            return attempt_limit, min(float(int(significant)), _RETRY_AFTER_MAX_DELAY)
+
+    delay = _RETRY_BASE_DELAY * (2 ** attempt) + random.uniform(0, 0.25)
+    return attempt_limit, delay
+
 
 # Google Books imageLinks size keys in preference order (largest first)
 _COVER_SIZE_PREFERENCE: list[str] = ["extraLarge", "large", "medium", "small", "thumbnail", "smallThumbnail"]
@@ -111,6 +166,12 @@ class SourceBackendError(Exception):
     ) -> None:
         self.source = source
         self.status_code = status_code
+        if status_code == 429:
+            self.reason: Literal["rate_limited", "unreachable", "unexpected_response"] = "rate_limited"
+        elif status_code is None:
+            self.reason = "unreachable"
+        else:
+            self.reason = "unexpected_response"
         super().__init__(f"{source} backend error")
 
 
@@ -339,7 +400,7 @@ async def search_with_progress(
                     results = gb_results
                 except SourceBackendError as exc:
                     logger.warning("Google Books backend error for %r: status=%s", query, exc.status_code)
-                    yield {"stage": "google_books", "status": "error", "reason": "backend_error"}
+                    yield {"stage": "google_books", "status": "error", "reason": exc.reason}
         else:
             enabled_sources = [s for s in _build_sources(hardcover_api_token) if s.enabled()]
 
@@ -373,12 +434,12 @@ async def search_with_progress(
                             "%s backend error for %r: status=%s", spec.stage, query, exc.status_code
                         )
                         all_events[spec.stage].append(
-                            {"stage": spec.stage, "status": "error", "reason": "backend_error"}
+                            {"stage": spec.stage, "status": "error", "reason": exc.reason}
                         )
                     except Exception:
                         logger.exception("%s search error", spec.stage)
                         all_events[spec.stage].append(
-                            {"stage": spec.stage, "status": "error", "reason": "backend_error"}
+                            {"stage": spec.stage, "status": "error", "reason": "unexpected_response"}
                         )
 
                 await asyncio.gather(*[_run_source(s) for s in runnable])
@@ -425,7 +486,7 @@ async def search_with_progress(
                         results = gb_results
                     except SourceBackendError as exc:
                         logger.warning("Google Books backend error for %r: status=%s", query, exc.status_code)
-                        yield {"stage": "google_books", "status": "error", "reason": "backend_error"}
+                        yield {"stage": "google_books", "status": "error", "reason": exc.reason}
 
         yield {"stage": "complete", "results": [r.model_dump() for r in results]}
     except Exception as exc:
@@ -529,6 +590,207 @@ async def search(
             await client.aclose()
 
 
+# ── Series names and positions ────────────────────────────────────────────────
+
+#: A digit run longer than this states no volume number. Nine characters is far
+#: past any real series position while still refusing the dates and publication
+#: years that drift into a position field.
+_MAX_SERIES_DIGITS: int = 9
+
+#: The largest position that cap allows, as a number rather than a length. The
+#: guards below compare a value against this instead of measuring
+#: ``len(str(value))``, because Python refuses to convert an integer with more
+#: than 4300 digits to a string at all: a length check raises on the very value it
+#: exists to refuse, and these parsers promise never to raise.
+_MAX_SERIES_POSITION: int = 10**_MAX_SERIES_DIGITS - 1
+
+#: The characters that make a digit run something other than a volume number:
+#: hyphen-minus, the en dash (``\u2013``) and em dash (``\u2014``) a reference
+#: sets a range with, and the typographic minus sign (``\u2212``) a catalogue
+#: prints in front of a number. Sources use all four, so a refusal that knows only
+#: the ASCII hyphen lets the others through.
+_MINUS_AND_DASH_CHARACTERS = "-\u2013\u2014\u2212"
+
+#: One of those characters with nothing but spaces between it and the digit run
+#: states a negative position, which no path of this application may store.
+_NEGATION_IN_FRONT_OF_DIGITS = re.compile(rf"[{re.escape(_MINUS_AND_DASH_CHARACTERS)}]\s*$")
+
+#: One of them with another digit behind the run states a range rather than one
+#: volume: the ``1-7`` of a box set, however its dashes are typed.
+_RANGE_BEHIND_DIGITS = re.compile(rf"^\s*[{re.escape(_MINUS_AND_DASH_CHARACTERS)}]\s*\d")
+
+
+def _parse_series_position(value: object) -> Optional[int]:
+    """Return the integer a series position states, or None for anything else.
+
+    Open Library reports positions as free text: ``1``, ``no. 12``, ``t. 3``,
+    ``1 (of 5)``. Never raises: a non-string, a string with no digits, and a
+    digit run longer than nine characters all return None. The length cap
+    refuses dates and a publication year that drifted into the position field
+    without needing an HTTP-visible range check.
+
+    Two shapes are refused with a debug log, both of them a value the source
+    actually states rather than a volume number for this book:
+
+    - A span. ``1-7`` is a box set covering seven volumes, and storing volume 1
+      for it is the wrong-volume guess D8 refuses to make. A span is typed with
+      hyphen-minus, an en dash or an em dash, so the check knows all of them.
+    - A negative. ``-3``, ``tome -3`` and the typographic minus spelling state a
+      position behind the first volume, and no path of this application stores
+      one: the schemas refuse a negative volume outright. Reading the digits and
+      dropping the sign would store the wrong volume for that book.
+    """
+    if not isinstance(value, str):
+        return None
+    match = re.search(r"\d+", value)
+    if match is None or len(match.group()) > _MAX_SERIES_DIGITS:
+        return None
+    if _NEGATION_IN_FRONT_OF_DIGITS.search(value[: match.start()]) or _RANGE_BEHIND_DIGITS.match(
+        value[match.end() :]
+    ):
+        logger.debug("Series position %r states a negative or a span, not one volume: nothing stored", value)
+        return None
+    return int(match.group())
+
+
+def _first_series_name(value: object) -> Optional[str]:
+    """Return the first series name a source reported, or None for anything else.
+
+    Both sources that report a series report it as a list. Open Library's
+    ``series_name`` entries are bare names; a Hardcover ``book_series`` row holds
+    the name one level down, in the ``series`` the row points at, and in the
+    flatter shape as its own ``name``. D10: one book holds one series, so entry 0
+    wins and the caller logs what was discarded. Never raises, and a bare string
+    is never indexed into, because entry 0 of ``"Harry Potter"`` would otherwise
+    be stored as ``"H"``.
+
+    Entry 0 is taken strictly rather than as the first usable entry, and that is
+    deliberate: ``series_name`` and ``series_position`` are two independent lists,
+    so the only pairing this code can vouch for is entry 0 of each. Taking the
+    first usable entry of each list on its own can pair one volume's name with
+    another volume's position, and a book shelved in the wrong series costs more
+    than a book with no series. An empty entry 0 therefore yields no name even
+    when a later entry names one.
+    """
+    if not isinstance(value, list) or not value:
+        return None
+    entry = value[0]
+    name: object = None
+    if isinstance(entry, str):
+        name = entry
+    elif isinstance(entry, dict):
+        name = entry.get("name")
+        if not isinstance(name, str):
+            nested = entry.get("series")
+            if isinstance(nested, dict):
+                name = nested.get("name")
+    if not isinstance(name, str):
+        return None
+    # Trimmed here, where a source's name enters the library, the same way the
+    # schemas trim a name someone types: one series must not become two because
+    # of surrounding spaces.
+    name = name.strip()
+    # The column limit, and refused here rather than at the schema, because a
+    # longer name cannot reach that limit at all: a ``BookImportCandidate``
+    # validates on construction, so a source that reported a name of
+    # ``SERIES_MAX_LENGTH`` plus one characters would raise inside the mapper. In
+    # the Open Library path the mapper runs outside the request handler (see 7.1
+    # of plan 93), so that raise is reported as one source-wide failure and every
+    # candidate of the search is lost. Refusing the name costs one book its series
+    # instead.
+    if not name or len(name) > SERIES_MAX_LENGTH:
+        return None
+    return name
+
+
+def _first_series_position(value: object) -> Optional[int]:
+    """Return the volume number an Open Library ``series_position`` states.
+
+    The measured shape is a one-entry list (``["1"]``, and ``["1-7"]`` for a box
+    set). A value outside a list is refused rather than parsed: a bare string at
+    this key means the payload stopped matching the shape the field is documented
+    with, and guessing from an off-spec value is what D8 rules out.
+    """
+    if not isinstance(value, list) or not value:
+        return None
+    return _parse_series_position(value[0])
+
+
+def _hardcover_series_position(position: object) -> Optional[int]:
+    """Return the volume number a Hardcover ``position`` value states, or None.
+
+    Hardcover stores a position as a number (its own schema calls it "the numeric
+    position of the book in the series"), so the text parser above would refuse
+    every value it really sends; a string position still goes through that
+    parser. Never raises, and answers None for the values that state no single
+    volume: a fraction, which sits between two volumes, a negative, which the
+    schemas refuse outright (D8: a volume number is zero or higher, and a
+    ``BookImportCandidate`` rejects one on construction), and a boolean, which
+    Python would otherwise read as ``0`` or ``1``.
+
+    The size cap is a numeric comparison. Turning the value into a string to
+    measure it would raise on the largest values, because Python refuses to
+    stringify an integer with more than 4300 digits, and this function's promise
+    is that a strange position costs a book its volume and nothing more.
+    """
+    if isinstance(position, bool):
+        return None
+    if isinstance(position, int):
+        if position < 0 or position > _MAX_SERIES_POSITION:
+            return None
+        return position
+    if isinstance(position, float):
+        if position < 0 or not position.is_integer():
+            return None
+        whole = int(position)
+        return whole if whole <= _MAX_SERIES_POSITION else None
+    return _parse_series_position(position)
+
+
+def _first_hardcover_series_position(value: object) -> Optional[int]:
+    """Return the volume number the first ``book_series`` row states, or None."""
+    if not isinstance(value, list) or not value or not isinstance(value[0], dict):
+        return None
+    return _hardcover_series_position(value[0].get("position"))
+
+
+def _hardcover_series_rows(book_node: object) -> object:
+    """The ``book_series`` rows hanging off a Hardcover book node, or None.
+
+    A null node reads as no rows rather than raising. ``edition.get("book", {})``
+    is not enough here: when the payload carries an explicit ``"book": null`` the
+    key is present, so the default never applies and the value is ``None``, and
+    ``None.get("book_series")`` is an ``AttributeError``. ``map_hardcover`` is
+    called bare in its loop and ``_search_hardcover`` swallows the exception into
+    an empty result, so one such edition would discard every Hardcover candidate
+    of the search.
+
+    Scope, stated so nobody reads this helper as finished work on the null path:
+    the taggings read and the description read in ``map_hardcover`` use the
+    unsafe ``edition.get("book", {})`` shape too, and both run before this line.
+    They are a separate two line follow-up with its own evidence, deliberately not
+    folded in here, so a null book node still costs a Hardcover search today (see
+    ``test_map_hardcover_still_crashes_on_the_taggings_read_for_a_null_book``).
+    """
+    if not isinstance(book_node, dict):
+        return None
+    return book_node.get("book_series")
+
+
+def _log_discarded_series_names(value: object, context: str) -> None:
+    """Log the series names that entry 0 did not keep (D10).
+
+    Debug rather than warning: box sets and omnibuses carry several names as a
+    matter of course, so a warning would be noise on every search.
+
+    The slice of the discarded entries is only built when debug logging is on.
+    Without that check every search of every source copies the tail of each
+    multi-series list to hand a list to a logger that is going to drop it.
+    """
+    if isinstance(value, list) and len(value) > 1 and logger.isEnabledFor(logging.DEBUG):
+        logger.debug("Discarded extra series names for %s: %s", context, value[1:])
+
+
 # ── Open Library ──────────────────────────────────────────────────────────────
 
 
@@ -545,13 +807,19 @@ async def _search_open_library(
     if search_type == "isbn":
         params: dict = {
             "q": f"isbn:{query}",
-            "fields": "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,subject,cover_i,language",
+            "fields": (
+                "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,"
+                "subject,cover_i,language,subtitle,series_name,series_position"
+            ),
             "limit": 5,
         }
     else:
         params = {
             "q": query,
-            "fields": "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,subject,cover_i,language",
+            "fields": (
+                "title,author_name,isbn,publisher,first_publish_year,number_of_pages_median,"
+                "subject,cover_i,language,subtitle,series_name,series_position"
+            ),
             "limit": 10,
         }
 
@@ -603,9 +871,18 @@ def map_open_library(doc: dict) -> BookImportCandidate:
     languages: list[str] = doc.get("language") or []
     language = _normalize_language_code(languages[0] if languages else None)
 
+    # Series: measured shape is a list for both keys (``series_name=['Discworld']``,
+    # ``series_position=['8']``). The reads below refuse every other shape, because
+    # this mapper runs outside the request handler of ``_search_open_library`` and
+    # one raise there costs every Open Library candidate of the search (D20).
+    series_names = doc.get("series_name")
+    _log_discarded_series_names(series_names, isbn or doc.get("title") or "unknown")
+
     return BookImportCandidate(
         title=doc["title"],
         subtitle=doc.get("subtitle") or None,
+        series=_first_series_name(series_names),
+        volume_number=_first_series_position(doc.get("series_position")),
         author=author,
         authors=authors,
         isbn=isbn,
@@ -661,11 +938,12 @@ async def _search_google_books(
             logger.warning("Google Books request failed (attempt %d): %s", attempt + 1, exc)
             raise SourceBackendError("google_books") from exc
 
-        if resp.status_code in _RETRYABLE_STATUSES and attempt < _MAX_RETRIES:
-            delay = _RETRY_BASE_DELAY * (2 ** attempt) + random.uniform(0, 0.25)
+        retry_plan = _retry_plan(resp, attempt)
+        if retry_plan is not None:
+            attempt_limit, delay = retry_plan
             logger.warning(
-                "Google Books returned %d on attempt %d/%d — retrying in %.2fs",
-                resp.status_code, attempt + 1, _MAX_RETRIES + 1, delay,
+                "Google Books returned %d on attempt %d/%d, retrying in %.2fs",
+                resp.status_code, attempt + 1, attempt_limit, delay,
             )
             await asyncio.sleep(delay)
             continue
@@ -711,6 +989,36 @@ async def _search_google_books(
     return candidates
 
 
+def _upgrade_cover_url_scheme(url: object) -> str | None:
+    """Return *url* with an ``http`` scheme upgraded to ``https``, case-insensitively.
+
+    Returns None when *url* is not a string or does not use http or https, so
+    a malformed or hostile payload value is dropped rather than requested. A
+    plain substring ``replace("http://", "https://")`` is bypassable by an
+    uppercase ``HTTP://`` value, which httpx would still treat as http, so the
+    scheme is compared via ``urlparse`` instead. The returned URL always
+    carries a lowercase ``https`` prefix: httpx normalises scheme case, but
+    this repo's own scheme gate :func:`is_external_cover_url` does not, so an
+    uppercase ``HTTPS://`` value must be normalised here rather than reach the
+    request checks.
+    """
+    if not isinstance(url, str):
+        return None
+
+    try:
+        scheme = urlparse(url).scheme.lower()
+    except ValueError:
+        return None
+
+    if scheme not in {"http", "https"}:
+        return None
+
+    _prefix, sep, rest = url.partition("://")
+    if not sep:  # pragma: no cover - urlparse only yields an http(s) scheme after a "://"
+        return None
+    return "https://" + rest
+
+
 async def _best_google_books_cover(
     item_id: str | None,
     fallback_url: str | None,
@@ -723,6 +1031,13 @@ async def _best_google_books_cover(
       - a content-type of image/* and no content-length (CDN omits it), or
       - a content-length exceeding _MIN_COVER_BYTES (filters placeholder pages).
     Falls back to the search-result thumbnail when nothing better is available.
+
+    Every URL taken from the Google Books payload is checked with
+    :func:`~app.services.cover_import.is_safe_cover_import_url` before it is
+    requested, and redirects are followed by
+    :func:`~app.services.cover_import.get_with_safe_redirects` one validated
+    hop at a time, never by httpx. A refused candidate never raises: it is
+    skipped, and the function keeps its "no cover found" fallback behaviour.
     """
     # ── 1. Fetch full volume to get all imageLink sizes ────────────────────────
     image_links: dict = {}
@@ -735,42 +1050,89 @@ async def _best_google_books_cover(
         except httpx.HTTPError as exc:
             logger.debug("Could not fetch volume %s for cover resolution: %s", item_id, exc)
 
-    # ── 2. Build candidate list in preference order ───────────────────────────
+    # ── 2. Build candidate list in preference order, enforcing the scheme ──────
     candidates: list[str] = []
     for size in _COVER_SIZE_PREFERENCE:
         url = image_links.get(size)
-        if url:
-            candidates.append(url.replace("http://", "https://"))
+        if not url:
+            continue
+        upgraded = _upgrade_cover_url_scheme(url)
+        if upgraded is None:
+            logger.warning(
+                "Volume %s: imageLink %s=%r has a disallowed URL scheme, skipping",
+                item_id, size, url,
+            )
+            continue
+        candidates.append(upgraded)
 
     # Ensure the search-result thumbnail is always available as last resort
-    if fallback_url:
-        clean_fallback = fallback_url.replace("http://", "https://")
-        if clean_fallback not in candidates:
-            candidates.append(clean_fallback)
+    clean_fallback = _upgrade_cover_url_scheme(fallback_url) if fallback_url else None
+    if fallback_url and clean_fallback is None:
+        logger.warning(
+            "Volume %s: thumbnail %r has a disallowed URL scheme, dropping it",
+            item_id, fallback_url,
+        )
+    if clean_fallback and clean_fallback not in candidates:
+        candidates.append(clean_fallback)
 
-    # ── 3. Probe each candidate with a HEAD request ───────────────────────────
+    # ── 3. Probe each candidate with a HEAD request over validated redirects ───
     for url in candidates:
+        if not is_safe_cover_import_url(url):
+            logger.warning(
+                "Volume %s: cover URL %s points to a restricted or unresolvable "
+                "target, skipping",
+                item_id, url,
+            )
+            continue
         try:
-            head = await client.head(url, follow_redirects=True)
-            if head.status_code != 200:
-                logger.debug("Cover %s → HTTP %d, skipping", url, head.status_code)
-                continue
-            content_type = head.headers.get("content-type", "")
-            if not content_type.startswith("image/"):
-                logger.debug("Cover %s → non-image content-type %r, skipping", url, content_type)
-                continue
-            content_length = int(head.headers.get("content-length", 0))
-            if 0 < content_length < _MIN_COVER_BYTES:
-                logger.debug("Cover %s → too small (%d bytes), skipping", url, content_length)
-                continue
-            logger.debug("Best cover for volume %s: %s (%d bytes)", item_id, url, content_length)
-            return url
+            head = await get_with_safe_redirects(
+                lambda target: client.head(target, follow_redirects=False),
+                url,
+            )
+        except (UnsafeRedirectError, TooManyRedirectsError) as exc:
+            logger.warning("Volume %s: cover probe for %s refused: %s", item_id, url, exc)
+            continue
         except httpx.HTTPError as exc:
             logger.debug("HEAD %s failed: %s", url, exc)
             continue
 
-    # Nothing validated — return raw fallback (may be None)
-    return fallback_url.replace("http://", "https://") if fallback_url else None
+        if head.status_code != 200:
+            logger.debug("Cover %s → HTTP %d, skipping", url, head.status_code)
+            continue
+        content_type = head.headers.get("content-type", "")
+        if not content_type.startswith("image/"):
+            logger.debug("Cover %s → non-image content-type %r, skipping", url, content_type)
+            continue
+        raw_content_length = head.headers.get("content-length")
+        try:
+            # A missing header keeps its existing "unknown size" meaning: the
+            # size gate below passes, as some CDNs omit it. A present but
+            # unparsable value skips this candidate instead of raising, so one
+            # garbage header cannot take down the whole search.
+            content_length = int(raw_content_length or 0)
+        except (TypeError, ValueError):
+            logger.debug(
+                "Cover %s → unparsable content-length %r, skipping", url, raw_content_length
+            )
+            continue
+        if 0 < content_length < _MIN_COVER_BYTES:
+            logger.debug("Cover %s → too small (%d bytes), skipping", url, content_length)
+            continue
+        logger.debug("Best cover for volume %s: %s (%d bytes)", item_id, url, content_length)
+        return url
+
+    # Nothing validated — return the fallback, but only when it is a safe URL
+    # in its own right (may be None).
+    if clean_fallback is None:
+        return None
+    if not is_safe_cover_import_url(clean_fallback):
+        logger.warning(
+            "Volume %s: fallback cover URL %s points to a restricted or "
+            "unresolvable target, returning no cover",
+            item_id, clean_fallback,
+        )
+        return None
+    return clean_fallback
 
 
 def map_google_books(item: dict) -> BookImportCandidate:
@@ -787,11 +1149,11 @@ def map_google_books(item: dict) -> BookImportCandidate:
     isbns_10 = [i["identifier"] for i in identifiers if i.get("type") == "ISBN_10"]
     isbn = (isbns_13 or isbns_10 or [None])[0]
 
-    # Cover image: use thumbnail, upgrade to https
+    # Cover image: use thumbnail, upgraded to https through the same strict
+    # scheme helper the cover probe uses, so a non-string or non-http payload
+    # value yields no cover instead of raising.
     image_links: dict = vi.get("imageLinks") or {}
-    cover_url = image_links.get("thumbnail")
-    if cover_url:
-        cover_url = cover_url.replace("http://", "https://")
+    cover_url = _upgrade_cover_url_scheme(image_links.get("thumbnail"))
 
     # Published year: publishedDate can be "YYYY", "YYYY-MM", or "YYYY-MM-DD"
     published_date: Optional[str] = vi.get("publishedDate")
@@ -1025,9 +1387,18 @@ def map_hardcover(edition: dict) -> BookImportCandidate | None:
 
     blurb = edition.get("book", {}).get("description") or None
 
+    # Series: a book's series rows hang off the book, not off the edition, and the
+    # name is inside the ``series`` each row points at. Ask for both or the
+    # selection never carries them. The read goes through the helper because it is
+    # the line this feature added, and it has to be the total one.
+    series_rows = _hardcover_series_rows(edition.get("book"))
+    _log_discarded_series_names(series_rows, isbn or title)
+
     return BookImportCandidate(
         title=title,
         subtitle=edition.get("subtitle") or None,
+        series=_first_series_name(series_rows),
+        volume_number=_first_hardcover_series_position(series_rows),
         author=author,
         authors=authors,
         isbn=isbn,
@@ -1080,17 +1451,47 @@ async def _search_bnf(
 
     logger.debug("BnF request — url=%s params=%s", BNF_SRU_URL, params)
 
+    resp: httpx.Response | None = None
+    for attempt in range(_MAX_RETRIES + 1):
+        try:
+            resp = await client.get(
+                BNF_SRU_URL,
+                params=params,
+                headers={"User-Agent": _USER_AGENT},
+                timeout=_BNF_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("BnF request failed on attempt %d: %s", attempt + 1, exc)
+            raise SourceBackendError("bnf") from exc
+
+        logger.debug(
+            "BnF response: status=%d body_size=%d bytes (attempt %d)",
+            resp.status_code,
+            len(resp.content),
+            attempt + 1,
+        )
+        retry_plan = _retry_plan(resp, attempt)
+        if retry_plan is not None:
+            attempt_limit, delay = retry_plan
+            logger.warning(
+                "BnF returned %d on attempt %d/%d, retrying in %.2fs",
+                resp.status_code,
+                attempt + 1,
+                attempt_limit,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            continue
+        break
+
+    if resp is None:
+        return []
+
     try:
-        resp = await client.get(BNF_SRU_URL, params=params, headers={"User-Agent": _USER_AGENT})
-        logger.debug("BnF response — status=%d body_size=%d bytes",
-                     resp.status_code, len(resp.content))
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
         logger.warning("BnF HTTP error: %s %s", exc.response.status_code, exc.response.text[:200])
         raise SourceBackendError("bnf", exc.response.status_code) from exc
-    except httpx.HTTPError as exc:
-        logger.warning("BnF request failed: %s", exc)
-        raise SourceBackendError("bnf") from exc
 
     candidates = map_bnf_response(resp.text)
     for c in candidates:
@@ -1847,17 +2248,46 @@ async def _search_dnb(
 
     logger.debug("DNB request — url=%s params=%s", DNB_SRU_URL, params)
 
+    resp: httpx.Response | None = None
+    for attempt in range(_MAX_RETRIES + 1):
+        try:
+            resp = await client.get(
+                DNB_SRU_URL,
+                params=params,
+                headers={"User-Agent": _USER_AGENT},
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("DNB request failed on attempt %d: %s", attempt + 1, exc)
+            raise SourceBackendError("dnb") from exc
+
+        logger.debug(
+            "DNB response: status=%d body_size=%d bytes (attempt %d)",
+            resp.status_code,
+            len(resp.content),
+            attempt + 1,
+        )
+        retry_plan = _retry_plan(resp, attempt)
+        if retry_plan is not None:
+            attempt_limit, delay = retry_plan
+            logger.warning(
+                "DNB returned %d on attempt %d/%d, retrying in %.2fs",
+                resp.status_code,
+                attempt + 1,
+                attempt_limit,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            continue
+        break
+
+    if resp is None:
+        return []
+
     try:
-        resp = await client.get(DNB_SRU_URL, params=params, headers={"User-Agent": _USER_AGENT})
-        logger.debug("DNB response — status=%d body_size=%d bytes",
-                     resp.status_code, len(resp.content))
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
         logger.warning("DNB HTTP error: %s %s", exc.response.status_code, exc.response.text[:200])
         raise SourceBackendError("dnb", exc.response.status_code) from exc
-    except httpx.HTTPError as exc:
-        logger.warning("DNB request failed: %s", exc)
-        raise SourceBackendError("dnb") from exc
 
     candidates = map_dnb_response(resp.text)
     for c in candidates:

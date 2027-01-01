@@ -10,8 +10,9 @@ from sqlalchemy.exc import IntegrityError as SQLAIntegrityError
 from sqlmodel import Session, col
 
 from app.config import settings
-from app.models import Book, User
+from app.models import Book, SERIES_MAX_LENGTH, User
 import app.routers.books as books_router
+from app.schemas import BookCreate, BookImportCandidate, BookUpdate
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -60,6 +61,194 @@ def test_update_book_medium_can_be_set_and_cleared(client: TestClient) -> None:
     assert cleared.json()["medium"] is None
 
 
+def test_series_and_volume_number_crud_round_trip(client: TestClient) -> None:
+    created = _create_book(client, title="Dune", series="Dune", volume_number=1)
+    assert created["series"] == "Dune"
+    assert created["volume_number"] == 1
+
+    fetched = client.get(f"/api/books/{created['id']}")
+    assert fetched.status_code == 200
+    assert fetched.json()["series"] == "Dune"
+    assert fetched.json()["volume_number"] == 1
+
+    updated = client.patch(
+        f"/api/books/{created['id']}",
+        json={"series": "The Dune Saga", "volume_number": 2},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["series"] == "The Dune Saga"
+    assert updated.json()["volume_number"] == 2
+
+    cleared = client.patch(
+        f"/api/books/{created['id']}",
+        json={"series": None, "volume_number": None},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["series"] is None
+    assert cleared.json()["volume_number"] is None
+
+    reread = client.get(f"/api/books/{created['id']}")
+    assert reread.status_code == 200
+    assert reread.json()["series"] is None
+    assert reread.json()["volume_number"] is None
+
+
+def test_create_book_series_and_volume_number_default_to_null(client: TestClient) -> None:
+    created = _create_book(client)
+    assert created["series"] is None
+    assert created["volume_number"] is None
+
+    fetched = client.get(f"/api/books/{created['id']}")
+    assert fetched.status_code == 200
+    assert fetched.json()["series"] is None
+    assert fetched.json()["volume_number"] is None
+
+
+def test_create_book_rejects_series_over_255_characters(client: TestClient) -> None:
+    response = client.post(
+        "/api/books",
+        json={"title": "Invalid", "author": "Author", "page_count": 100, "series": "x" * 256},
+    )
+    assert response.status_code == 422
+    assert any(item["loc"] == ["body", "series"] for item in response.json()["detail"])
+
+
+def test_create_and_update_strip_series_whitespace(client: TestClient) -> None:
+    created = _create_book(client, series=" Dune ")
+    created_readback = client.get(f"/api/books/{created['id']}")
+    updated = client.patch(f"/api/books/{created['id']}", json={"series": " The Dune Saga "})
+    updated_readback = client.get(f"/api/books/{created['id']}")
+
+    assert (
+        created["series"],
+        created_readback.json()["series"],
+        updated.status_code,
+        updated.json()["series"],
+        updated_readback.json()["series"],
+    ) == ("Dune", "Dune", 200, "The Dune Saga", "The Dune Saga")
+
+
+def test_blank_series_becomes_null_on_create_and_update(client: TestClient) -> None:
+    created = _create_book(client, series=" \t\r\n ")
+    created_readback = client.get(f"/api/books/{created['id']}")
+    updated = client.patch(f"/api/books/{created['id']}", json={"series": "   "})
+    updated_readback = client.get(f"/api/books/{created['id']}")
+
+    assert (
+        created["series"],
+        created_readback.json()["series"],
+        updated.status_code,
+        updated.json()["series"],
+        updated_readback.json()["series"],
+    ) == (None, None, 200, None, None)
+
+
+def test_series_length_cap_applies_after_stripping(client: TestClient) -> None:
+    book = _create_book(client)
+    padded = "   " + "x" * 255
+    created = client.post(
+        "/api/books",
+        json={"title": "Boundary", "author": "Author", "page_count": 100, "series": padded},
+    )
+    updated = client.patch(f"/api/books/{book['id']}", json={"series": padded})
+
+    assert (
+        created.status_code,
+        created.json().get("series"),
+        updated.status_code,
+        updated.json().get("series"),
+    ) == (201, "x" * 255, 200, "x" * 255)
+
+
+def test_create_book_rejects_negative_volume_number(client: TestClient) -> None:
+    response = client.post(
+        "/api/books",
+        json={"title": "Invalid", "author": "Author", "page_count": 100, "volume_number": -1},
+    )
+    assert response.status_code == 422
+    assert any(item["loc"] == ["body", "volume_number"] for item in response.json()["detail"])
+
+
+def test_update_book_rejects_negative_volume_number(client: TestClient) -> None:
+    created = _create_book(client, volume_number=3)
+    response = client.patch(f"/api/books/{created['id']}", json={"volume_number": -1})
+    assert response.status_code == 422
+    assert any(item["loc"] == ["body", "volume_number"] for item in response.json()["detail"])
+    # The rejected write must not have touched the stored value.
+    assert client.get(f"/api/books/{created['id']}").json()["volume_number"] == 3
+
+
+def test_create_book_rejects_boolean_volume_number(client: TestClient) -> None:
+    """``True`` is not volume 1: a boolean never reaches the column (D8)."""
+    response = client.post(
+        "/api/books",
+        json={"title": "Invalid", "author": "Author", "page_count": 100, "volume_number": True},
+    )
+    assert response.status_code == 422
+    assert any(item["loc"] == ["body", "volume_number"] for item in response.json()["detail"])
+
+
+def test_update_book_rejects_boolean_volume_number(client: TestClient) -> None:
+    """Both booleans are refused, and neither clears nor sets the stored volume."""
+    created = _create_book(client, volume_number=3)
+    for boolean in (True, False):
+        response = client.patch(f"/api/books/{created['id']}", json={"volume_number": boolean})
+        assert response.status_code == 422, boolean
+        assert any(item["loc"] == ["body", "volume_number"] for item in response.json()["detail"]), boolean
+    assert client.get(f"/api/books/{created['id']}").json()["volume_number"] == 3
+
+
+def test_series_length_limit_is_one_number_shared_with_the_column() -> None:
+    """The limit every request model enforces is the limit the column has.
+
+    Plan 93 fix round item 8: the 255 used to be written in six places, so raising
+    one of them quietly would let a value through that the next one truncates or
+    refuses. Every site now imports ``SERIES_MAX_LENGTH``, and this pins that the
+    shared number, the column length, and each request model's cap are one value.
+    """
+    assert SERIES_MAX_LENGTH == 255
+    assert Book.__table__.c.series.type.length == SERIES_MAX_LENGTH
+    for model in (BookCreate, BookUpdate, BookImportCandidate):
+        metadata = model.model_fields["series"].metadata
+        caps = [rule.max_length for rule in metadata if hasattr(rule, "max_length")]
+        assert caps == [SERIES_MAX_LENGTH], model.__name__
+
+
+def test_book_model_stores_a_series_of_exactly_the_shared_limit(client: TestClient) -> None:
+    """A name of exactly the limit round trips, one character more is refused."""
+    exact = _create_book(client, series="x" * SERIES_MAX_LENGTH)
+    assert exact["series"] == "x" * SERIES_MAX_LENGTH
+    response = client.post(
+        "/api/books",
+        json={
+            "title": "Too Long",
+            "author": "Author",
+            "page_count": 100,
+            "series": "x" * (SERIES_MAX_LENGTH + 1),
+        },
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("volume_number", [0, 5])
+def test_create_book_accepts_zero_and_positive_volume_number(
+    client: TestClient, volume_number: int
+) -> None:
+    """Zero is a legal volume, so the new lower bound must not reject it."""
+    created = _create_book(client, volume_number=volume_number)
+    assert created["volume_number"] == volume_number
+
+
+@pytest.mark.parametrize("volume_number", [0, 5])
+def test_update_book_accepts_zero_and_positive_volume_number(
+    client: TestClient, volume_number: int
+) -> None:
+    created = _create_book(client, volume_number=7)
+    response = client.patch(f"/api/books/{created['id']}", json={"volume_number": volume_number})
+    assert response.status_code == 200
+    assert response.json()["volume_number"] == volume_number
+
+
 def test_create_book_rejects_invalid_medium(client: TestClient) -> None:
     response = client.post(
         "/api/books",
@@ -73,6 +262,8 @@ def test_create_book_with_all_fields(client: TestClient) -> None:
         "title": "Dune",
         "author": "Frank Herbert",
         "isbn": "9780441013593",
+        "series": "Dune",
+        "volume_number": 1,
         "publisher": "Ace Books",
         "published_year": 1965,
         "page_count": 412,
@@ -90,6 +281,8 @@ def test_create_book_with_all_fields(client: TestClient) -> None:
     data = resp.json()
     assert data["author"] == "Frank Herbert"
     assert data["isbn"] == "9780441013593"
+    assert data["series"] == "Dune"
+    assert data["volume_number"] == 1
     assert data["language"] == "EN"
     assert data["rating"] == 5
     assert data["reading_status"] == "read"

@@ -14,7 +14,12 @@ import httpx
 import pytest
 from sqlmodel import Session, col, select
 
+from app.services import cover_storage
+from app.services.cover_import import TooManyRedirectsError, UnsafeRedirectError
 from app.services.cover_storage import (
+    CoverRefusal,
+    RedirectSafetyError,
+    attempt_cover_download,
     cleanup_orphan_covers,
     delete_cover_file,
     download_cover,
@@ -140,6 +145,317 @@ async def test_download_cover_network_error(tmp_path: Path) -> None:
     result = await download_cover(_IMAGE_URL, tmp_path, _ErrorClient(), _USER_ID)  # ty: ignore[invalid-argument-type]
 
     assert result is None
+
+
+# ── attempt_cover_download refusal categories ─────────────────────────────────
+
+
+class _SafetyFailingClient:
+    """Client whose ``get`` raises the redirect layer's refusal, with a secret detail.
+
+    The message stands for what ``UnsafeRedirectError`` actually carries: the
+    refused hop. :mod:`app.services.cover_storage` may log that, but it must
+    report only the category, so the address is what these tests guard.
+    """
+
+    SECRET_TARGET: str = "http://169.254.169.254/latest/meta-data/cover.jpg"
+
+    async def get(self, url: str, **_kwargs: Any) -> Any:
+        raise UnsafeRedirectError(f"Cover URL points to a restricted target: {self.SECRET_TARGET}")
+
+
+class _RedirectBudgetFailingClient:
+    """Client whose ``get`` raises the too-many-hops refusal."""
+
+    async def get(self, url: str, **_kwargs: Any) -> Any:
+        raise TooManyRedirectsError("Cover import exceeded the allowed redirect hops")
+
+
+class _RaisingClient:
+    """Client whose ``get`` raises a fixed exception, for category mapping tests."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+        self.requested: list[str] = []
+
+    async def get(self, url: str, **_kwargs: Any) -> Any:
+        self.requested.append(url)
+        raise self._error
+
+
+class _RecordingLogger:
+    """Logger stand-in that keeps the formatted messages it was given.
+
+    The module logger is swapped rather than patched through ``logging``: earlier
+    backup-restore tests make alembic call ``logging.config.fileConfig``, which
+    disables the ``app`` logger for the rest of the pytest session and would make a
+    ``caplog`` assertion depend on test order.
+    """
+
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def warning(self, message: str, *args: Any) -> None:
+        self.messages.append(message % args if args else str(message))
+
+    def error(self, message: str, *args: Any) -> None:
+        self.messages.append(message % args if args else str(message))
+
+    def info(self, message: str, *args: Any) -> None:
+        self.messages.append(message % args if args else str(message))
+
+    def debug(self, message: str, *args: Any) -> None:
+        self.messages.append(message % args if args else str(message))
+
+
+def _install_recording_logger(monkeypatch: pytest.MonkeyPatch) -> _RecordingLogger:
+    """Replace the module logger with a recorder and return it."""
+    recorder = _RecordingLogger()
+    monkeypatch.setattr(cover_storage, "logger", recorder)
+    return recorder
+
+
+@pytest.mark.anyio
+async def test_attempt_cover_download_reports_success(tmp_path: Path) -> None:
+    """On success the outcome carries the filename and no reason."""
+    client = _FakeCoverClient({_IMAGE_URL: _FakeCoverResponse(200, _IMAGE_HEADERS, _VALID_BODY)})
+
+    outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)  # ty: ignore[invalid-argument-type]
+
+    assert outcome.stored
+    assert outcome.reason is None
+    assert outcome.filename is not None
+    assert (tmp_path / outcome.filename).exists()
+
+
+@pytest.mark.anyio
+async def test_attempt_cover_download_reports_unencodable_url(tmp_path: Path) -> None:
+    """A URL that cannot be encoded is refused as an unencodable URL."""
+    client = _FakeCoverClient({})
+
+    outcome = await attempt_cover_download(_SURROGATE_URL, tmp_path, client, _USER_ID)  # ty: ignore[invalid-argument-type]
+
+    assert not outcome.stored
+    assert outcome.reason is CoverRefusal.UNENCODABLE_URL
+
+
+@pytest.mark.parametrize(
+    ("client", "expected"),
+    [
+        (_SafetyFailingClient(), CoverRefusal.REDIRECT_REFUSED),
+        (_RedirectBudgetFailingClient(), CoverRefusal.REDIRECT_REFUSED),
+    ],
+    ids=["unsafe-hop", "redirect-budget"],
+)
+@pytest.mark.anyio
+async def test_attempt_cover_download_reports_redirect_refused(
+    tmp_path: Path, client: Any, expected: CoverRefusal
+) -> None:
+    """A refusal from the redirect layer becomes the category, never its detail."""
+    outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)
+
+    assert outcome.reason is expected
+    assert outcome.filename is None
+
+
+@pytest.mark.anyio
+async def test_attempt_cover_download_redirect_refused_leaks_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Security: the refused hop stays out of the value returned to the caller."""
+    recorder = _install_recording_logger(monkeypatch)
+
+    outcome = await attempt_cover_download(
+        _IMAGE_URL, tmp_path, _SafetyFailingClient(), _USER_ID
+    )
+
+    secret = _SafetyFailingClient.SECRET_TARGET
+    assert outcome.reason is CoverRefusal.REDIRECT_REFUSED
+    # The detail is retained where it belongs, in the log, and nowhere else.
+    assert any(secret in message for message in recorder.messages)
+    assert secret not in repr(outcome)
+    assert secret not in outcome.reason.value
+
+
+def _redirect_safety_error_classes() -> list[type[RedirectSafetyError]]:
+    """Every :class:`RedirectSafetyError` subclass that exists at import time."""
+    found: list[type[RedirectSafetyError]] = []
+    pending: list[type[RedirectSafetyError]] = list(RedirectSafetyError.__subclasses__())
+    while pending:
+        current = pending.pop()
+        found.append(current)
+        pending.extend(current.__subclasses__())
+    return found
+
+
+@pytest.mark.anyio
+async def test_every_redirect_safety_error_reports_a_redirect_category(tmp_path: Path) -> None:
+    """Any refusal the redirect layer raises is reported as a refused redirect.
+
+    ``attempt_cover_download`` classifies refusals by the marker base rather than by
+    the two concrete classes, so a third refusal type added later is reported
+    correctly for free. This pins that: a refusal raised here that does not come
+    back as :attr:`CoverRefusal.REDIRECT_REFUSED` would be shown to the user as an
+    ordinary failed download, which sends them looking at the wrong thing. The
+    enumeration is checked for the known pair so a rename cannot quietly turn the
+    loop below into a test that asserts nothing.
+    """
+    classes = _redirect_safety_error_classes()
+    assert {cls.__name__ for cls in classes} >= {"UnsafeRedirectError", "TooManyRedirectsError"}
+
+    for cls in classes:
+        client = _RaisingClient(cls(f"refused hop pointing at {_SafetyFailingClient.SECRET_TARGET}"))
+
+        outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)
+
+        assert outcome.reason is CoverRefusal.REDIRECT_REFUSED, f"{cls.__name__} was not classified as a refused redirect"
+        assert outcome.filename is None
+
+
+@pytest.mark.anyio
+async def test_attempt_cover_download_fetch_failed_leaks_no_target_from_exception_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Security: a transport error naming a private address leaks nothing either.
+
+    This is the likelier leak route: ``httpx`` exception messages quote the URL or
+    host the request was aimed at, and an address the server only learned from a
+    redirect can therefore ride into the message of a generic transport failure.
+    The category is all that may come back.
+    """
+    recorder = _install_recording_logger(monkeypatch)
+    secret = "http://169.254.169.254:8080/latest/meta-data/cover.jpg"
+    error = httpx.ConnectError(f"Cannot connect to host 169.254.169.254:8080 ssl:default [connect failed for {secret}]")
+    client = _RaisingClient(error)
+
+    outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)
+
+    assert outcome.reason is CoverRefusal.FETCH_FAILED
+    assert outcome.filename is None
+    assert outcome.reason.value == "fetch_failed"
+    # The address stays in the log line, which never leaves the server.
+    assert any("169.254.169.254" in message for message in recorder.messages)
+    assert "169.254.169.254" not in repr(outcome)
+    assert secret not in repr(outcome)
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (_FakeCoverResponse(404, {}, b""), CoverRefusal.FETCH_FAILED),
+        (_FakeCoverResponse(500, {}, b""), CoverRefusal.FETCH_FAILED),
+        (_FakeCoverResponse(200, _IMAGE_HEADERS, _SMALL_BODY), CoverRefusal.NOT_AN_IMAGE),
+        (_FakeCoverResponse(200, {"content-type": "text/html"}, _VALID_BODY), CoverRefusal.NOT_AN_IMAGE),
+        (_FakeCoverResponse(200, {}, _VALID_BODY), CoverRefusal.NOT_AN_IMAGE),
+    ],
+    ids=["404", "500", "too-small", "html-body", "no-content-type"],
+)
+@pytest.mark.anyio
+async def test_attempt_cover_download_categories_from_responses(
+    tmp_path: Path, response: _FakeCoverResponse, expected: CoverRefusal
+) -> None:
+    """Each unsuitable response maps to its own category, and stores nothing."""
+    client = _FakeCoverClient({_IMAGE_URL: response})
+
+    outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)  # ty: ignore[invalid-argument-type]
+
+    assert outcome.reason is expected
+    assert outcome.filename is None
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_attempt_cover_download_reports_network_error_as_fetch_failed(tmp_path: Path) -> None:
+    """A transport failure is a failed fetch."""
+
+    class _ErrorClient:
+        async def get(self, url: str, **_kwargs: Any) -> None:
+            raise httpx.ConnectError("connection refused")
+
+    outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, _ErrorClient(), _USER_ID)  # ty: ignore[invalid-argument-type]
+
+    assert outcome.reason is CoverRefusal.FETCH_FAILED
+
+
+@pytest.mark.anyio
+async def test_attempt_cover_download_reports_write_failure_as_fetch_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cover that cannot be written is a failed fetch, not a silent None."""
+    client = _FakeCoverClient({_IMAGE_URL: _FakeCoverResponse(200, _IMAGE_HEADERS, _VALID_BODY)})
+
+    def _fail(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", _fail)
+
+    outcome = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)  # ty: ignore[invalid-argument-type]
+
+    assert outcome.reason is CoverRefusal.FETCH_FAILED
+    assert outcome.filename is None
+
+
+@pytest.mark.anyio
+async def test_download_cover_wrapper_matches_attempt(tmp_path: Path) -> None:
+    """The compatibility wrapper returns the filename the attempt returned."""
+    client = _FakeCoverClient({_IMAGE_URL: _FakeCoverResponse(200, _IMAGE_HEADERS, _VALID_BODY)})
+
+    via_wrapper = await download_cover(_IMAGE_URL, tmp_path, client, _USER_ID)  # ty: ignore[invalid-argument-type]
+    via_attempt = await attempt_cover_download(_IMAGE_URL, tmp_path, client, _USER_ID)  # ty: ignore[invalid-argument-type]
+
+    assert via_wrapper == via_attempt.filename
+
+
+#: A cover URL whose path carries a lone surrogate escape. The escape is
+#: deliberate: it stands for the ``\ud800`` code point that a JSON cover cell or
+#: a provider response can legitimately contain. The host is public so the SSRF
+#: checks pass, but the string cannot be UTF-8 encoded, so neither the digest
+#: nor the derived filename can be built.
+_SURROGATE_URL: str = "https://covers.example.com/\ud800.jpg"
+
+
+@pytest.mark.anyio
+async def test_download_cover_unencodable_url_returns_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A URL that cannot be encoded is a refused cover, it never raises UnicodeEncodeError."""
+    from app.services import cover_storage
+
+    class _RecordingClient:
+        """Records the URLs it is asked for, which must stay empty here."""
+
+        def __init__(self) -> None:
+            self.requested: list[str] = []
+
+        async def get(self, url: str, **_kwargs: Any) -> _FakeCoverResponse:
+            self.requested.append(url)
+            return _FakeCoverResponse(200, _IMAGE_HEADERS, _VALID_BODY)
+
+    # The warning is captured through the module logger instead of caplog,
+    # because the backup restore flow runs alembic, and alembic calls
+    # logging.config.fileConfig, which disables the "app" logger for the rest of
+    # the pytest session and would make a caplog assertion order dependent.
+    logged: list[str] = []
+
+    class _RecordingLogger:
+        def warning(self, message: str, *args: Any) -> None:
+            logged.append(message % args if args else str(message))
+
+        def debug(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def error(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    monkeypatch.setattr(cover_storage, "logger", _RecordingLogger())
+
+    client = _RecordingClient()
+    result = await download_cover(_SURROGATE_URL, tmp_path, client, _USER_ID)  # ty: ignore[invalid-argument-type]
+
+    assert result is None
+    assert client.requested == [], "the unencodable URL must not even be requested"
+    assert list(tmp_path.iterdir()) == []
+    assert any("can not be encoded" in message for message in logged)
 
 
 @pytest.mark.anyio

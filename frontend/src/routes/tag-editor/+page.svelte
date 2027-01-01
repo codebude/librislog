@@ -4,6 +4,7 @@
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
 	import { localizeError } from '#lib/errors.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import BookDetailDialog from '#lib/components/BookDetailDialog.svelte';
 	import BookDrawer from '#lib/components/BookDrawer.svelte';
@@ -12,7 +13,7 @@
 	import { LoaderCircle } from '@lucide/svelte';
 	import { chunk, findCaseVariants } from '#lib/utils/tagBatch.js';
 	import type { Book, Medium, ReadingStatus, AcquisitionStatus } from '#lib/types.js';
-	import type { TagListEntry } from '#lib/types.js';
+	import type { BulkMetadataField, TagListEntry } from '#lib/types.js';
 
 	const PAGE_SIZE = 50;
 	const CHUNK_SIZE = 500;
@@ -291,6 +292,85 @@
 		}
 	}
 
+	// Bulk series (plan 93 8.4, D14, D15). Only `series` is offered, because
+	// that is the whole of BulkMetadataField (D22): volume_number belongs to a
+	// single book, so it stays out of a bulk bar. The control never sends a
+	// clear: a bulk clear is irreversible across a whole selection, so the
+	// value must be non-empty (plan 93 8.2). Confirmation is forced even for a
+	// one-book selection, since a bulk set overwrites whatever was there.
+	let bulkField = $state<BulkMetadataField | ''>('');
+	let bulkSeriesValue = $state('');
+	let bulkSeriesConfirm = $state<{ bookIds: number[]; value: string } | null>(null);
+
+	const BULK_FIELDS: BulkMetadataField[] = ['series'];
+
+	function openBulkSeriesConfirm() {
+		if (!bulkField) {
+			toasts.add($_('tagEditor.bulkSeriesMissingField'), 'warning');
+			return;
+		}
+		const value = bulkSeriesValue.trim();
+		if (!value) {
+			toasts.add($_('tagEditor.bulkSeriesMissingValue'), 'warning');
+			return;
+		}
+		// The same pair the tag flow reads: 'Select all N matching' empties
+		// selectedIds and fills allMatchingIds, and both are the selection.
+		const bookIds = allMatchingIds !== null ? [...allMatchingIds] : [...selectedIds];
+		if (bookIds.length === 0) {
+			toasts.add($_('tagEditor.noSelection'), 'warning');
+			return;
+		}
+		bulkSeriesConfirm = { bookIds, value };
+		showConfirm = true;
+	}
+
+	async function confirmBulkSeriesUpdate() {
+		const confirm = bulkSeriesConfirm;
+		if (!confirm) return;
+
+		batchUpdating = true;
+		progressText = '';
+		let updated = 0;
+		let skipped = 0;
+		const batches = chunk(confirm.bookIds, CHUNK_SIZE);
+
+		try {
+			for (let i = 0; i < batches.length; i++) {
+				progressText = $_('tagEditor.progress', {
+					values: { current: i + 1, total: batches.length }
+				});
+				const res = await api.hygiene.bulkMetadata({
+					book_ids: batches[i],
+					field: 'series',
+					value: confirm.value
+				});
+				updated += res.updated;
+				skipped += res.skipped;
+			}
+
+			toasts.add($_('tagEditor.bulkSeriesSuccess', { values: { updated, skipped } }), 'success');
+			bulkSeriesValue = '';
+			bulkField = '';
+			await loadData(true);
+		} catch (e: unknown) {
+			// A chunk that already succeeded keeps its series, so the fallback
+			// says so and invites a retry, like the tag flow's partial failure.
+			toasts.add(localizeError(e, $_, $_('tagEditor.bulkSeriesFailed')), 'error');
+			await loadData(true);
+		} finally {
+			batchUpdating = false;
+			progressText = '';
+			showConfirm = false;
+			bulkSeriesConfirm = null;
+		}
+	}
+
+	function closeConfirm() {
+		showConfirm = false;
+		bulkSeriesConfirm = null;
+	}
+
 	function useExistingSpelling(existing: string, current: string) {
 		const idx = addTags.findIndex((t) => t.toLowerCase() === current.toLowerCase());
 		if (idx >= 0) {
@@ -338,11 +418,9 @@
 						aria-label={$_('tagEditor.mediumFilter')}
 					>
 						<option value="">{$_('tagEditor.allMedia')}</option>
-						<option value="Print">{$_('medium.print')}</option>
-						<option value="eBook">{$_('medium.ebook')}</option>
-						<option value="Audiobook">{$_('medium.audiobook')}</option>
-						<option value="Comic / Graphic Novel">{$_('medium.comic_graphic_novel')}</option>
-						<option value="Magazine / Newspaper">{$_('medium.magazine_newspaper')}</option>
+						{#each MEDIUM_OPTIONS as opt}
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
+						{/each}
 					</select>
 
 					<select
@@ -352,11 +430,9 @@
 						aria-label={$_('tagEditor.acquisitionFilter')}
 					>
 						<option value="">{$_('tagEditor.allAcquisition')}</option>
-						<option value="owned">{$_('acquisition.owned')}</option>
-						<option value="borrowed">{$_('acquisition.borrowed')}</option>
-						<option value="digital_access">{$_('acquisition.digital_access')}</option>
-						<option value="to_acquire">{$_('acquisition.to_acquire')}</option>
-						<option value="not_owned_anymore">{$_('acquisition.not_owned_anymore')}</option>
+						{#each ACQUISITION_OPTIONS as opt}
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
+						{/each}
 					</select>
 
 					<select
@@ -569,6 +645,41 @@
 				</div>
 			{/if}
 
+			<!-- Bulk series (plan 93 8.4): one field only, a value that may not
+			     be empty, and the same confirmation as the tag flow. -->
+			<div class="flex flex-wrap items-center gap-2">
+				<select
+					class="select select-bordered select-sm w-36 shrink-0"
+					bind:value={bulkField}
+					aria-label={$_('tagEditor.bulkSeriesFieldLabel')}
+				>
+					<option value="">{$_('tagEditor.bulkSeriesFieldPlaceholder')}</option>
+					{#each BULK_FIELDS as field (field)}
+						<option value={field}>{$_(`book.${field}`)}</option>
+					{/each}
+				</select>
+				<!-- Both inputs render as soon as the bar does; the choice of field
+				     and a non-empty value are validated on click, the same way the
+				     data hygiene bar validates its own batch edit. shrink-0 on the
+				     three controls keeps the series name readable at 360px: a row
+				     that does not fit wraps instead of squeezing the input. -->
+				<input
+					type="text"
+					class="input input-bordered input-sm w-40 shrink-0"
+					maxlength={255}
+					bind:value={bulkSeriesValue}
+					placeholder={$_('tagEditor.bulkSeriesValueLabel')}
+					aria-label={$_('tagEditor.bulkSeriesValueLabel')}
+				/>
+				<button
+					class="btn btn-outline btn-sm"
+					onclick={openBulkSeriesConfirm}
+					disabled={batchUpdating}
+				>
+					{$_('tagEditor.bulkSeriesApply')}
+				</button>
+			</div>
+
 			<button
 				class="btn btn-primary btn-sm"
 				onclick={openConfirm}
@@ -587,8 +698,20 @@
 <dialog class="modal" class:modal-open={showConfirm}>
 	<div class="modal-box">
 		<h3 class="text-lg font-bold">
-			{$_('tagEditor.confirmTitle', { values: { count: selectedCount } })}
+			{#if bulkSeriesConfirm}
+				{$_('tagEditor.bulkSeriesConfirmTitle', { values: { count: bulkSeriesConfirm.bookIds.length } })}
+			{:else}
+				{$_('tagEditor.confirmTitle', { values: { count: selectedCount } })}
+			{/if}
 		</h3>
+		{#if bulkSeriesConfirm}
+			<p class="py-2 text-sm">
+				{$_('tagEditor.bulkSeriesConfirmBody', {
+					values: { count: bulkSeriesConfirm.bookIds.length, value: bulkSeriesConfirm.value }
+				})}
+			</p>
+			<p class="text-sm text-error font-medium">{$_('tagEditor.bulkSeriesConfirmWarning')}</p>
+		{:else}
 		<p class="py-2 text-sm">
 			{$_('tagEditor.confirmBody', {
 				values: {
@@ -616,14 +739,19 @@
 				{$_('tagEditor.caseVariantWarning')}
 			</div>
 		{/if}
+		{/if}
 		{#if progressText}
 			<div class="mt-2 text-sm font-medium">{progressText}</div>
 		{/if}
 		<div class="modal-action">
-			<button class="btn btn-ghost btn-sm" onclick={() => (showConfirm = false)} disabled={batchUpdating}>
+			<button class="btn btn-ghost btn-sm" onclick={closeConfirm} disabled={batchUpdating}>
 				{$_('tagEditor.confirmCancel')}
 			</button>
-			<button class="btn btn-primary btn-sm" onclick={confirmBatchUpdate} disabled={batchUpdating}>
+			<button
+				class="btn btn-primary btn-sm"
+				onclick={bulkSeriesConfirm ? confirmBulkSeriesUpdate : confirmBatchUpdate}
+				disabled={batchUpdating}
+			>
 				{#if batchUpdating}
 					<LoaderCircle class="w-4 h-4 animate-spin" />
 				{/if}
@@ -632,7 +760,7 @@
 		</div>
 	</div>
 	<form method="dialog" class="modal-backdrop">
-		<button onclick={() => { if (!batchUpdating) showConfirm = false; }}>{$_('common.close')}</button>
+		<button onclick={() => { if (!batchUpdating) closeConfirm(); }}>{$_('common.close')}</button>
 	</form>
 </dialog>
 

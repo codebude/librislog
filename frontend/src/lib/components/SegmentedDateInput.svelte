@@ -10,6 +10,7 @@
 		max = undefined,
 		disabled = false,
 		required = false,
+		autoAdvance = false,
 		inputClass = 'input input-bordered input-sm w-full',
 		ariaLabel = ''
 	}: {
@@ -21,6 +22,7 @@
 		max?: string;
 		disabled?: boolean;
 		required?: boolean;
+		autoAdvance?: boolean;
 		inputClass?: string;
 		ariaLabel?: string;
 	} = $props();
@@ -352,11 +354,44 @@
 		}
 	}
 
-	function handleInput(field: DateField, event: Event) {
+	function isForwardInsertion(event: InputEvent): boolean {
+		// Only intended forward text insertion may advance. Deletion (Backspace,
+		// forward Delete, deleteContentForward), cut (deleteByCut), undo/redo
+		// (historyUndo/historyRedo), clipboard (insertFromPaste), and drop
+		// operations all use other input types and must never advance.
+		// Intermediate composition updates keep isComposing true and must not
+		// advance either; a committed composition (isComposing already false) is
+		// how mobile IMEs finalize digits, so it counts as forward insertion.
+		if (event.isComposing) return false;
+		// Conservative fallback for engines or synthetic events that omit
+		// inputType: only count it as an insertion when the event actually
+		// carries inserted text, so a deletion event without inputType can
+		// never zero-pad and advance.
+		if (!event.inputType) return typeof event.data === 'string' && event.data.length > 0;
+		return [
+			'insertText',
+			'insertReplacementText',
+			'insertFromComposition',
+			'insertCompositionText'
+		].includes(event.inputType);
+	}
+
+	function handleInput(field: DateField, index: number, event: Event) {
 		const target = event.currentTarget as HTMLInputElement;
 		const sanitized = sanitizeDigits(target.value, fieldMaxLength(field));
-		setFieldValue(field, sanitized);
+		const isComplete = sanitized.length === fieldMaxLength(field);
+		const maxFirstDigit = field === 'day' ? 3 : 1;
+		const isUnambiguousSingleDigit =
+			field !== 'year' && sanitized.length === 1 && Number(sanitized) > maxFirstDigit;
+		const shouldAdvance =
+			autoAdvance && isForwardInsertion(event as InputEvent) && index < fieldOrder.length - 1 && (isComplete || isUnambiguousSingleDigit);
+		const normalized = shouldAdvance && isUnambiguousSingleDigit ? sanitized.padStart(2, '0') : sanitized;
+
+		setFieldValue(field, normalized);
 		updateValueFromParts();
+		if (shouldAdvance) {
+			focusFieldByIndex(index + 1);
+		}
 	}
 
 	function handleFocusIn() {
@@ -402,7 +437,7 @@
 			{disabled}
 			{required}
 			aria-label={idx === 0 ? (ariaLabel || undefined) : fieldAriaLabel(field)}
-			oninput={(event) => handleInput(field, event)}
+			oninput={(event) => handleInput(field, idx, event)}
 			onkeydown={(event) => handleKeydown(field, idx, event)}
 			onblur={() => normalizeFieldOnBlur(field)}
 			onpaste={(event) => handlePaste(field, event)}

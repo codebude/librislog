@@ -4,6 +4,7 @@
 	import { _ } from '#lib/i18n/index.js';
 	import { toasts } from '#lib/toasts.js';
 	import { localizeError } from '#lib/errors.js';
+	import { MEDIUM_OPTIONS } from '#lib/constants.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import BookDetailDialog from '#lib/components/BookDetailDialog.svelte';
 	import BookDrawer from '#lib/components/BookDrawer.svelte';
@@ -117,20 +118,34 @@
 
 	let confirmPreviewBooks = $state<string[]>([]);
 
+	// Numeric batch values must be plain integers; decimals, exponents and
+	// signs are rejected here so they never reach the backend as a raw 422.
+	// The 18-digit cap keeps every accepted value inside SQLite's signed
+	// 64-bit range (whose maximum has 19 digits), so a page count that passes
+	// this guard can never overflow the bulk write. Realistic values (350, 0,
+	// 00350, 1999, 2099) all pass, as they did under /^\d+$/.
+	const INTEGER_VALUE = /^\d{1,18}$/;
+
 	function openBatchConfirm() {
 		if (!batchField) {
 			toasts.add($_('dataHygiene.noFieldSelected'), 'warning');
 			return;
 		}
-		if (batchField === 'author' && !batchValue.trim()) {
+		const trimmed = batchValue.trim();
+		const isNumericField = batchField === 'page_count' || batchField === 'published_year';
+		if (batchField === 'author' && !trimmed) {
 			toasts.add($_('dataHygiene.authorRequired'), 'warning');
 			return;
 		}
-		if (batchField === 'page_count' && (isNaN(parseInt(batchValue)) || parseInt(batchValue) < 1)) {
+		if (isNumericField && trimmed !== '' && !INTEGER_VALUE.test(trimmed)) {
+			toasts.add($_('dataHygiene.integerRequired'), 'warning');
+			return;
+		}
+		if (batchField === 'page_count' && (trimmed === '' || Number(trimmed) < 1)) {
 			toasts.add($_('dataHygiene.pageCountPositive'), 'warning');
 			return;
 		}
-		if (!batchValue.trim() && batchField !== 'page_count' && batchField !== 'published_year') {
+		if (!trimmed && !isNumericField) {
 			toasts.add($_('dataHygiene.noValueEntered'), 'warning');
 			return;
 		}
@@ -142,15 +157,31 @@
 		showBatchConfirm = true;
 	}
 
+	const confirmValueLabel = $derived.by(() => {
+		const trimmed = batchValue.trim();
+		if (batchField === 'medium' && trimmed) {
+			const option = MEDIUM_OPTIONS.find(o => o.value === trimmed);
+			return option ? $_(option.labelKey) : trimmed;
+		}
+		return trimmed || '—';
+	});
+
 	async function confirmBatchUpdate() {
 		if (!batchField) return;
 		showBatchConfirm = false;
 		batchUpdating = true;
 		try {
+			const trimmed = batchValue.trim();
+			const value =
+				trimmed === ''
+					? null
+					: batchField === 'page_count' || batchField === 'published_year'
+						? Number(trimmed)
+						: trimmed;
 			const result = await api.hygiene.batchUpdate({
 				book_ids: [...selectedBookIds],
 				field: batchField,
-				value: batchValue || null,
+				value,
 			});
 			toasts.add(
 				$_('dataHygiene.success', {
@@ -250,6 +281,19 @@
 		if (batchField && !missingAttrsOfSelected.includes(batchField)) {
 			batchField = null;
 			batchFieldWasAutoSelected = false;
+		}
+	});
+
+	// A typed batch value belongs to the field it was typed for. Clear it
+	// whenever the target field changes value, including changes made
+	// programmatically by the auto-selection effect above: a stale `350` must
+	// never submit as an author name. Re-selecting the same field keeps the
+	// value, so a plain non-reactive previous-field tracker is enough.
+	let previousBatchField: HygieneAttribute | null = null;
+	$effect(() => {
+		if (batchField !== previousBatchField) {
+			previousBatchField = batchField;
+			batchValue = '';
 		}
 	});
 
@@ -457,10 +501,16 @@
 				</select>
 
 				{#if batchField === 'page_count' || batchField === 'published_year'}
+					<!-- value + oninput instead of bind:value: Svelte 5 coerces
+					     number inputs to number (and empty to null), which would
+					     break the string-typed guards. e.currentTarget.value is
+					     always a string; the browser itself reports '' for
+					     unparseable text. -->
 					<input
 						type="number"
 						class="input input-bordered input-xs w-24"
-						bind:value={batchValue}
+						value={batchValue}
+						oninput={(e) => (batchValue = e.currentTarget.value)}
 						placeholder={$_('dataHygiene.batchValuePlaceholder')}
 						aria-label={$_('dataHygiene.batchValueLabel')}
 					/>
@@ -482,6 +532,21 @@
 						inputClass="input input-bordered input-xs flex-1 min-w-[140px]"
 						fetchSuggestions={(q) => api.books.suggestions.publishers(q)}
 					/>
+				{:else if batchField === 'medium'}
+					<!-- A closed dropdown: free-text mediums were what poisoned
+					     the enum column in #156. The empty option is a
+					     placeholder, never a mass clear; the noValueEntered
+					     guard below blocks it. -->
+					<select
+						class="select select-bordered select-xs w-40 sm:w-56 flex-1 min-w-[140px]"
+						bind:value={batchValue}
+						aria-label={$_('dataHygiene.batchValueLabel')}
+					>
+						<option value="">{$_('book.selectMedium')}</option>
+						{#each MEDIUM_OPTIONS as opt (opt.value)}
+							<option value={opt.value}>{$_(opt.labelKey)}</option>
+						{/each}
+					</select>
 				{:else}
 					<input
 						type="text"
@@ -543,7 +608,7 @@
 		</h3>
 		<p class="py-2 text-sm">
 			{$_('dataHygiene.confirmBody', {
-				values: { field: batchField ? $_(ATTRIBUTES.find(a => a.key === batchField)?.labelKey ?? batchField) : '—', value: batchValue || '—' }
+				values: { field: batchField ? $_(ATTRIBUTES.find(a => a.key === batchField)?.labelKey ?? batchField) : '—', value: confirmValueLabel }
 			})}
 		</p>
 		<ul class="list-disc list-inside text-sm text-base-content/70 space-y-1 max-h-40 overflow-y-auto">

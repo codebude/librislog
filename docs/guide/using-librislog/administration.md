@@ -97,6 +97,8 @@ Downloads a ZIP archive containing the SQLite database, cover images, profile pi
 
 Upload a previously downloaded `.zip` backup file to restore the database. The app validates the backup before applying it. Backups from older versions are automatically migrated to the current schema on restore.
 
+A backup whose database carries no schema version row (`alembic_version`) is stamped at the current version instead of migrated, so no migration runs on it. The automatic data repairs then run directly after that stamping, so unreadable values in such a backup, for example a `book.medium` the application cannot read, are corrected during the restore instead of surfacing as error pages afterwards. The repairs are idempotent and leave valid values alone, so restoring the same backup twice changes nothing the second time, and the server log reports how many rows were corrected.
+
 ::: warning
 Restoring overwrites all current data. Create a fresh backup first if you want to preserve your current library.
 :::

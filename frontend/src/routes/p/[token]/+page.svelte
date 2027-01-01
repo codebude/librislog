@@ -27,11 +27,13 @@
 	} from '#lib/publicProfile/sections.js';
 
 	import type {
+		AcquisitionStatus,
 		PublicProfileBook,
 		PublicProfileResponse,
 		PublicProfileReview,
 		PublicProfileSectionKey
 	} from '#lib/types.js';
+	import { ACQUISITION_OPTIONS, MEDIUM_OPTIONS } from '#lib/constants.js';
 
 	const GITHUB_URL = 'https://github.com/codebude/librislog';
 	const GITHUB_ANCHOR = `<a class="link link-neutral ml-1" href="${GITHUB_URL}" target="_blank" rel="noopener noreferrer">LibrisLog</a>`;
@@ -50,13 +52,19 @@
 		did_not_finish: 'badge-error'
 	};
 
-	const MEDIUM_LABEL_KEYS: Record<string, string> = {
-		'Print': 'medium.print',
-		'eBook': 'medium.ebook',
-		'Audiobook': 'medium.audiobook',
-		'Comic / Graphic Novel': 'medium.comic_graphic_novel',
-		'Magazine / Newspaper': 'medium.magazine_newspaper'
+	// Chart colors are a public-profile-page concern; the medium label keys
+	// come from the shared medium option table.
+	const ACQUISITION_CHART_CLASS: Record<AcquisitionStatus, string> = {
+		owned: 'bg-primary',
+		borrowed: 'bg-secondary',
+		digital_access: 'bg-info',
+		to_acquire: 'bg-warning',
+		not_owned_anymore: 'bg-neutral'
 	};
+
+	const MEDIUM_LABEL_KEYS: Record<string, string> = Object.fromEntries(
+		MEDIUM_OPTIONS.map((opt) => [opt.value, opt.labelKey])
+	);
 
 	const DIST_COLORS = ['bg-primary', 'bg-secondary', 'bg-accent', 'bg-info', 'bg-success', 'bg-warning', 'bg-error'];
 
@@ -221,13 +229,6 @@
 				[$_('status.read'), 'bg-success'],
 				[$_('status.did_not_finish'), 'bg-error']
 			],
-			acquisition_status_distribution: [
-				[$_('acquisition.owned'), 'bg-primary'],
-				[$_('acquisition.borrowed'), 'bg-secondary'],
-				[$_('acquisition.digital_access'), 'bg-info'],
-				[$_('acquisition.to_acquire'), 'bg-warning'],
-				[$_('acquisition.not_owned_anymore'), 'bg-neutral']
-			],
 			page_buckets: [
 				[$_('statistics.pagesToRead'), 'bg-info'],
 				[$_('statistics.pagesRead'), 'bg-success'],
@@ -246,13 +247,13 @@
 				.filter((row) => row.value > 0);
 		}
 		if (key === 'acquisition_status_distribution') {
-			return (mappings.acquisition_status_distribution as [string, string][])
-				.map(([label, className], idx) => ({
-					label,
-					value: direct[['owned', 'borrowed', 'digital_access', 'to_acquire', 'not_owned_anymore'][idx]],
-					className
-				}))
-				.filter((row) => row.value > 0);
+			// Values and labels come from the shared possession option table;
+			// the distribution's keys are the enum values themselves.
+			return ACQUISITION_OPTIONS.map((opt) => ({
+				label: $_(opt.labelKey),
+				value: direct[opt.value] ?? 0,
+				className: ACQUISITION_CHART_CLASS[opt.value]
+			})).filter((row) => row.value > 0);
 		}
 		if (key === 'page_buckets') {
 			return (mappings.page_buckets as [string, string][])

@@ -9,6 +9,7 @@ from datetime import date, datetime, timezone
 import sqlalchemy as sa
 from pydantic import field_validator, model_validator
 from sqlalchemy import Column, DateTime, TypeDecorator
+from sqlalchemy.orm import validates
 from sqlmodel import Field, SQLModel
 
 from app.time_utils import utcnow
@@ -120,16 +121,97 @@ class AvatarSource(str, Enum):
     upload = "upload"
 
 
+class PublicProfileAudience(str, Enum):
+    """Who may access a public profile share link."""
+
+    public = "public"                # everyone, including anonymous viewers
+    authenticated = "authenticated"  # logged-in users only
+
+
+# The model attributes that are Python enums in code but plain ``VARCHAR``
+# columns in the schema, keyed by ``"<table>.<column>"``. One map for all of them
+# so a validator, its error message, and the column it guards cannot drift apart.
+# This map is the whole guarded set, and its length is the number of guarded
+# columns a document should name.
+#
+# Adding an entry is only half of guarding a column: the model its key names needs
+# a ``sqlalchemy.orm.validates`` hook that calls ``validate_enum_column_value`` for
+# the same attribute. ``tests/test_model_validation.py`` builds its cases from this
+# map, so an entry without that hook fails the suite instead of passing quietly, and
+# it also reads the mapped schema, so an enum backed column that is in neither this
+# map nor that test's recorded list of known gaps fails too.
+ENUM_MODEL_COLUMNS: dict[str, type[Enum]] = {
+    "book.reading_status": ReadingStatus,
+    "book.acquisition_status": AcquisitionStatus,
+    "book.medium": Medium,
+    "user.role": UserRole,
+    "user.avatar_source": AvatarSource,
+    "public_profile_link.audience": PublicProfileAudience,
+    "reading_session.status": ReadingStatus,
+}
+
+
+def validate_enum_column_value(column: str, value: object) -> object:
+    """Resolve an assigned value to the enum member its column stores.
+
+    None of the columns in ``ENUM_MODEL_COLUMNS`` is checked by the database: they
+    are ``VARCHAR`` without a constraint, and the SQLAlchemy ``Enum`` type does not
+    validate strings, so a writer that bypasses the API schemas stores any text
+    and every later read of the model then fails (issue #156 was that hole
+    reached through the data hygiene batch endpoint). The
+    ``sqlalchemy.orm.validates`` hooks that call this close it at the ORM.
+
+    Accepted, in the form each is stored under the column's ``Enum`` type:
+
+    - a member of the target enum: its name;
+    - ``None``: null, which only the nullable ``book.medium`` can hold;
+    - a string that is exactly an enum member's name or value: its name.
+
+    Anything else raises ``ValueError`` naming the column and its accepted
+    values. The string test is deliberately exact rather than the enum's own
+    lenient lookup: SQLModel keeps the object that was assigned on the instance
+    instead of the value a validator returned, so a spelling that only the
+    lookup's normalization accepts (``EBOOK``, ``comic / graphic novel``) would
+    still be written verbatim and poison the row. Lenient spellings belong at the
+    API boundary, where they are resolved to a member before assignment.
+
+    Core bulk updates (``update(...).values(...)``) do not run ORM validators, so
+    endpoint-level validation stays the first line of defence.
+    """
+    enum_cls = ENUM_MODEL_COLUMNS[column]
+    if value is None or isinstance(value, enum_cls):
+        return value
+    if isinstance(value, str):
+        for member in enum_cls:
+            if value in (member.name, member.value):
+                return member
+    accepted = ", ".join(str(member.value) for member in enum_cls)
+    raise ValueError(f"{column} must be one of: {accepted}")
+
+
+#: The longest series name the library stores, in characters. Defined once next to
+#: the column it protects, because the limit is enforced in five places: this
+#: column, the three request models in ``backend/app/schemas.py``, the bulk set in
+#: ``backend/app/routers/hygiene.py``, and the check on what a metadata source may
+#: hand over in ``backend/app/services/book_import.py``. Every one of them imports
+#: this constant, so a limit that drifts away from the column it guards cannot
+#: happen by editing one number.
+SERIES_MAX_LENGTH: int = 255
+
+
 class Book(SQLModel, table=True):
     """A book in the user's library."""
 
     __table_args__ = (
         sa.UniqueConstraint("user_id", "isbn", name="uq_book_user_id_isbn"),
+        sa.Index("ix_book_series", "user_id", "series"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     title: str = Field(index=True)
     subtitle: Optional[str] = None
+    series: Optional[str] = Field(default=None, max_length=SERIES_MAX_LENGTH)
+    volume_number: Optional[int] = Field(default=None)
     isbn: Optional[str] = Field(default=None)
     cover_url: Optional[str] = None
     publisher: Optional[str] = None
@@ -147,6 +229,11 @@ class Book(SQLModel, table=True):
         if value is None:
             return None
         return normalize_rating(value)
+
+    @validates("reading_status", "acquisition_status", "medium")
+    def _validate_enum_column(self, key: str, value: object) -> object:
+        """Keep the three enum columns on values the ORM can read back."""
+        return validate_enum_column_value(f"book.{key}", value)
 
     published_year: Optional[int] = None
     page_count: int = Field(default=0)
@@ -235,6 +322,12 @@ class User(SQLModel, table=True):
     role: UserRole = Field(default=UserRole.user, index=True)
     avatar_source: AvatarSource = Field(default=AvatarSource.animal, index=True)
     hashed_password: str
+
+    @validates("role", "avatar_source")
+    def _validate_enum_column(self, key: str, value: object) -> object:
+        """Keep the two enum columns on values the ORM can read back."""
+        return validate_enum_column_value(f"user.{key}", value)
+
     credentials_version: int = Field(
         default=0,
         sa_column=Column(sa.Integer, default=0, nullable=False)
@@ -273,6 +366,7 @@ class UserSettings(SQLModel, table=True):
     gamification_enabled: bool = Field(default=True)
     auto_set_date_started: bool = Field(default=True)
     auto_set_date_finished: bool = Field(default=True)
+    date_input_auto_advance: bool = Field(default=False)
     statistics_range: str = Field(default="alltime", max_length=20)
     statistics_custom_from: Optional[date] = Field(default=None)
     statistics_custom_to: Optional[date] = Field(default=None)
@@ -365,6 +459,12 @@ class ReadingSession(SQLModel, table=True):
     book_id: int = Field(foreign_key="book.id", index=True)
     user_id: int = Field(foreign_key="user.id", index=True)
     status: ReadingStatus = Field(index=True)
+
+    @validates("status")
+    def _validate_enum_column(self, key: str, value: object) -> object:
+        """Keep the enum column on values the ORM can read back."""
+        return validate_enum_column_value(f"reading_session.{key}", value)
+
     date_started: Optional[datetime] = Field(
         default=None,
         sa_column=Column(UtcDateTime, index=True)
@@ -486,13 +586,6 @@ class EmbedToken(SQLModel, table=True):
     )
 
 
-class PublicProfileAudience(str, Enum):
-    """Who may access a public profile share link."""
-
-    public = "public"                # everyone, including anonymous viewers
-    authenticated = "authenticated"  # logged-in users only
-
-
 class PublicProfileLink(SQLModel, table=True):
     """A shareable public profile link owned by a user."""
 
@@ -505,6 +598,12 @@ class PublicProfileLink(SQLModel, table=True):
     token: Optional[str] = Field(default=None, nullable=True)
     token_hash: str = Field(index=True, unique=True)
     audience: PublicProfileAudience = Field(default=PublicProfileAudience.public)
+
+    @validates("audience")
+    def _validate_enum_column(self, key: str, value: object) -> object:
+        """Keep the enum column on values the ORM can read back."""
+        return validate_enum_column_value(f"public_profile_link.{key}", value)
+
     language: Optional[str] = Field(default=None, nullable=True)
     visibility_config_json: str = Field(
         default="{}",
