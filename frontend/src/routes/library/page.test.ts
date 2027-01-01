@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte';
+import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/svelte';
 import LibraryPage from './+page.svelte';
 import { tick } from 'svelte';
 import type { Book, LibraryStats } from '#lib/types.js';
+import { formatDate } from '#lib/date.js';
+import { getTimezone } from '#lib/stores/timezone.js';
 import { toasts } from '#lib/toasts.js';
 
 // SvelteKit 3 replaced the $app/stores page store with the $app/state `page`
@@ -554,8 +556,14 @@ describe('LibraryPage', () => {
 		it('falls back without mutating the list when the transition reports a date conflict', async () => {
 			const book = createMockBook(1, { title: 'Conflict Book', page_count: 300 });
 			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			// The conflict response carries a copy whose status differs from
+			// the stored book: the server mutates nothing on a conflict, so
+			// an implementation that applied this payload to the list anyway
+			// would visibly rewrite (or drop) the card, which the row
+			// assertion below then catches. Returning the same object here
+			// would make the "without mutating" claim undetectable.
 			mockTransitionStatus.mockResolvedValue({
-				book,
+				book: { ...book, reading_status: 'read' },
 				date_conflict: {
 					field: 'date_finished',
 					existing_date: '2025-01-01T00:00:00Z',
@@ -563,16 +571,25 @@ describe('LibraryPage', () => {
 				}
 			});
 
-			render(LibraryPage);
+			const { container } = render(LibraryPage);
 			await fireEvent.click(await screen.findByTestId('quick-mark-read-1'));
 
 			await waitFor(() => {
 				expect(mockTransitionStatus).toHaveBeenCalled();
 			});
 			expect(mockProgressCreate).not.toHaveBeenCalled();
-			// The card remains unmutated in the list, and the detail dialog
-			// opened for the conflicted book.
-			expect(screen.getByTestId('quick-mark-read-1')).toBeInTheDocument();
+			// The list still shows the original want_to_read book (not the
+			// mutated copy the response carried back), the pending state on
+			// the acted button is cleared, and the detail dialog opened for
+			// the conflicted book.
+			const row = container.querySelector(
+				'[data-stub="BookCard"], [data-stub="BookListItem"]'
+			);
+			expect(row?.textContent).toContain('Conflict Book (want_to_read)');
+			expect(row?.textContent).not.toContain('Conflict Book (read)');
+			await waitFor(() => {
+				expect(screen.getByTestId('quick-mark-read-1')).toBeEnabled();
+			});
 			expect(screen.getByTestId('book-detail-dialog')).toHaveTextContent('Conflict Book');
 		});
 
@@ -1113,6 +1130,507 @@ describe('LibraryPage', () => {
 				expect(seen.some((t) => t.message.includes('Sticky Dup Book'))).toBe(true);
 			});
 			expect(seen.filter((t) => t.message.includes('Sticky Dup Book'))).toHaveLength(1);
+			unsubscribe();
+		});
+	});
+
+	describe('quick mark as currently reading', () => {
+		const EXISTING = '2025-01-01T00:00:00Z';
+		const SUGGESTED = '2026-01-01T00:00:00Z';
+
+		function collectToasts() {
+			const seen: { message: string; level: string; action?: unknown }[] = [];
+			const unsubscribe = toasts.subscribe((value) => {
+				seen.length = 0;
+				seen.push(...value);
+			});
+			return { seen, unsubscribe };
+		}
+
+		function okTransition(book: Book): { book: Book; date_conflict: null } {
+			return {
+				book: { ...book, reading_status: 'currently_reading' },
+				date_conflict: null
+			};
+		}
+
+		function conflictTransition(
+			book: Book,
+			field: 'date_started' | 'started_after_finished'
+		): { book: Book; date_conflict: Record<string, string> } {
+			return {
+				book,
+				date_conflict: {
+					field,
+					existing_date: EXISTING,
+					suggested_date: SUGGESTED
+				}
+			};
+		}
+
+		it('sends only the new status on the happy path and updates the list', async () => {
+			const { seen, unsubscribe } = collectToasts();
+			const book = createMockBook(1, { title: 'Now Reading Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			mockTransitionStatus.mockResolvedValue(okTransition(book));
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenCalledWith(1, {
+					new_status: 'currently_reading'
+				});
+			});
+			// The want_to_read tab drops the card once its status changed.
+			await waitFor(() => {
+				expect(screen.queryByTestId('quick-mark-reading-1')).toBeNull();
+			});
+			// Unlike mark-read, this transition never touches progress records.
+			expect(mockProgressCreate).not.toHaveBeenCalled();
+			await waitFor(() => {
+				expect(
+					seen.some(
+						(t) => t.level === 'success' && t.message.includes('Now Reading Book')
+					)
+				).toBe(true);
+			});
+			unsubscribe();
+		});
+
+		it('opens the shared date conflict dialog without mutating the list', async () => {
+			const book = createMockBook(1, { title: 'Conflict Now Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			// Tripwire, same shape as the mark-read conflict test: the
+			// conflict response carries a copy whose status differs from
+			// the stored book (the server mutates nothing on a conflict),
+			// so a page that applied it to the list anyway would visibly
+			// rewrite the row, which the assertions below catch.
+			mockTransitionStatus.mockResolvedValue(
+				conflictTransition({ ...book, reading_status: 'read' }, 'date_started')
+			);
+
+			const { container } = render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+
+			expect(await screen.findByText('Start date already set')).toBeInTheDocument();
+			expect(mockTransitionStatus).toHaveBeenCalledTimes(1);
+			expect(screen.getByTestId('quick-mark-reading-1')).toBeInTheDocument();
+			// The list still shows the pre-conflict want_to_read book, not
+			// the mutated copy the response carried back.
+			const row = container.querySelector(
+				'[data-stub="BookCard"], [data-stub="BookListItem"]'
+			);
+			expect(row?.textContent).toContain('Conflict Now Book (want_to_read)');
+			expect(row?.textContent).not.toContain('Conflict Now Book (read)');
+		});
+
+		it('does not offer the start-a-new-read button in the quick conflict dialog', async () => {
+			// rereadAvailable is false on purpose: the backend read-again
+			// endpoint (backend/app/routers/sessions.py) 422s a book whose
+			// status is not read or did_not_finish, and a quick-conflicted
+			// book here is always want_to_read.
+			const book = createMockBook(1, { title: 'No Reread Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			mockTransitionStatus.mockResolvedValue(conflictTransition(book, 'date_started'));
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			const dialog = (await screen.findByText('Start date already set')).closest(
+				'.modal'
+			) as HTMLElement;
+			expect(
+				within(dialog).queryByRole('button', { name: /Start a new read/ })
+			).toBeNull();
+		});
+
+		it('shows the existing date and the suggested date in the right places in the dialog', async () => {
+			// The fixtures format to distinct strings so a swap of the
+			// existingDate and suggestedDate props is visible.
+			const existingShown = formatDate(EXISTING, getTimezone());
+			const suggestedShown = formatDate(SUGGESTED, getTimezone());
+			expect(existingShown).not.toBe(suggestedShown);
+
+			const book = createMockBook(1, { title: 'Dated Conflict Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			mockTransitionStatus.mockResolvedValue(conflictTransition(book, 'date_started'));
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			const dialog = (await screen.findByText('Start date already set')).closest(
+				'.modal'
+			) as HTMLElement;
+
+			// The message reads "keep {existing} or set {suggested}".
+			const message = dialog.querySelector('p')!.textContent!;
+			expect(message).toContain(existingShown);
+			expect(message).toContain(suggestedShown);
+			expect(message.indexOf(existingShown)).toBeLessThan(message.indexOf(suggestedShown));
+			// The keep button names the existing date, the use button the
+			// suggested one.
+			expect(within(dialog).getByRole('button', { name: /^Keep/ })).toHaveTextContent(
+				existingShown
+			);
+			expect(within(dialog).getByRole('button', { name: /^Use/ })).toHaveTextContent(
+				suggestedShown
+			);
+		});
+
+		it('shows an error toast and clears the pending state when the transition rejects', async () => {
+			const { seen, unsubscribe } = collectToasts();
+			const book = createMockBook(1, { title: 'Rejected Now Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			mockTransitionStatus.mockRejectedValue(new Error('Transition exploded'));
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+
+			await waitFor(() => {
+				expect(
+					seen.some(
+						(t) => t.level === 'error' && t.message.includes('Transition exploded')
+					)
+				).toBe(true);
+			});
+			expect(screen.queryByText('Start date already set')).toBeNull();
+			await waitFor(() => {
+				expect(screen.getByTestId('quick-mark-reading-1')).toBeEnabled();
+			});
+			unsubscribe();
+		});
+
+		it('keeps both quick action buttons of the acting card disabled while the dialog is open', async () => {
+			const book = createMockBook(1, { title: 'Pending While Dialog Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			mockTransitionStatus.mockResolvedValue(conflictTransition(book, 'date_started'));
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			await screen.findByText('Start date already set');
+
+			expect(screen.getByTestId('quick-mark-reading-1')).toBeDisabled();
+			expect(screen.getByTestId('quick-mark-read-1')).toBeDisabled();
+		});
+
+		it('date_started keep re-sends with force_date_started set to the existing date', async () => {
+			const book = createMockBook(1, { title: 'Keep Started Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			mockTransitionStatus
+				.mockResolvedValueOnce(conflictTransition(book, 'date_started'))
+				.mockResolvedValueOnce(okTransition(book));
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			const dialog = (await screen.findByText('Start date already set')).closest(
+				'.modal'
+			) as HTMLElement;
+			await fireEvent.click(within(dialog).getByRole('button', { name: /^Keep/ }));
+
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenNthCalledWith(2, 1, {
+					new_status: 'currently_reading',
+					force_date_started: EXISTING
+				});
+			});
+		});
+
+		it('date_started use-suggested re-sends with force_date_started set to the suggested date', async () => {
+			const book = createMockBook(1, { title: 'Use Started Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			mockTransitionStatus
+				.mockResolvedValueOnce(conflictTransition(book, 'date_started'))
+				.mockResolvedValueOnce(okTransition(book));
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			const dialog = (await screen.findByText('Start date already set')).closest(
+				'.modal'
+			) as HTMLElement;
+			await fireEvent.click(within(dialog).getByRole('button', { name: /^Use/ }));
+
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenNthCalledWith(2, 1, {
+					new_status: 'currently_reading',
+					force_date_started: SUGGESTED
+				});
+			});
+		});
+
+		it('started_after_finished keep re-sends skipping and clearing the start date', async () => {
+			const book = createMockBook(1, { title: 'Keep Finished Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			mockTransitionStatus
+				.mockResolvedValueOnce(conflictTransition(book, 'started_after_finished'))
+				.mockResolvedValueOnce(okTransition(book));
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			const dialog = (await screen.findByText('Book was already finished')).closest(
+				'.modal'
+			) as HTMLElement;
+			await fireEvent.click(within(dialog).getByRole('button', { name: /Keep finish date/ }));
+
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenNthCalledWith(2, 1, {
+					new_status: 'currently_reading',
+					skip_auto_date_started: true,
+					clear_date_started: true
+				});
+			});
+		});
+
+		it('started_after_finished use-suggested forces the suggested start date and skips auto fill', async () => {
+			const book = createMockBook(1, { title: 'Clear Finished Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			mockTransitionStatus
+				.mockResolvedValueOnce(conflictTransition(book, 'started_after_finished'))
+				.mockResolvedValueOnce(okTransition(book));
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			const dialog = (await screen.findByText('Book was already finished')).closest(
+				'.modal'
+			) as HTMLElement;
+			await fireEvent.click(
+				within(dialog).getByRole('button', { name: /Clear finish date & start today/ })
+			);
+
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenNthCalledWith(2, 1, {
+					new_status: 'currently_reading',
+					force_date_started: SUGGESTED,
+					skip_auto_date_started: true
+				});
+			});
+		});
+
+		it('cancel closes the dialog without a second request or a list change', async () => {
+			const book = createMockBook(1, { title: 'Cancelled Now Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			mockTransitionStatus.mockResolvedValue(conflictTransition(book, 'date_started'));
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			const dialog = (await screen.findByText('Start date already set')).closest(
+				'.modal'
+			) as HTMLElement;
+			await fireEvent.click(within(dialog).getByRole('button', { name: /^Cancel$/ }));
+
+			await waitFor(() => {
+				expect(screen.queryByText('Start date already set')).toBeNull();
+			});
+			expect(mockTransitionStatus).toHaveBeenCalledTimes(1);
+			expect(screen.getByTestId('quick-mark-reading-1')).toBeInTheDocument();
+			// Left usable, not just present: the cancel path clears the
+			// pending state, so both of the acted card's quick buttons are
+			// re-enabled.
+			await waitFor(() => {
+				expect(screen.getByTestId('quick-mark-reading-1')).toBeEnabled();
+			});
+			expect(screen.getByTestId('quick-mark-read-1')).toBeEnabled();
+		});
+
+		it('reopens the dialog with the new conflict when a resolution re-issues one', async () => {
+			const book = createMockBook(1, { title: 'Second Conflict Book' });
+			mockBooksList.mockResolvedValue({ total: 1, books: [book] });
+			mockTransitionStatus
+				.mockResolvedValueOnce(conflictTransition(book, 'date_started'))
+				.mockResolvedValueOnce(conflictTransition(book, 'started_after_finished'))
+				.mockResolvedValueOnce(okTransition(book));
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			const firstDialog = (await screen.findByText('Start date already set')).closest(
+				'.modal'
+			) as HTMLElement;
+			await fireEvent.click(within(firstDialog).getByRole('button', { name: /^Keep/ }));
+
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenNthCalledWith(2, 1, {
+					new_status: 'currently_reading',
+					force_date_started: EXISTING
+				});
+			});
+			const secondDialog = (await screen.findByText('Book was already finished')).closest(
+				'.modal'
+			) as HTMLElement;
+
+			await fireEvent.click(
+				within(secondDialog).getByRole('button', { name: /Keep finish date/ })
+			);
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenNthCalledWith(3, 1, {
+					new_status: 'currently_reading',
+					skip_auto_date_started: true,
+					clear_date_started: true
+				});
+			});
+			await waitFor(() => {
+				expect(screen.queryByTestId('quick-mark-reading-1')).toBeNull();
+			});
+		});
+
+		it('refuses a second book action while the first book conflict dialog is open', async () => {
+			const { seen, unsubscribe } = collectToasts();
+			const first = createMockBook(1, { title: 'First Conflict Book' });
+			const second = createMockBook(2, { title: 'Second Conflict Book' });
+			mockBooksList.mockResolvedValue({ total: 2, books: [first, second] });
+			// Both books would report a date conflict if their transition
+			// ran. Without the page-level single flight, the second action
+			// overwrites quickConflictResolve, orphaning the first book's
+			// promise so its card stays pending forever.
+			mockTransitionStatus.mockImplementation((id: number) =>
+				Promise.resolve(conflictTransition(id === 1 ? first : second, 'date_started'))
+			);
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			const dialog = (await screen.findByText('Start date already set')).closest(
+				'.modal'
+			) as HTMLElement;
+
+			// Book 2's action must be refused while book 1's action (and
+			// its dialog) is in flight: no second request may start.
+			await fireEvent.click(screen.getByTestId('quick-mark-reading-2'));
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenCalledTimes(1);
+			});
+			expect(mockTransitionStatus).toHaveBeenNthCalledWith(1, 1, {
+				new_status: 'currently_reading'
+			});
+			// The refused action starts nothing: book 2's card stays
+			// enabled, no pending state on either of its buttons.
+			expect(screen.getByTestId('quick-mark-reading-2')).toBeEnabled();
+			expect(screen.getByTestId('quick-mark-read-2')).toBeEnabled();
+
+			// Book 1's dialog is still book 1's: resolving it completes
+			// book 1's action and clears its pending state.
+			mockTransitionStatus.mockResolvedValueOnce(okTransition(first));
+			await fireEvent.click(within(dialog).getByRole('button', { name: /^Keep/ }));
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenCalledTimes(2);
+			});
+			expect(mockTransitionStatus).toHaveBeenNthCalledWith(2, 1, {
+				new_status: 'currently_reading',
+				force_date_started: EXISTING
+			});
+			// Book 1 left the want_to_read list; book 2 is untouched.
+			await waitFor(() => {
+				expect(screen.queryByTestId('quick-mark-reading-1')).toBeNull();
+			});
+			expect(screen.getByTestId('quick-mark-reading-2')).toBeEnabled();
+			await waitFor(() => {
+				expect(
+					seen.some(
+						(t) =>
+							t.level === 'success' && t.message.includes('First Conflict Book')
+					)
+				).toBe(true);
+			});
+			unsubscribe();
+		});
+
+		it('refuses a second book action while the first book transition is still in flight', async () => {
+			// The window the dialog-open refusal test cannot reach: book 1's
+			// first request has not resolved yet, so no conflict dialog has
+			// opened and quickConflictResolve is still null. Guarding on the
+			// resolver would let book 2 start here and orphan book 1's
+			// resolver; only quickConflictInFlight, set synchronously before
+			// the first await, covers this window.
+			const { seen, unsubscribe } = collectToasts();
+			const first = createMockBook(1, { title: 'In Flight First' });
+			const second = createMockBook(2, { title: 'In Flight Second' });
+			mockBooksList.mockResolvedValue({ total: 2, books: [first, second] });
+			let resolveFirstTransition!: (value: unknown) => void;
+			mockTransitionStatus.mockImplementation((id: number) =>
+				id === 1
+					? new Promise((resolve) => {
+							resolveFirstTransition = resolve;
+						})
+					: Promise.resolve(okTransition(second))
+			);
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenCalledTimes(1);
+			});
+
+			// Book 1's dialog cannot be open yet (its request has not
+			// resolved), so this click lands strictly inside the
+			// pre-dialog, in-flight window.
+			expect(screen.queryByText('Start date already set')).toBeNull();
+			await fireEvent.click(screen.getByTestId('quick-mark-reading-2'));
+
+			// Book 2's action is refused: still exactly one request, and
+			// book 2 is entirely untouched, no pending state on either of
+			// its buttons and no dialog state of its own.
+			expect(mockTransitionStatus).toHaveBeenCalledTimes(1);
+			expect(screen.getByTestId('quick-mark-reading-2')).toBeEnabled();
+			expect(screen.getByTestId('quick-mark-read-2')).toBeEnabled();
+			expect(screen.queryByText('Start date already set')).toBeNull();
+
+			// Resolve book 1 so its handler runs to completion (no leaked
+			// pending promise), and prove the refusal was transient: with
+			// the flight over, book 2's action starts normally.
+			resolveFirstTransition(okTransition(first));
+			await waitFor(() => {
+				expect(
+					seen.some(
+						(t) => t.level === 'success' && t.message.includes('In Flight First')
+					)
+				).toBe(true);
+			});
+			await fireEvent.click(screen.getByTestId('quick-mark-reading-2'));
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenCalledTimes(2);
+			});
+			expect(mockTransitionStatus).toHaveBeenNthCalledWith(2, 2, {
+				new_status: 'currently_reading'
+			});
+			await waitFor(() => {
+				expect(
+					seen.some(
+						(t) => t.level === 'success' && t.message.includes('In Flight Second')
+					)
+				).toBe(true);
+			});
+			unsubscribe();
+		});
+
+		it('allows a second book action on the same page after the first one completes', async () => {
+			// Pins the single-flight reset: the finally that clears
+			// quickConflictInFlight must run, or every later quick
+			// currently-reading action on this page instance is silently
+			// refused. Every other test renders a fresh page, where the
+			// flag starts false, so nothing else can see a missing clear.
+			const { seen, unsubscribe } = collectToasts();
+			const first = createMockBook(1, { title: 'Done First Book' });
+			const second = createMockBook(2, { title: 'Done Second Book' });
+			mockBooksList.mockResolvedValue({ total: 2, books: [first, second] });
+			mockTransitionStatus.mockImplementation((id: number) =>
+				Promise.resolve(okTransition(id === 1 ? first : second))
+			);
+
+			render(LibraryPage);
+			await fireEvent.click(await screen.findByTestId('quick-mark-reading-1'));
+			// The success toast is the last statement of book 1's try
+			// block, so when it is visible the finally (flag clear
+			// included) has already run in the same task.
+			await waitFor(() => {
+				expect(
+					seen.some((t) => t.level === 'success' && t.message.includes('Done First Book'))
+				).toBe(true);
+			});
+			expect(mockTransitionStatus).toHaveBeenCalledTimes(1);
+
+			await fireEvent.click(screen.getByTestId('quick-mark-reading-2'));
+			await waitFor(() => {
+				expect(mockTransitionStatus).toHaveBeenCalledTimes(2);
+			});
+			expect(mockTransitionStatus).toHaveBeenNthCalledWith(2, 2, {
+				new_status: 'currently_reading'
+			});
 			unsubscribe();
 		});
 	});

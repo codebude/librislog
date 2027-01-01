@@ -283,6 +283,8 @@
     "quickMarkReadPartial": "« {title} » marqué comme lu, mais la progression n'a pas pu être définie à 100 %.",
     "quickMarkReadConflict": "« {title} » a déjà une date de fin. Ouvre les détails pour terminer le marquage comme lu.",
     "quickMarkReadDetails": "Détails",
+    "quickMarkCurrentlyReading": "Marquer comme en cours",
+    "quickMarkCurrentlyReadingDone": "« {title} » marqué comme en cours",
     "authorsPlaceholder": "Saisis un auteur et appuie sur Entrée",
     "authorsHint": "Entrée pour ajouter des auteurs. Retour arrière supprime le dernier.",
     "authorsLabel": "Auteur(s)",

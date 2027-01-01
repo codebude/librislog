@@ -283,6 +283,8 @@
     "quickMarkReadPartial": "«{title}» marcado como leído, pero no se pudo establecer el progreso al 100 %.",
     "quickMarkReadConflict": "«{title}» ya tiene una fecha de finalización. Abre los detalles para terminar de marcarlo como leído.",
     "quickMarkReadDetails": "Detalles",
+    "quickMarkCurrentlyReading": "Marcar como leyendo",
+    "quickMarkCurrentlyReadingDone": "«{title}» marcado como leyendo",
     "authorsPlaceholder": "Escribe un autor y pulsa Enter",
     "authorsHint": "Pulsa Enter para añadir autores. Retroceso elimina el último.",
     "authorsLabel": "Autor(es)",

@@ -47,11 +47,24 @@ vi.mock('html5-qrcode/esm/core', () => {
 	};
 });
 
+// One holder so a single test can hand the shim a barcode text to decode;
+// every other test keeps the default empty text, which the scanner's
+// normalizeIsbn drops, so the scanner never reports a detection.
+const SCANNER_DECODE_TEXT = { value: '' };
+
 vi.mock('html5-qrcode/esm/code-decoder', () => {
 	const Html5QrcodeShim = class {
 		decodeAsync: () => Promise<{ text: string }>;
 		constructor() {
 			this.decodeAsync = function () { return Promise.resolve({ text: '' }); };
+			// The default stays the empty text (which normalizeIsbn drops, so
+			// the scanner never reports a detection). One holder lets a test
+			// hand the shim a barcode text without changing that default.
+			const base = this.decodeAsync;
+			this.decodeAsync = () =>
+				SCANNER_DECODE_TEXT.value
+					? Promise.resolve({ text: SCANNER_DECODE_TEXT.value })
+					: base();
 		}
 	};
 	return { Html5QrcodeShim };
@@ -87,17 +100,479 @@ describe('AddBookModal', () => {
 		expect(screen.getByRole('tab', { name: 'Search & Import' })).toBeInTheDocument();
 	});
 
-	it('defaults to manual tab', () => {
+	// The dialog opens on the Search & Import tab (pinned by its own test
+	// below), so every test that drives the manual form must select the
+	// Manual tab first. One helper so the reason is stated once.
+	async function selectManualTab() {
+		await fireEvent.click(screen.getByRole('tab', { name: 'Manual' }));
+	}
+
+	it('opens on the Search & Import tab with the import panel and no manual form', () => {
+		render(AddBookModal, { props: { open: true } });
+		const importTab = screen.getByRole('tab', { name: 'Search & Import' });
+		expect(importTab).toHaveClass('tab-active');
+		expect(screen.getByRole('tab', { name: 'Manual' })).not.toHaveClass('tab-active');
+		expect(screen.getByPlaceholderText(/Search by title or author/)).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'New parallel search' })).toBeInTheDocument();
+		expect(screen.queryByLabelText(/Title/)).not.toBeInTheDocument();
+		expect(document.querySelector('form')).toBeNull();
+	});
+
+	// With the dialog opening on Search & Import, clicking that tab from
+	// its own tab proves nothing; the click that matters from the open
+	// state is Manual. The manual-to-import direction is exercised by the
+	// reopen test below, which is the only place a Search & Import click
+	// starts from a different tab.
+	it('switches to the manual tab when clicked', async () => {
 		render(AddBookModal, { props: { open: true } });
 		const manualTab = screen.getByRole('tab', { name: 'Manual' });
+		expect(manualTab).not.toHaveClass('tab-active');
+		await fireEvent.click(manualTab);
 		expect(manualTab).toHaveClass('tab-active');
 	});
 
-	it('switches to import tab when clicked', async () => {
+	// Accessibility wiring for the tab bar. Assistive tech reads the
+	// selected tab from aria-selected, not from the tab-active class, and
+	// the tab/panel association from aria-controls plus aria-labelledby.
+	// The dialog opens on Search & Import, so that is the tab reporting
+	// itself selected here.
+	it('marks the Search & Import tab as the selected tab on open', () => {
 		render(AddBookModal, { props: { open: true } });
-		const importTab = screen.getByRole('tab', { name: 'Search & Import' });
-		await fireEvent.click(importTab);
-		expect(importTab).toHaveClass('tab-active');
+		expect(screen.getByRole('tab', { name: 'Search & Import' })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		);
+		// "the selected tab" means the only one: on open the other two
+		// tabs must report false, or a wiring that reports every tab
+		// selected would pass this test on the positive assertion alone.
+		expect(screen.getByRole('tab', { name: 'Manual' })).toHaveAttribute('aria-selected', 'false');
+		expect(screen.getByRole('tab', { name: /Basket/ })).toHaveAttribute('aria-selected', 'false');
+	});
+
+	// The selected state must follow activeTab, not sit pinned on any
+	// button: after clicking Manual, Manual reports true and the tab that
+	// was selected on open reports false.
+	it('moves aria-selected to the Manual tab when Manual is clicked', async () => {
+		render(AddBookModal, { props: { open: true } });
+		await fireEvent.click(screen.getByRole('tab', { name: 'Manual' }));
+		expect(screen.getByRole('tab', { name: 'Manual' })).toHaveAttribute('aria-selected', 'true');
+		expect(screen.getByRole('tab', { name: 'Search & Import' })).toHaveAttribute(
+			'aria-selected',
+			'false'
+		);
+	});
+
+	// The tab block is an {#if} chain, so exactly one panel is in the DOM
+	// at a time and only the selected tab carries aria-controls (pointing
+	// at an unrendered panel would be a dangling reference). The honest
+	// pairing is therefore asserted from the visible panel outward: its
+	// aria-labelledby names a real tab, that tab reports itself selected,
+	// and its aria-controls names the panel back.
+	it('pairs the visible tab panel with the tab reporting itself selected', () => {
+		render(AddBookModal, { props: { open: true } });
+		const panel = document.querySelector('[role="tabpanel"]');
+		expect(panel).not.toBeNull();
+		const labelledBy = panel!.getAttribute('aria-labelledby');
+		const labelledTab = screen
+			.getAllByRole('tab')
+			.find((tab) => tab.id === labelledBy);
+		expect(labelledTab).toBeDefined();
+		expect(labelledTab!.getAttribute('aria-selected')).toBe('true');
+		expect(labelledTab!.getAttribute('aria-controls')).toBe(panel!.id);
+	});
+
+	// The tab block comment in AddBookModal.svelte claims that an
+	// aria-controls on an unselected tab would point at a panel that is not
+	// in the DOM, so the component sets the attribute only on the selected
+	// tab. That claim is a one-ternary deletion away from being false, so
+	// pin the invariant itself rather than one instance of it: at every tab
+	// state, each aria-controls value present on a tab in the tablist
+	// resolves to an element that exists in the document, and no tab
+	// reporting aria-selected="false" carries an aria-controls at all. The
+	// dialog opens on Search & Import and the clicks walk it through Manual
+	// and Basket, so all three tabs are checked in both roles.
+	it('keeps every aria-controls on a tab resolving to a real panel in all tab states', async () => {
+		render(AddBookModal, { props: { open: true } });
+
+		function expectHonestAriaControls() {
+			const tabs = screen.getAllByRole('tab');
+			expect(tabs).toHaveLength(3);
+			for (const tab of tabs) {
+				const controls = tab.getAttribute('aria-controls');
+				if (tab.getAttribute('aria-selected') === 'false') {
+					expect(controls).toBeNull();
+				}
+				if (controls !== null) {
+					expect(document.getElementById(controls)).not.toBeNull();
+				}
+			}
+		}
+
+		// The three panels hand-type their id and aria-labelledby at three
+		// separate places in the template, so the pairing itself is pinned
+		// here as well, in both directions and in every tab state: exactly
+		// one tab reports itself selected, its aria-controls names a
+		// tabpanel in the DOM, and that panel's aria-labelledby names the
+		// selected tab back. expectHonestAriaControls alone would survive a
+		// panel that exists but labels itself under the wrong tab.
+		function expectSelectedPanelPairing(state: string) {
+			const selected = screen
+				.getAllByRole('tab')
+				.filter((tab) => tab.getAttribute('aria-selected') === 'true');
+			expect(selected, `${state}: exactly one tab reports itself selected`).toHaveLength(1);
+			const tab = selected[0];
+			const panelId = tab.getAttribute('aria-controls');
+			expect(
+				panelId,
+				`${state}: the selected tab must carry an aria-controls`
+			).not.toBeNull();
+			const panel = panelId === null ? null : document.getElementById(panelId);
+			expect(
+				panel,
+				`${state}: the selected tab's aria-controls must name a panel in the DOM`
+			).not.toBeNull();
+			expect(
+				panel!.getAttribute('role'),
+				`${state}: the panel the selected tab controls is a tabpanel`
+			).toBe('tabpanel');
+			expect(
+				panel!.getAttribute('aria-labelledby'),
+				`${state}: the live panel's aria-labelledby must name the tab reporting itself selected`
+			).toBe(tab.id);
+		}
+
+		// Opening state: Search & Import selected.
+		expectHonestAriaControls();
+		expectSelectedPanelPairing('Search & Import state');
+
+		// Manual selected.
+		await fireEvent.click(screen.getByRole('tab', { name: 'Manual' }));
+		expectHonestAriaControls();
+		expectSelectedPanelPairing('Manual state');
+
+		// Basket selected.
+		await fireEvent.click(screen.getByRole('tab', { name: /Basket/ }));
+		expectHonestAriaControls();
+		expectSelectedPanelPairing('Basket state');
+	});
+
+	// This exists for the open effect in AddBookModal.svelte that resets
+	// activeTab to 'import' whenever `open` turns true. The library page and
+	// the layout keep the component mounted across opens and only toggle
+	// `open`, so the initial state never runs again and only that effect
+	// keeps a reopen on Search & Import. Without it the dialog silently
+	// remembers the last tab, the behaviour the owner rejected twice. Driven
+	// through the component's real input surface, the `open` prop, the same
+	// rerender mechanism the other dialog tests use.
+	it('reopens on the Search & Import tab even after the manual tab was used', async () => {
+		const { rerender } = render(AddBookModal, { props: { open: true } });
+		expect(screen.getByRole('tab', { name: 'Search & Import' })).toHaveClass('tab-active');
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'Manual' }));
+		expect(screen.getByRole('tab', { name: 'Manual' })).toHaveClass('tab-active');
+
+		// Every other click on the Search & Import tab in this file starts
+		// from its default state, so it proves nothing about the handler.
+		// This is the one that switches, checked before closing so the
+		// reopen below still starts from a tab other than import.
+		await fireEvent.click(screen.getByRole('tab', { name: 'Search & Import' }));
+		expect(screen.getByRole('tab', { name: 'Search & Import' })).toHaveClass('tab-active');
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'Manual' }));
+		expect(screen.getByRole('tab', { name: 'Manual' })).toHaveClass('tab-active');
+
+		await rerender({ open: false });
+		await waitFor(() =>
+			expect(screen.queryByRole('heading', { name: 'Add Book' })).not.toBeInTheDocument()
+		);
+
+		await rerender({ open: true });
+		expect(screen.getByRole('tab', { name: 'Search & Import' })).toHaveClass('tab-active');
+		expect(screen.getByRole('tab', { name: 'Manual' })).not.toHaveClass('tab-active');
+	});
+
+	describe('barcode scan residue across a close', () => {
+		// The BarcodeScanner runs for real here (it is not mocked in this
+		// file); only its browser APIs are faked, in the same shape
+		// BarcodeScanner.test.ts fakes them.
+		const ORIG_MEDIA_DEVICES = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+		const ORIG_SECURE_CONTEXT = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+		const ORIG_SRC_OBJECT = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
+		const ORIG_VIDEO_WIDTH = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, 'videoWidth');
+		const ORIG_VIDEO_HEIGHT = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, 'videoHeight');
+		let playSpy: ReturnType<typeof vi.spyOn> | undefined;
+		let getContextSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+		afterEach(() => {
+			SCANNER_DECODE_TEXT.value = '';
+			playSpy?.mockRestore();
+			getContextSpy?.mockRestore();
+			if (ORIG_MEDIA_DEVICES) Object.defineProperty(navigator, 'mediaDevices', ORIG_MEDIA_DEVICES);
+			if (ORIG_SECURE_CONTEXT)
+				Object.defineProperty(window, 'isSecureContext', ORIG_SECURE_CONTEXT);
+			// happy-dom's real srcObject setter rejects a non-MediaStream, so
+			// the test replaces it with a plain slot; put the original back.
+			if (ORIG_SRC_OBJECT)
+				Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', ORIG_SRC_OBJECT);
+			else delete (HTMLMediaElement.prototype as unknown as Record<string, unknown>).srcObject;
+			// happy-dom defines no videoWidth/videoHeight accessor at all.
+			if (ORIG_VIDEO_WIDTH) Object.defineProperty(HTMLVideoElement.prototype, 'videoWidth', ORIG_VIDEO_WIDTH);
+			else delete (HTMLVideoElement.prototype as unknown as Record<string, unknown>).videoWidth;
+			if (ORIG_VIDEO_HEIGHT)
+				Object.defineProperty(HTMLVideoElement.prototype, 'videoHeight', ORIG_VIDEO_HEIGHT);
+			else delete (HTMLVideoElement.prototype as unknown as Record<string, unknown>).videoHeight;
+		});
+
+		it('does not search or toast for a stale barcode scan when the dialog reopens', async () => {
+			Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true });
+			const track = {
+				deviceId: 'cam-rear',
+				stop: vi.fn(),
+				getCapabilities: () => ({}),
+				applyConstraints: vi.fn().mockResolvedValue(undefined)
+			};
+			const mediaStream = { getTracks: () => [track], getVideoTracks: () => [track] };
+			Object.defineProperty(navigator, 'mediaDevices', {
+				configurable: true,
+				value: {
+					enumerateDevices: vi.fn().mockResolvedValue([
+						{ kind: 'videoinput', deviceId: 'cam-rear', label: 'Rear Camera', groupId: 'g1' }
+					]),
+					getUserMedia: vi.fn().mockResolvedValue(mediaStream)
+				}
+			});
+			playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+			// happy-dom's srcObject setter refuses a plain object; store it in
+			// a slot instead, as BarcodeScanner.test.ts does.
+			Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
+				configurable: true,
+				get(this: HTMLMediaElement) {
+					return (this as HTMLMediaElement & { _srcObject?: unknown })._srcObject ?? null;
+				},
+				set(this: HTMLMediaElement, value: unknown) {
+					(this as HTMLMediaElement & { _srcObject?: unknown })._srcObject = value;
+				}
+			});
+			// scanFrame bails without a 2d context; happy-dom hands back null
+			// without the node canvas package, so the draw target is faked.
+			getContextSpy = vi
+				.spyOn(HTMLCanvasElement.prototype, 'getContext')
+				.mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+			Object.defineProperty(HTMLVideoElement.prototype, 'videoWidth', {
+				configurable: true,
+				get: () => 640
+			});
+			Object.defineProperty(HTMLVideoElement.prototype, 'videoHeight', {
+				configurable: true,
+				get: () => 480
+			});
+			SCANNER_DECODE_TEXT.value = '9780441013593';
+			mockSearchStream.mockImplementation(async function* () {
+				yield { stage: 'complete', results: [] } as SearchStage;
+			});
+
+			const { rerender } = render(AddBookModal, { props: { open: true } });
+			await selectManualTab();
+			await fireEvent.click(screen.getByRole('button', { name: 'Scan ISBN barcode' }));
+
+			// The real BarcodeScanner detects the barcode through its faked
+			// camera stack and hands the ISBN to the modal's onDetected.
+			await waitFor(() =>
+				expect(screen.getByRole('textbox', { name: 'ISBN' })).toHaveValue('9780441013593')
+			);
+
+			// Dismiss the dialog with the close button, then reopen it.
+			await fireEvent.click(screen.getByRole('button', { name: /close/i }));
+			await waitFor(() =>
+				expect(screen.queryByRole('heading', { name: 'Add Book' })).not.toBeInTheDocument()
+			);
+			mockSearchStream.mockClear();
+			mockToastsAdd.mockClear();
+
+			await rerender({ open: true });
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			// The scan belongs to a closed dialog: reopening on the import
+			// tab must not search for it or toast about it unasked.
+			expect(mockSearchStream).not.toHaveBeenCalled();
+			expect(mockToastsAdd).not.toHaveBeenCalledWith('Scanned ISBN: 9780441013593', 'success');
+		});
+
+		// Fake the camera and canvas stack the real BarcodeScanner needs, in
+		// the same shape the reopen test above drives it, so the Clear Form
+		// test below detects a barcode through the same code path. The
+		// describe's afterEach restores everything this replaces.
+		function armFakeCameraStack() {
+			Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true });
+			const track = {
+				deviceId: 'cam-rear',
+				stop: vi.fn(),
+				getCapabilities: () => ({}),
+				applyConstraints: vi.fn().mockResolvedValue(undefined)
+			};
+			const mediaStream = { getTracks: () => [track], getVideoTracks: () => [track] };
+			Object.defineProperty(navigator, 'mediaDevices', {
+				configurable: true,
+				value: {
+					enumerateDevices: vi.fn().mockResolvedValue([
+						{ kind: 'videoinput', deviceId: 'cam-rear', label: 'Rear Camera', groupId: 'g1' }
+					]),
+					getUserMedia: vi.fn().mockResolvedValue(mediaStream)
+				}
+			});
+			playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+			// happy-dom's srcObject setter refuses a plain object; store it in
+			// a slot instead, as BarcodeScanner.test.ts does.
+			Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
+				configurable: true,
+				get(this: HTMLMediaElement) {
+					return (this as HTMLMediaElement & { _srcObject?: unknown })._srcObject ?? null;
+				},
+				set(this: HTMLMediaElement, value: unknown) {
+					(this as HTMLMediaElement & { _srcObject?: unknown })._srcObject = value;
+				}
+			});
+			// scanFrame bails without a 2d context; happy-dom hands back null
+			// without the node canvas package, so the draw target is faked.
+			getContextSpy = vi
+				.spyOn(HTMLCanvasElement.prototype, 'getContext')
+				.mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+			Object.defineProperty(HTMLVideoElement.prototype, 'videoWidth', {
+				configurable: true,
+				get: () => 640
+			});
+			Object.defineProperty(HTMLVideoElement.prototype, 'videoHeight', {
+				configurable: true,
+				get: () => 480
+			});
+		}
+
+		// The other test above pins the dismiss clear in the open effect.
+		// This one pins the clear inside reset(): Clear Form calls reset()
+		// while the dialog stays open, so `open` never turns false and the
+		// dismiss clear cannot reach this path. A scan the reader never
+		// turned into a search must die with the rest of the form: if it
+		// survives, clicking over to Search & Import in the same open mounts
+		// a fresh ImportSearch that fires a search and a toast for a book
+		// the reader just wiped from the form.
+		it('clearing the form drops a scan that never became a search', async () => {
+			armFakeCameraStack();
+			SCANNER_DECODE_TEXT.value = '9780441013593';
+			mockSearchStream.mockImplementation(async function* () {
+				yield { stage: 'complete', results: [] } as SearchStage;
+			});
+
+			render(AddBookModal, { props: { open: true } });
+			await selectManualTab();
+			await fireEvent.click(screen.getByRole('button', { name: 'Scan ISBN barcode' }));
+
+			// The real BarcodeScanner detects the barcode through its faked
+			// camera stack and hands the ISBN to the modal's onDetected.
+			await waitFor(() =>
+				expect(screen.getByRole('textbox', { name: 'ISBN' })).toHaveValue('9780441013593')
+			);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Clear Form' }));
+			// Witness that Clear Form ran and wiped the form, in the same
+			// still-open dialog: no close and no rerender anywhere below.
+			await waitFor(() =>
+				expect(screen.getByRole('textbox', { name: 'ISBN' })).toHaveValue('')
+			);
+			mockSearchStream.mockClear();
+			mockToastsAdd.mockClear();
+
+			await fireEvent.click(screen.getByRole('tab', { name: 'Search & Import' }));
+			// Witness that the negative assertions below are not vacuous:
+			// the import panel really mounted in this same open dialog.
+			// The witness is worded independent of the search type: a
+			// surviving scan switches the input's placeholder to the ISBN
+			// wording, so the placeholder must not be the mount check.
+			await waitFor(() =>
+				expect(
+					screen.getByRole('tab', { name: 'Search & Import' })
+				).toHaveClass('tab-active')
+			);
+			expect(screen.getByRole('button', { name: 'New parallel search' })).toBeInTheDocument();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			// The wiped scan must not drive the freshly mounted ImportSearch.
+			expect(mockSearchStream).not.toHaveBeenCalled();
+			expect(mockToastsAdd).not.toHaveBeenCalledWith('Scanned ISBN: 9780441013593', 'success');
+		});
+
+		// The third clear of `scannedIsbn` in the component is the
+		// onScannedHandled callback handed to the first ImportSearch panel
+		// (AddBookModal.svelte:490). The BarcodeScanner is mounted outside
+		// the tab conditional, so a scan taken on the Manual tab sits in
+		// scannedIsbn until the import panel consumes it. ImportSearch's own
+		// replay guard (lastHandledScannedIsbn) is per-instance component
+		// state, so it cannot survive the tab switch that unmounts the panel;
+		// only the parent-side clear tells the next mount the scan already
+		// became a search. Without it, clicking Manual and back to Search &
+		// Import replays the search and the toast for a scan the reader
+		// already searched, inside one still-open dialog.
+		it('does not search or toast again for a handled scan when the panel remounts', async () => {
+			armFakeCameraStack();
+			SCANNER_DECODE_TEXT.value = '9780441013593';
+			mockSearchStream.mockImplementation(async function* () {
+				yield { stage: 'complete', results: [] } as SearchStage;
+			});
+
+			render(AddBookModal, { props: { open: true } });
+			await selectManualTab();
+			await fireEvent.click(screen.getByRole('button', { name: 'Scan ISBN barcode' }));
+
+			// The real BarcodeScanner detects the barcode through its faked
+			// camera stack and hands the ISBN to the modal's onDetected, on
+			// the Manual tab, where no ImportSearch is mounted to consume it.
+			await waitFor(() =>
+				expect(screen.getByRole('textbox', { name: 'ISBN' })).toHaveValue('9780441013593')
+			);
+			expect(mockSearchStream).not.toHaveBeenCalled();
+
+			// First mount of the import panel: the scan becomes exactly one
+			// search for itself and exactly one toast about itself.
+			await fireEvent.click(screen.getByRole('tab', { name: 'Search & Import' }));
+			await waitFor(() =>
+				expect(mockSearchStream.mock.calls.map((call) => call[0])).toEqual([
+					'9780441013593'
+				])
+			);
+			const firstPanelMount = screen.getByRole('button', { name: 'New parallel search' });
+			await waitFor(() =>
+				expect(mockToastsAdd).toHaveBeenCalledWith('Scanned ISBN: 9780441013593', 'success')
+			);
+
+			// Leave the import tab and come back, in the same open dialog
+			// and with no rerender. The panel's button disappearing proves
+			// the unmount, and the button coming back as a different DOM
+			// node proves a genuinely fresh ImportSearch mounted. Neither
+			// witness moves when the guard line is removed, so the count
+			// assertions below carry the bug on their own.
+			await fireEvent.click(screen.getByRole('tab', { name: 'Manual' }));
+			await waitFor(() =>
+				expect(
+					screen.queryByRole('button', { name: 'New parallel search' })
+				).not.toBeInTheDocument()
+			);
+			await fireEvent.click(screen.getByRole('tab', { name: 'Search & Import' }));
+			await waitFor(() =>
+				expect(screen.getByRole('button', { name: 'New parallel search' })).toBeInTheDocument()
+			);
+			expect(screen.getByRole('button', { name: 'New parallel search' })).not.toBe(
+				firstPanelMount
+			);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			// One search and one toast for the scan, total: the handled
+			// scan must not drive the remounted panel a second time.
+			expect(mockSearchStream).toHaveBeenCalledTimes(1);
+			expect(
+				mockToastsAdd.mock.calls.filter(
+					([message]) => message === 'Scanned ISBN: 9780441013593'
+				)
+			).toHaveLength(1);
+		});
 	});
 
 	it('can open multiple independent search panels', async () => {
@@ -113,6 +588,46 @@ describe('AddBookModal', () => {
 			'Search 1'
 		]);
 		await waitFor(() => expect(document.activeElement).toBe(screen.getAllByPlaceholderText(/Search by title or author/)[0]));
+	});
+
+	// The Remove search control is the only caller of removeSearchSession,
+	// and it renders only while a second panel exists, so the user-visible
+	// rule "you can never delete your last search panel" is enforced by
+	// that conditional header, not by the defensive length check inside
+	// removeSearchSession. That check is unreachable from the DOM: a click
+	// on the torn-down button of the panel that is not the last one does
+	// not fire either, because Svelte removes the button's listener when
+	// it destroys the button (measured: deleting the length check leaves
+	// this file's tests green). So pin the observable at the point where
+	// it is actually enforced: one panel means nothing to remove, and the
+	// panel that is left is searchable.
+	it('never offers a way to delete the last search panel', async () => {
+		mockSearchStream.mockImplementation(async function* () {
+			yield { stage: 'complete', results: [] } as SearchStage;
+		});
+		render(AddBookModal, { props: { open: true } });
+
+		// Opened on the import tab with its single panel: no remove control.
+		expect(screen.queryByRole('button', { name: 'Remove search' })).not.toBeInTheDocument();
+		expect(screen.getAllByPlaceholderText(/Search by title or author/)).toHaveLength(1);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'New parallel search' }));
+		expect(screen.getAllByRole('button', { name: 'Remove search' })).toHaveLength(2);
+
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Remove search' })[0]);
+
+		// Back to one panel: its header is gone with the multi-panel
+		// header, so there is no control left that could empty the tab.
+		await waitFor(() =>
+			expect(screen.queryByRole('button', { name: 'Remove search' })).not.toBeInTheDocument()
+		);
+		const inputs = screen.getAllByPlaceholderText(/Search by title or author/);
+		expect(inputs).toHaveLength(1);
+		await fireEvent.input(inputs[0], { target: { value: 'Dune' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		await waitFor(() =>
+			expect(mockSearchStream.mock.calls.map((call) => call[0])).toEqual(['Dune'])
+		);
 	});
 
 	it('starts searches in separate panels without waiting for each other', async () => {
@@ -141,8 +656,37 @@ describe('AddBookModal', () => {
 		expect(screen.queryByRole('heading', { name: 'Add Book' })).not.toBeInTheDocument();
 	});
 
-	it('renders form fields on manual tab', () => {
+	// Hygiene pin, not a user-visible bug: with the dialog closed the
+	// keydown handler's only action would be assigning false to an already
+	// false `open`, so the guard's whole value is that a dismissed dialog
+	// holds no window keydown listener. That matters because the library
+	// page and the layout keep this component mounted at all times and
+	// only toggle `open`, so an unguarded listener would sit on the window
+	// for the whole page life, twice over. The observable is listener
+	// registration itself.
+	it('registers its window keydown listener only while the dialog is open', async () => {
+		const addSpy = vi.spyOn(window, 'addEventListener');
+		try {
+			const { rerender } = render(AddBookModal, { props: { open: false } });
+			// Mounted and dismissed: nothing of this dialog is in the DOM
+			// and no keydown listener may name the window on its behalf.
+			expect(addSpy.mock.calls.filter(([type]) => type === 'keydown')).toHaveLength(0);
+
+			await rerender({ open: true });
+			// Open: Escape must be reachable, so the listener is registered.
+			// Without this half the test would also pass on a component
+			// that never listens at all.
+			expect(addSpy.mock.calls.filter(([type]) => type === 'keydown').length).toBeGreaterThan(
+				0
+			);
+		} finally {
+			addSpy.mockRestore();
+		}
+	});
+
+	it('renders form fields on manual tab', async () => {
 		render(AddBookModal, { props: { open: true } });
+		await selectManualTab();
 		expect(screen.getByLabelText(/Title/)).toBeInTheDocument();
 		expect(screen.getByLabelText(/Subtitle/)).toBeInTheDocument();
 		expect(screen.getByText(/Author/)).toBeInTheDocument();
@@ -157,7 +701,7 @@ describe('AddBookModal', () => {
 		expect(screen.getByLabelText(/Description/)).toBeInTheDocument();
 	});
 
-	it('keeps the manual form a flat ordered field list with series and volume in place', () => {
+	it('keeps the manual form a flat ordered field list with series and volume in place', async () => {
 		// The slim-form rule made testable. This dialog is one flat list of
 		// labelled fields and no sections, and the way it grows is someone
 		// adding a labelled block of their own. Pinning the whole field set in
@@ -170,6 +714,7 @@ describe('AddBookModal', () => {
 		// conditional field block is the cover picker, which swaps its file
 		// input for a preview once a cover is set, and this test never sets one.
 		render(AddBookModal, { props: { open: true } });
+		await selectManualTab();
 		const form = document.querySelector('form') as HTMLElement;
 
 		const labelOrder = Array.from(form.querySelectorAll('span.label-text')).map(
@@ -225,8 +770,9 @@ describe('AddBookModal', () => {
 		expect(form.querySelectorAll('h1, h2, h3, h4, h5, h6')).toHaveLength(0);
 	});
 
-	it('has status options in dropdown', () => {
+	it('has status options in dropdown', async () => {
 		render(AddBookModal, { props: { open: true } });
+		await selectManualTab();
 		const select = screen.getByLabelText(/Status/);
 		expect(select).toBeInTheDocument();
 	});
@@ -245,6 +791,7 @@ describe('AddBookModal', () => {
 		const onAdded = vi.fn();
 
 		render(AddBookModal, { props: { open: true, onAdded } });
+		await selectManualTab();
 
 		const titleInput = screen.getByLabelText(/Title/);
 		await fireEvent.input(titleInput, { target: { value: 'Test Book' } });
@@ -271,6 +818,7 @@ describe('AddBookModal', () => {
 		const onAdded = vi.fn();
 
 		render(AddBookModal, { props: { open: true, onAdded } });
+		await selectManualTab();
 
 		const titleInput = screen.getByLabelText(/Title/);
 		await fireEvent.input(titleInput, { target: { value: 'Test Book' } });
@@ -289,6 +837,7 @@ describe('AddBookModal', () => {
 		mockBooksCreate.mockRejectedValue(new Error('Network error'));
 
 		render(AddBookModal, { props: { open: true } });
+		await selectManualTab();
 
 		const titleInput = screen.getByLabelText(/Title/);
 		await fireEvent.input(titleInput, { target: { value: 'Test Book' } });
@@ -308,6 +857,7 @@ describe('AddBookModal', () => {
 		mockBooksCreate.mockRejectedValue(new Error('This ISBN is already used by another book.'));
 
 		render(AddBookModal, { props: { open: true } });
+		await selectManualTab();
 
 		const titleInput = screen.getByLabelText(/Title/);
 		await fireEvent.input(titleInput, { target: { value: 'Test Book' } });
@@ -326,6 +876,7 @@ describe('AddBookModal', () => {
 
 	it('does not submit when title is empty', async () => {
 		render(AddBookModal, { props: { open: true } });
+		await selectManualTab();
 
 		const submitBtn = screen.getByRole('button', { name: 'Add Book' });
 		await fireEvent.click(submitBtn);
@@ -339,6 +890,7 @@ describe('AddBookModal', () => {
 		// possession (owned, or the last choice), so that scenario is gone.
 		mockBooksCreate.mockResolvedValue({ id: 1, title: 'Test Book' });
 		render(AddBookModal, { props: { open: true } });
+		await selectManualTab();
 
 		const titleInput = screen.getByLabelText(/Title/);
 		await fireEvent.input(titleInput, { target: { value: 'Test Book' } });
@@ -481,11 +1033,24 @@ describe('AddBookModal', () => {
 			expect(mediumSelect().value).toBe('');
 		});
 
+		it('a change on the manual form medium select stores too, not only the import tab selects', async () => {
+			// The remembered-defaults tests above drive the import tab's
+			// selects (the dialog opens there), so the manual form's own
+			// select handler needs this one assertion.
+			render(AddBookModal, { props: { open: true } });
+			await selectManualTab();
+
+			await fireEvent.change(mediumSelect(), { target: { value: 'Audiobook' } });
+
+			expect(localStorage.getItem(MED_KEY)).toBe('Audiobook');
+		});
+
 		it('Clear Form restores the remembered possession and medium instead of blanking them', async () => {
 			localStorage.setItem(ACQ_KEY, 'borrowed');
 			localStorage.setItem(MED_KEY, 'Audiobook');
 
 			render(AddBookModal, { props: { open: true } });
+			await selectManualTab();
 			expect(possessionSelect().value).toBe('borrowed');
 			expect(mediumSelect().value).toBe('Audiobook');
 
@@ -503,6 +1068,7 @@ describe('AddBookModal', () => {
 	it('submits acquisition_status in payload', async () => {
 		mockBooksCreate.mockResolvedValue({ id: 1, title: 'Test Book' });
 		render(AddBookModal, { props: { open: true } });
+		await selectManualTab();
 
 		const titleInput = screen.getByLabelText(/Title/);
 		await fireEvent.input(titleInput, { target: { value: 'Test Book' } });
@@ -521,6 +1087,7 @@ describe('AddBookModal', () => {
 	it('submits a decimal rating set by keyboard on the star slider', async () => {
 		mockBooksCreate.mockResolvedValue({ id: 3, title: 'Decimal Book' });
 		render(AddBookModal, { props: { open: true } });
+		await selectManualTab();
 
 		const titleInput = screen.getByLabelText(/Title/);
 		await fireEvent.input(titleInput, { target: { value: 'Decimal Book' } });
@@ -542,6 +1109,7 @@ describe('AddBookModal', () => {
 
 	it('does not clear the rating when the Rating label text is clicked', async () => {
 		render(AddBookModal, { props: { open: true } });
+		await selectManualTab();
 		const slider = screen.getByRole('slider', { name: 'Rating' });
 		await fireEvent.keyDown(slider, { key: 'Home' });
 		expect(slider).toHaveAttribute('aria-valuenow', '1');
@@ -563,10 +1131,11 @@ describe('AddBookModal', () => {
 		expect(possessionSelect.querySelector('option[value="not_owned_anymore"]')).not.toBeNull();
 	});
 
-	it('sets default status from prop', () => {
+	it('sets default status from prop', async () => {
 		render(AddBookModal, {
 			props: { open: true, defaultStatus: 'currently_reading' }
 		});
+		await selectManualTab();
 
 		const select = screen.getByLabelText(/Status/) as HTMLSelectElement;
 		expect(select.value).toBe('currently_reading');
@@ -574,6 +1143,7 @@ describe('AddBookModal', () => {
 
 	it('reset button clears form fields', async () => {
 		render(AddBookModal, { props: { open: true } });
+		await selectManualTab();
 
 		const titleInput = screen.getByLabelText(/Title/);
 		await fireEvent.input(titleInput, { target: { value: 'Some Title' } });
@@ -598,6 +1168,7 @@ describe('AddBookModal', () => {
 		it('sends the filled series and volume pair in the create payload', async () => {
 			mockBooksCreate.mockResolvedValue({ id: 1, title: 'A Wizard of Earthsea' });
 			render(AddBookModal, { props: { open: true } });
+			await selectManualTab();
 
 			await fillRequired();
 			await fireEvent.input(screen.getByLabelText(/^Series$/), { target: { value: 'Earthsea' } });
@@ -617,6 +1188,7 @@ describe('AddBookModal', () => {
 			// language above, never an omitted key.
 			mockBooksCreate.mockResolvedValue({ id: 1, title: 'A Wizard of Earthsea' });
 			render(AddBookModal, { props: { open: true } });
+			await selectManualTab();
 
 			await fillRequired();
 			await fireEvent.click(screen.getByRole('button', { name: 'Add Book' }));
@@ -634,6 +1206,7 @@ describe('AddBookModal', () => {
 			// falsiness: a 0 must reach the payload as the number 0.
 			mockBooksCreate.mockResolvedValue({ id: 1, title: 'A Wizard of Earthsea' });
 			render(AddBookModal, { props: { open: true } });
+			await selectManualTab();
 
 			await fillRequired();
 			await fireEvent.input(screen.getByLabelText(/^Series$/), { target: { value: 'Earthsea' } });
@@ -646,11 +1219,12 @@ describe('AddBookModal', () => {
 			expect(payload.series).toBe('Earthsea');
 		});
 
-		it('limits the series input to 255 characters and the volume input to zero or higher', () => {
+		it('limits the series input to 255 characters and the volume input to zero or higher', async () => {
 			// Mirrors what the API accepts on create (max_length 255 on series)
 			// and the owner rule that a volume is never negative, the same
 			// bound the drawer's volume input carries.
 			render(AddBookModal, { props: { open: true } });
+			await selectManualTab();
 
 			const seriesInput = document.querySelector('input[name="series"]') as HTMLInputElement | null;
 			const volumeInput = document.querySelector('input[name="volume_number"]') as HTMLInputElement | null;
@@ -662,6 +1236,7 @@ describe('AddBookModal', () => {
 
 		it('Clear Form wipes the series and volume inputs', async () => {
 			render(AddBookModal, { props: { open: true } });
+			await selectManualTab();
 
 			await fireEvent.input(screen.getByLabelText(/^Series$/), { target: { value: 'Earthsea' } });
 			await fireEvent.input(screen.getByLabelText(/^Volume$/), { target: { value: '3' } });

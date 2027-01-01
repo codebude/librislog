@@ -40,7 +40,24 @@
 	let conflictSuggestedDate = $state('');
 	let pendingStatus = $state<ReadingStatus | null>(null);
 	let pendingPayload = $state<Partial<Book> | null>(null);
+	// The book behind the open completion-progress prompt. Load-bearing
+	// invariant: the guards around this prompt compare it by object
+	// identity (see progressPromptSavingFor and the prompt buttons), so
+	// every value assigned here must stay the very object the API
+	// returned, never a spread, clone, or rebuild of it. A clone silently
+	// turns those identity comparisons into value equality, which a second
+	// prompt for the same book passes, reopening the duplicate-tap and
+	// stuck-button cases the identity mechanism exists to close.
 	let pendingProgressBook = $state<Book | null>(null);
+	// The prompt book object whose completion-prompt entry request is
+	// running, held by object identity rather than book id so the flag
+	// belongs to the one prompt that set it. Book ids repeat across
+	// prompts reopened for the same book: an id-keyed flag lets the first
+	// prompt's late settle clear the flag guarding a newer prompt's own
+	// request, re-enabling its live button mid-save. Identity also keeps
+	// the cross-book property: a save for a different book neither holds
+	// this button nor gets acted on through a prompt the user moved past.
+	let progressPromptSavingFor = $state<Book | null>(null);
 	let startDatePromptOpen = $state(false);
 	let promptedStartDate = $state(tzToday(tz));
 	let autoSearchOpen = $state(false);
@@ -172,6 +189,16 @@
 				return;
 			}
 			if (pendingProgressBook) {
+				// Dismissing the prompt releases the saving flag of this
+				// prompt, or a later prompt for the same book opens with its
+				// button disabled and
+				// nothing left to clear the flag but the hung request itself.
+				// The clear stays conditional on the flag holding this very
+				// prompt object, so a late settle for another prompt of this
+				// book, or of any other book, cannot clear this flag either.
+				if (progressPromptSavingFor === pendingProgressBook) {
+					progressPromptSavingFor = null;
+				}
 				pendingProgressBook = null;
 				return;
 			}
@@ -828,6 +855,10 @@
 						type="button"
 						class="btn btn-ghost btn-sm"
 						onclick={() => {
+							// Same release as the Escape path: a dismissed
+							// prompt never leaves its flag behind for a
+							// future prompt of this book to choke on.
+							if (progressPromptSavingFor === pbook) progressPromptSavingFor = null;
 							onSave?.(pbook);
 							open = false;
 							pendingProgressBook = null;
@@ -838,12 +869,32 @@
 					<button
 						type="button"
 						class="btn btn-primary btn-sm"
+						disabled={progressPromptSavingFor === pbook}
 						onclick={async () => {
+							// The prompt clears only once the entry is stored, so a second tap
+							// during that request sends the same page twice to a log that keeps
+							// both. Disabling the button refuses the repeat tap visibly. The
+							// flag belongs to this prompt object: a save from another prompt,
+							// of this book or any other, neither disables this button nor is
+							// refused by it, and this request's settle clears only its own flag.
+							if (progressPromptSavingFor === pbook) return;
+							progressPromptSavingFor = pbook;
 							try {
 								await api.books.progress.create(pbook.id, pbook.page_count!);
 							} catch {
 								// silent — convenience feature
+							} finally {
+								if (progressPromptSavingFor === pbook) progressPromptSavingFor = null;
 							}
+							// The user may have dismissed this prompt, or
+							// reopened a prompt for the same book, while the
+							// request ran. This continuation belongs only to
+							// the very prompt object it was clicked from: the
+							// book id alone cannot tell an old prompt from a
+							// fresher one of the same book, and acting through
+							// the id would close the newer prompt and report
+							// the stale book object.
+							if (pendingProgressBook !== pbook) return;
 							onSave?.(pbook);
 							open = false;
 							pendingProgressBook = null;

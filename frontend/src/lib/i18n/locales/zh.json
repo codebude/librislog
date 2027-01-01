@@ -283,6 +283,8 @@
     "quickMarkReadPartial": "已将《{title}》标记为已读，但进度无法设为 100%。",
     "quickMarkReadConflict": "《{title}》已有结束日期。请打开详情以完成标记为已读。",
     "quickMarkReadDetails": "详情",
+    "quickMarkCurrentlyReading": "标记为在读",
+    "quickMarkCurrentlyReadingDone": "已将《{title}》标记为在读",
     "authorsPlaceholder": "输入作者并按回车",
     "authorsHint": "按回车添加作者。按退格键删除上一个。",
     "authorsLabel": "作者",

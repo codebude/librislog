@@ -283,6 +283,8 @@
     "quickMarkReadPartial": "„{title}“ als gelesen markiert, aber der Fortschritt konnte nicht auf 100 % gesetzt werden.",
     "quickMarkReadConflict": "Für „{title}“ ist bereits ein Enddatum vorhanden. Öffne die Details, um das Markieren als gelesen abzuschließen.",
     "quickMarkReadDetails": "Details",
+    "quickMarkCurrentlyReading": "Als „Lese ich gerade“ markieren",
+    "quickMarkCurrentlyReadingDone": "„{title}“ als „Lese ich gerade“ markiert",
     "authorsPlaceholder": "Autor eingeben und Enter drücken",
     "authorsHint": "Enter fügt einen Autor hinzu. Mit Rücktaste entfernt man den letzten.",
     "authorsLabel": "Autor(en)",
